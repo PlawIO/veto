@@ -10,7 +10,7 @@ permissions:
 jobs:
   semantic-pr-title:
     name: Semantic PR Title
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     if: github.actor != 'dependabot[bot]'
     steps:
       - name: Validate PR title

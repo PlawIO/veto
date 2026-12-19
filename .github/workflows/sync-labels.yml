@@ -6,7 +6,6 @@ on:
     branches: [master]
     paths:
       - ".github/labels.yml"
-      - ".github/workflows/sync-labels.yml"
 
 permissions:
   contents: read
@@ -15,7 +14,7 @@ permissions:
 jobs:
   sync:
     name: Sync Repository Labels
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
 

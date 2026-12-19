@@ -15,7 +15,7 @@ permissions:
 jobs:
   sync:
     name: Sync Linear → GitHub (SDK/CLI)
-    runs-on: depot-ubuntu-24.04-4
+    runs-on: ubuntu-24.04
     steps:
       - name: Sync
         uses: actions/github-script@v8
