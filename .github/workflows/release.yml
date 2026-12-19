@@ -3,6 +3,7 @@ name: Release
 on:
   push:
     branches: [master]
+    paths-ignore: [".github/workflows/**", ".github/actionlint.yaml"]
   workflow_dispatch:
     inputs:
       force:
