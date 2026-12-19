@@ -78,7 +78,7 @@
     "redis": "^4.0.0",
     "veto-receipt-protocol": "^0.2.1",
     "yaml": "^2.8.0",
-    "zod": "^3.22.0"
+    "zod": "^3.22.0 || ^4.0.0"
   },
   "peerDependenciesMeta": {
     "ajv": {

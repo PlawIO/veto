@@ -102,6 +102,23 @@ function smokeNpm(tmpRoot) {
     { cwd: installDir },
   );
 
+  // Exercise the optional peer outside the workspace, where the SDK builds with Zod 3.
+  const zodDir = join(tmpRoot, "npm-zod4");
+  mkdirSync(zodDir);
+  writeFileSync(join(zodDir, "package.json"), '{"private":true}\n');
+  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", sdkTarball, "zod@^4.0.0"], { cwd: zodDir });
+  run("node", ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { getPolicyOutputSchema } from "veto-sdk/policy";
+    import { PipelineStepSchema } from "veto-sdk/rules/pipeline-dsl";
+    const schema = await getPolicyOutputSchema();
+    const rule = { id: "check", name: "Check", severity: "high", action: "block" };
+    assert.equal(schema.parse({ rules: [rule], explanation: "" }).rules[0].enabled, true);
+    assert.equal(schema.safeParse({ rules: [], explanation: "" }).success, false);
+    assert.equal(PipelineStepSchema.safeParse({ kind: "search", resolver: "test", query: "test" }).success, true);
+    assert.equal(PipelineStepSchema.safeParse({ kind: "search", resolver: "test", query: "" }).success, false);
+  `], { cwd: zodDir });
+
   run("node", [join(installDir, "node_modules/veto-cli/dist/bin.js"), "--help"]);
   run("node", [join(installDir, "node_modules/veto-cli/dist/bin.js"), "version"]);
 }
