@@ -5,7 +5,7 @@ Use these commands for non-interactive agent workflows.
 ## Create Policy (Deterministic First)
 
 ```bash
-npx -y veto-cli@latest policy generate \
+npx -y --package veto-cli@latest veto policy generate \
   --tool <tool_name> \
   --prompt "<policy_intent>" \
   --mode-hint deterministic \
@@ -18,7 +18,7 @@ Without a configured generation endpoint, this uses local deterministic template
 ## Create Policy (LLM-Assisted)
 
 ```bash
-npx -y veto-cli@latest policy generate \
+npx -y --package veto-cli@latest veto policy generate \
   --tool <tool_name> \
   --prompt "<policy_intent>" \
   --mode-hint llm \
@@ -29,7 +29,7 @@ npx -y veto-cli@latest policy generate \
 ## Apply Policy Locally
 
 ```bash
-npx -y veto-cli@latest policy apply \
+npx -y --package veto-cli@latest veto policy apply \
   --file ./veto/rules/<tool_name>-<intent>.generated.yaml \
   --target local \
   --json
@@ -38,7 +38,7 @@ npx -y veto-cli@latest policy apply \
 ## Apply Policy To Cloud Drafts
 
 ```bash
-npx -y veto-cli@latest policy apply \
+npx -y --package veto-cli@latest veto policy apply \
   --file ./veto/rules/<tool_name>-<intent>.generated.yaml \
   --target cloud \
   --json
@@ -47,7 +47,7 @@ npx -y veto-cli@latest policy apply \
 ## Validate a Tool Call
 
 ```bash
-npx -y veto-cli@latest guard check \
+npx -y --package veto-cli@latest veto guard check \
   --tool <tool_name> \
   --args '{"key":"value"}' \
   --mode local \
@@ -57,7 +57,7 @@ npx -y veto-cli@latest guard check \
 ## Validate With stdin JSON
 
 ```bash
-echo '{"key":"value"}' | npx -y veto-cli@latest guard check \
+echo '{"key":"value"}' | npx -y --package veto-cli@latest veto guard check \
   --tool <tool_name> \
   --mode local \
   --json
@@ -66,14 +66,14 @@ echo '{"key":"value"}' | npx -y veto-cli@latest guard check \
 ## Cloud Session Setup
 
 ```bash
-npx -y veto-cli@latest cloud login
-npx -y veto-cli@latest cloud whoami
+npx -y --package veto-cli@latest veto cloud login
+npx -y --package veto-cli@latest veto cloud whoami
 ```
 
 ## Diagnostics
 
 ```bash
-npx -y veto-cli@latest doctor --json
+npx -y --package veto-cli@latest veto doctor --json
 ```
 
 ## Non-Destructive Policy Rule

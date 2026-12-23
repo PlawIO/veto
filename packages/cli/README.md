@@ -17,10 +17,12 @@ Analogous commands use the same owned-package form:
 npx --package veto-cli@latest veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml
 ```
 
-Existing `veto-cli` invocations continue to work as a compatibility path:
+Keep the `--package` part. The package is named `veto-cli` and the command it installs is `veto`, so npx needs both. Without it, `npx veto-cli@latest` stops with "could not determine executable to run".
+
+With pnpm:
 
 ```bash
-npx veto-cli@latest init
+pnpm --package=veto-cli@latest dlx veto init
 ```
 
 ## First integration path
@@ -399,9 +401,7 @@ veto version               # show version
 The unscoped `veto` npm package is reserved/local pending transfer. `veto-cli` is the currently published CLI package and exposes the `veto` bin; `veto-sdk` also retains a compatibility bin for existing users.
 
 ```bash
-npx --package veto-cli@latest veto init  # currently safe public CLI path
-npx veto-cli@latest init                 # compatibility
-npx veto-sdk@latest init                 # compatibility
+npx --package veto-cli@latest veto init
 ```
 
 ## License

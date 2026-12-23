@@ -32,13 +32,13 @@ This skill makes Veto policy authoring agent-native and safe-by-default.
 1. Ensure project is initialized:
 
 ```bash
-npx -y veto-cli@latest init
+npx -y --package veto-cli@latest veto init
 ```
 
 2. Generate policy from natural language (deterministic bias):
 
 ```bash
-npx -y veto-cli@latest policy generate \
+npx -y --package veto-cli@latest veto policy generate \
   --tool approve_invoice \
   --prompt "do not approve invoices above 50 dollars" \
   --mode-hint deterministic \
@@ -51,7 +51,7 @@ Keyless local generation tries configured cloud/self-hosted/kernel endpoints fir
 3. If semantics are too broad for strict constraints, use LLM generation explicitly:
 
 ```bash
-npx -y veto-cli@latest policy generate \
+npx -y --package veto-cli@latest veto policy generate \
   --tool outbound_email \
   --prompt "deny sending customer data outside approved domains" \
   --mode-hint llm \
@@ -62,7 +62,7 @@ npx -y veto-cli@latest policy generate \
 4. Apply generated file (local deterministic runtime):
 
 ```bash
-npx -y veto-cli@latest policy apply \
+npx -y --package veto-cli@latest veto policy apply \
   --file ./veto/rules/approve-invoice-over-50.generated.yaml \
   --target local \
   --json
@@ -71,13 +71,13 @@ npx -y veto-cli@latest policy apply \
 5. Validate behavior with explicit test calls:
 
 ```bash
-npx -y veto-cli@latest guard check \
+npx -y --package veto-cli@latest veto guard check \
   --tool approve_invoice \
   --args '{"amount":40}' \
   --mode local \
   --json
 
-npx -y veto-cli@latest guard check \
+npx -y --package veto-cli@latest veto guard check \
   --tool approve_invoice \
   --args '{"amount":75}' \
   --mode local \
@@ -94,14 +94,14 @@ npx -y veto-cli@latest guard check \
 Use cloud target for draft creation and review flows without destructive changes:
 
 ```bash
-npx -y veto-cli@latest policy generate \
+npx -y --package veto-cli@latest veto policy generate \
   --tool approve_invoice \
   --prompt "require approval for invoices over 1000" \
   --target cloud \
   --mode-hint deterministic \
   --json
 
-npx -y veto-cli@latest policy apply \
+npx -y --package veto-cli@latest veto policy apply \
   --file ./veto/rules/approve-invoice-over-1000.generated.yaml \
   --target cloud \
   --json
