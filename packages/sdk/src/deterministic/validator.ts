@@ -3,7 +3,17 @@ import type {
   LocalValidationResult,
   ConstraintCheckResult,
 } from './types.js';
+import { isUnreadableNumber, readNumber } from './numbers.js';
 import { isSafePattern } from './regex-safety.js';
+
+const NUMBER_LIMITS = [
+  'greaterThan',
+  'lessThan',
+  'greaterThanOrEqual',
+  'lessThanOrEqual',
+  'minimum',
+  'maximum',
+] as const;
 
 export function validateDeterministic(
   _toolName: string,
@@ -78,6 +88,15 @@ function checkConstraints(
   }
 
   if (typeof value === 'string') {
+    if (NUMBER_LIMITS.some((limit) => constraint[limit] !== undefined)) {
+      if (isUnreadableNumber(value)) return { pass: false, reason: 'value is not a number' };
+      const number = readNumber(value);
+      if (number !== undefined) {
+        const numResult = checkNumberConstraints(number, constraint);
+        if (!numResult.pass) return numResult;
+      }
+    }
+
     const strResult = checkStringConstraints(value, constraint);
     if (!strResult.pass) return strResult;
     return checkInConstraints(value, constraint);

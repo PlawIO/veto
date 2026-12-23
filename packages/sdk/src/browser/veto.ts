@@ -3,7 +3,7 @@ import type { FeedProvider, OutputRule, Rule, RuleSeverity } from '../rules/type
 import { createLogger, type Logger } from '../utils/logger.js';
 import { generateId, generateToolCallId } from '../utils/id.js';
 import { evaluateConditionCollections } from '../rules/condition-evaluator.js';
-import { describeLoadError, findLocalRuleProblems, reportLoadError } from '../rules/rule-problems.js';
+import { describeLoadError, describeMatch, findLocalRuleProblems, reportLoadError } from '../rules/rule-problems.js';
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
 import { compile, evaluate } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
@@ -591,6 +591,7 @@ export class Veto {
         evaluationContext,
         {
           now: new Date(),
+          unreadableNumberMatches: rule.action !== 'allow',
           evaluateExpression: (expression, evalContext) =>
             this.evaluateExpression(expression, evalContext),
         }
@@ -614,7 +615,7 @@ export class Veto {
         }
       }
 
-      const reason = rule.description ?? `Matched rule: ${rule.name}`;
+      const reason = describeMatch(rule, evaluationContext);
       const metadata = this.toRuleMetadata(rule);
 
       if (rule.action === 'require_approval' || rule.action === 'block') {

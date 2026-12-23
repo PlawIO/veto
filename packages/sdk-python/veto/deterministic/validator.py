@@ -8,7 +8,17 @@ from veto.deterministic.types import (
     LocalValidationResult,
     ValidationEntry,
 )
+from veto.deterministic.numbers import is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
+
+_NUMBER_LIMITS = (
+    "greater_than",
+    "less_than",
+    "greater_than_or_equal",
+    "less_than_or_equal",
+    "minimum",
+    "maximum",
+)
 
 
 def validate_deterministic(
@@ -80,6 +90,14 @@ def _check_constraints(value: Any, constraint: ArgumentConstraint) -> Constraint
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return _check_number_constraints(value, constraint)
     if isinstance(value, str):
+        if any(getattr(constraint, limit) is not None for limit in _NUMBER_LIMITS):
+            if is_unreadable_number(value):
+                return ConstraintCheckResult(passed=False, reason="value is not a number")
+            number = read_number(value)
+            if number is not None:
+                result = _check_number_constraints(number, constraint)
+                if not result.passed:
+                    return result
         return _check_string_constraints(value, constraint)
     if isinstance(value, list):
         return _check_array_constraints(value, constraint)

@@ -288,7 +288,8 @@ function hasMatchingHistoryEntry(
   constraint: NonNullable<Rule['requires']>[number],
   history: readonly ReplayHistoryEntry[],
   now: Date,
-  expressionCache: Map<string, ASTNode>
+  expressionCache: Map<string, ASTNode>,
+  unreadableNumberMatches: boolean
 ): boolean {
   const nowMs = now.getTime();
   const withinMs = typeof constraint.within === 'number'
@@ -317,6 +318,7 @@ function hasMatchingHistoryEntry(
       buildHistoricalContext(entry),
       {
         now: entry.timestamp,
+        unreadableNumberMatches,
         evaluateExpression: (expression, context) =>
           evaluateExpressionSafely(expression, context, expressionCache),
       }
@@ -338,11 +340,11 @@ function matchesSequenceConstraints(
   }
 
   const blockedByMatched = blockedBy.some((constraint) =>
-    hasMatchingHistoryEntry(constraint, history, now, expressionCache)
+    hasMatchingHistoryEntry(constraint, history, now, expressionCache, true)
   );
 
   const missingRequirement = requires.some((constraint) =>
-    !hasMatchingHistoryEntry(constraint, history, now, expressionCache)
+    !hasMatchingHistoryEntry(constraint, history, now, expressionCache, false)
   );
 
   // OR semantics: the rule fires if ANY blocking history exists OR ANY
@@ -370,6 +372,7 @@ export function matchesReplayRule(
     context,
     {
       now: callTime,
+      unreadableNumberMatches: rule.action !== 'allow',
       evaluateExpression: (expression, evaluationContext) =>
         evaluateExpressionSafely(expression, evaluationContext, expressionCache),
     }

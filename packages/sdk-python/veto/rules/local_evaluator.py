@@ -35,6 +35,7 @@ def _conditions_match(
     conditions: list[Mapping[str, Any]],
     context: Mapping[str, Any],
     options: LocalEvalOptions,
+    unreadable_number_matches: bool,
 ) -> bool:
     return all(
         evaluate_condition(
@@ -42,6 +43,7 @@ def _conditions_match(
             context=context,
             now=options.now,
             feed_provider=options.feed_provider,
+            unreadable_number_matches=unreadable_number_matches,
         )
         for condition in conditions
     )
@@ -78,13 +80,14 @@ def evaluate_rules_locally(
             if isinstance(group, list)
         ]
 
-        if conditions and not _conditions_match(conditions, args, opts):
+        action = rule.get("action")
+        stops = action != "allow"
+        if conditions and not _conditions_match(conditions, args, opts, stops):
             continue
         if not conditions and condition_groups:
-            if not any(_conditions_match(group, args, opts) for group in condition_groups):
+            if not any(_conditions_match(group, args, opts, stops) for group in condition_groups):
                 continue
 
-        action = rule.get("action")
         reason = (
             rule.get("description")
             if isinstance(rule.get("description"), str)

@@ -161,6 +161,7 @@ class OutputValidator:
             conditions=conditions,
             condition_groups=condition_groups,
             context=context,
+            unreadable_number_matches=True,
         )
 
     def _build_evaluation_context(

@@ -22,8 +22,13 @@ from datetime import datetime, timezone
 from typing import Any, Optional, Union
 from zoneinfo import available_timezones
 
+from veto.deterministic.numbers import is_unreadable_number
 from veto.deterministic.regex_safety import is_safe_pattern
-from veto.rules.condition_evaluator import create_safe_regex, evaluate_time_window
+from veto.rules.condition_evaluator import (
+    create_safe_regex,
+    evaluate_time_window,
+    resolve_field_path,
+)
 from veto.rules.feed_provider import is_condition_value_ref
 from veto.rules.policy_ir_schema import POLICY_IR_V1_SCHEMA
 from veto.utils.logger import Logger
@@ -407,6 +412,33 @@ def _describe(problem: _Problem, policy: Mapping[str, Any]) -> str:
         f"[{part}]" if isinstance(part, int) else f".{part}" for part in path
     ).lstrip(".")
     return f"{label}{_show(field_name) + ' ' if field_name else ''}{problem.text}"
+
+
+def describe_match(rule: Mapping[str, Any], context: Mapping[str, Any]) -> str:
+    """Why a rule stops a call, naming the argument when it counted as past a limit because it isn't a number."""
+    description, name = rule.get("description"), rule.get("name")
+    reason = (
+        description
+        if isinstance(description, str)
+        else f"Matched rule: {name if isinstance(name, str) else 'Unnamed Rule'}"
+    )
+
+    groups = [rule.get("conditions"), *(rule.get("condition_groups") or [])]
+    conditions = [item for group in groups if isinstance(group, list) for item in group]
+    for condition in conditions:
+        if not isinstance(condition, Mapping) or condition.get("operator") not in _NUMBER_OPERATORS:
+            continue
+        field_name = str(condition.get("field"))
+        value = resolve_field_path(field_name, context)
+        if not is_unreadable_number(value):
+            continue
+        problem = (
+            f"is {_show(value)}, which Veto can't read as a number"
+            if isinstance(value, str)
+            else "isn't a number"
+        )
+        return f"{reason} ({field_name} {problem})"
+    return reason
 
 
 def describe_load_error(problems: Sequence[str]) -> Optional[str]:

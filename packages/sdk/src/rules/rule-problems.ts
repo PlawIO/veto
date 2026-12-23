@@ -13,11 +13,12 @@
 
 import { compile } from '../compiler/index.js';
 import { isSemanticOutputRule } from '../core/output-rule-detectors.js';
+import { isUnreadableNumber } from '../deterministic/numbers.js';
 import { isSafePattern } from '../deterministic/regex-safety.js';
 import type { Logger } from '../utils/logger.js';
-import { createSafeRegex, evaluateTimeWindow } from './condition-evaluator.js';
+import { createSafeRegex, evaluateTimeWindow, resolveFieldPath } from './condition-evaluator.js';
 import { POLICY_IR_V1_SCHEMA } from './policy-ir-schema.js';
-import { isConditionValueRef, type OutputRule } from './types.js';
+import { isConditionValueRef, type OutputRule, type Rule } from './types.js';
 
 type JsonObject = Record<string, unknown>;
 type Path = ReadonlyArray<string | number>;
@@ -372,6 +373,20 @@ function describe({ path, text }: Problem, policy: JsonObject): string {
     .map((part, position) => typeof part === 'number' ? `[${part}]` : `${position > 0 ? '.' : ''}${part}`)
     .join('');
   return `${label}${name ? `"${name}" ` : ''}${text}`;
+}
+
+/** Why a rule stops a call, naming the argument when it counted as past a limit because it isn't a number. */
+export function describeMatch(rule: Rule, context: Record<string, unknown>): string {
+  const reason = rule.description ?? `Matched rule: ${rule.name}`;
+
+  for (const { field, operator } of [...(rule.conditions ?? []), ...(rule.condition_groups ?? []).flat()]) {
+    if (!field || !(NUMBER_OPERATORS.has(String(operator)) || operator === 'percent_of')) continue;
+    const value = resolveFieldPath(field, context);
+    if (!isUnreadableNumber(value)) continue;
+    const problem = typeof value === 'string' ? `is ${show(value)}, which Veto can't read as a number` : "isn't a number";
+    return `${reason} (${field} ${problem})`;
+  }
+  return reason;
 }
 
 /** The reason every call is refused while rules can't be used, or undefined when they can. */

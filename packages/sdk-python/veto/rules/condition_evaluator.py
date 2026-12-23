@@ -5,9 +5,11 @@ import re
 import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
+from operator import ge, gt, le, lt
 from typing import Any, Optional, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from veto.deterministic.numbers import is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
 from veto.rules.feed_provider import FeedProvider, is_condition_value_ref, resolve_feed_ref
 
@@ -42,6 +44,12 @@ DAY_ORDER: tuple[str, ...] = ("sun", "mon", "tue", "wed", "thu", "fri", "sat")
 DAY_SET = set(DAY_ORDER)
 TIME_24H_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _MISSING = object()
+_COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
+    "greater_than": gt,
+    "greater_than_or_equal": ge,
+    "less_than": lt,
+    "less_than_or_equal": le,
+}
 
 def _build_builtin_context(now: Optional[datetime] = None) -> dict[str, Any]:
     current = now or datetime.now()
@@ -263,7 +271,7 @@ def _length_comparable_size(value: Any) -> Optional[int]:
         return len(value)
 
     if isinstance(value, str):
-        return len(value)
+        return len([item for item in re.split(r"[;,]", value) if item.strip()])
 
     return None
 
@@ -286,12 +294,22 @@ def _list_contains(value: list[Any], expected: Any) -> bool:
     return expected in value
 
 
-def evaluate_legacy_condition(field_value: Any, operator: str, expected: Any) -> bool:
-    """Evaluate a single legacy field/operator/value condition."""
+def evaluate_legacy_condition(
+    field_value: Any,
+    operator: str,
+    expected: Any,
+    unreadable_number_matches: bool = False,
+) -> bool:
+    """Evaluate a single legacy field/operator/value condition.
+
+    ``unreadable_number_matches`` decides whether a limit counts as passed when the
+    value to compare isn't a number, such as "12,000". Rules that stop a call set it,
+    so that an amount Veto can't read doesn't get through.
+    """
     if operator == "not_exists":
         return field_value is _MISSING
     if field_value is _MISSING:
-        return False
+        return operator == "not_equals" or (operator == "not_in" and isinstance(expected, list))
     if operator == "equals":
         if isinstance(field_value, str) and isinstance(expected, str):
             return field_value.lower() == expected.lower()
@@ -337,14 +355,13 @@ def evaluate_legacy_condition(field_value: Any, operator: str, expected: Any) ->
             _report_unsafe_pattern(expected)
             return False
         return regex.search(field_value) is not None
-    if operator == "greater_than":
-        return _is_finite_number(field_value) and _is_finite_number(expected) and field_value > expected
-    if operator == "greater_than_or_equal":
-        return _is_finite_number(field_value) and _is_finite_number(expected) and field_value >= expected
-    if operator == "less_than":
-        return _is_finite_number(field_value) and _is_finite_number(expected) and field_value < expected
-    if operator == "less_than_or_equal":
-        return _is_finite_number(field_value) and _is_finite_number(expected) and field_value <= expected
+    if operator in _COMPARISONS:
+        if not _is_finite_number(expected):
+            return False
+        number = read_number(field_value)
+        if number is None:
+            return unreadable_number_matches and is_unreadable_number(field_value)
+        return _COMPARISONS[operator](number, expected)
     if operator == "length_greater_than":
         size = _length_comparable_size(field_value)
         if size is None:
@@ -385,6 +402,7 @@ def evaluate_condition(
     evaluate_expression: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
     now: Optional[datetime] = None,
     feed_provider: Optional[FeedProvider] = None,
+    unreadable_number_matches: bool = False,
 ) -> bool:
     """Evaluate a condition supporting expression-based and legacy forms."""
     expression = condition.get("expression")
@@ -414,18 +432,21 @@ def evaluate_condition(
             reference = condition.get("reference")
             if not isinstance(reference, str):
                 return False
-            reference_value = _resolve_field_path_raw(
-                reference,
-                context,
-                built_in_context,
-            )
-            if not _is_finite_number(field_value) or not _is_finite_number(expected):
+            whole = read_number(_resolve_field_path_raw(reference, context, built_in_context))
+            if not whole or not _is_finite_number(expected):
                 return False
-            if not _is_finite_number(reference_value) or reference_value == 0:
-                return False
-            return bool((field_value / reference_value) * 100 > expected)
+            number = None if field_value is _MISSING else read_number(field_value)
+            if number is None:
+                return (
+                    unreadable_number_matches
+                    and field_value is not _MISSING
+                    and is_unreadable_number(field_value)
+                )
+            return bool((number / whole) * 100 > cast(float, expected))
 
-        return bool(evaluate_legacy_condition(field_value, operator, expected))
+        return bool(
+            evaluate_legacy_condition(field_value, operator, expected, unreadable_number_matches)
+        )
 
     return False
 
@@ -437,6 +458,7 @@ def evaluate_condition_collections(
     evaluate_expression: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
     now: Optional[datetime] = None,
     feed_provider: Optional[FeedProvider] = None,
+    unreadable_number_matches: bool = False,
 ) -> bool:
     """
     Evaluate a rule-like condition collection.
@@ -454,6 +476,7 @@ def evaluate_condition_collections(
                 evaluate_expression=evaluate_expression,
                 now=evaluation_time,
                 feed_provider=feed_provider,
+                unreadable_number_matches=unreadable_number_matches,
             )
             for condition in conditions
         )
@@ -467,6 +490,7 @@ def evaluate_condition_collections(
                     evaluate_expression=evaluate_expression,
                     now=evaluation_time,
                     feed_provider=feed_provider,
+                    unreadable_number_matches=unreadable_number_matches,
                 )
                 for condition in group
             )
@@ -553,6 +577,7 @@ def has_matching_history_entry(
     call_history: list[Any],
     now: datetime,
     evaluate_expression: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
+    unreadable_number_matches: bool = False,
 ) -> bool:
     required_tool = constraint.get("tool")
     if not isinstance(required_tool, str) or not required_tool:
@@ -591,6 +616,7 @@ def has_matching_history_entry(
             context=_build_history_context(entry),
             evaluate_expression=evaluate_expression,
             now=timestamp,
+            unreadable_number_matches=unreadable_number_matches,
         ):
             continue
 
@@ -629,6 +655,7 @@ def evaluate_sequence_constraints(
             call_history=call_history,
             now=evaluation_time,
             evaluate_expression=evaluate_expression,
+            unreadable_number_matches=True,
         )
         for constraint in blocked_by
     )

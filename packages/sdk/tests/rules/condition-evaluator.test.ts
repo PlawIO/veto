@@ -210,8 +210,9 @@ describe('evaluateLegacyCondition type guards', () => {
     expect(evaluateLegacyCondition(false, 'greater_than', -1)).toBe(false);
   });
 
-  it('greater_than rejects numeric strings (strict typeof number)', () => {
-    expect(evaluateLegacyCondition('42', 'greater_than', 10)).toBe(false);
+  it('greater_than reads a number sent as text', () => {
+    expect(evaluateLegacyCondition('42', 'greater_than', 10)).toBe(true);
+    expect(evaluateLegacyCondition('7', 'greater_than', 10)).toBe(false);
   });
 
   it('less_than rejects null and booleans', () => {

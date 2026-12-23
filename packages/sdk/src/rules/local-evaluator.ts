@@ -20,7 +20,8 @@
 
 import type { FeedProvider, Rule, RuleCondition, RuleSequenceConstraint } from './types.js';
 import { isConditionValueRef } from './types.js';
-import { createSafeRegex, evaluateTimeWindow } from './condition-evaluator.js';
+import { isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
+import { createSafeRegex, evaluateLegacyCondition, evaluateTimeWindow } from './condition-evaluator.js';
 import { resolveFeedRef } from './feed-provider.js';
 
 export interface LocalEvalResult {
@@ -49,6 +50,8 @@ export interface LocalEvalOptions {
   feedProvider?: FeedProvider;
   now_ms?: number;
   history?: readonly LocalEvalHistoryEntry[];
+  /** Whether a limit counts as passed when the value to compare isn't a number, such as "12,000". */
+  unreadableNumberMatches?: boolean;
 }
 
 /**
@@ -171,17 +174,10 @@ export function evaluateCondition(
       }
       return false;
     case 'greater_than':
-      return typeof fieldValue === 'number' && typeof expected === 'number'
-        && Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue > expected;
     case 'greater_than_or_equal':
-      return typeof fieldValue === 'number' && typeof expected === 'number'
-        && Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue >= expected;
     case 'less_than':
-      return typeof fieldValue === 'number' && typeof expected === 'number'
-        && Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue < expected;
     case 'less_than_or_equal':
-      return typeof fieldValue === 'number' && typeof expected === 'number'
-        && Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue <= expected;
+      return evaluateLegacyCondition(fieldValue, condition.operator, expected, options);
     case 'in':
       if (!Array.isArray(expected)) return false;
       if (typeof fieldValue === 'string') {
@@ -204,13 +200,15 @@ export function evaluateCondition(
       }
       return false;
     case 'percent_of': {
-      if (typeof fieldValue !== 'number' || typeof expected !== 'number') return false;
+      if (typeof expected !== 'number') return false;
+      const value = readNumber(fieldValue);
+      if (value === undefined) return options.unreadableNumberMatches === true && isUnreadableNumber(fieldValue);
       if (typeof condition.reference === 'string') {
         const referenceValue = resolveFieldPath(condition.reference, context);
         if (typeof referenceValue !== 'number' || referenceValue === 0) return false;
-        return (fieldValue / referenceValue) * 100 > expected;
+        return (value / referenceValue) * 100 > expected;
       }
-      return fieldValue >= expected;
+      return value >= expected;
     }
     /**
      * `within_hours` / `outside_hours` — supports two formats:
@@ -341,10 +339,10 @@ function sequenceConstraintsTrigger(rule: Rule, options: LocalEvalOptions): bool
   const history = options.history ?? [];
   const nowMs = options.now_ms ?? Date.now();
   const blockedByMatched = blockedBy.some((constraint) =>
-    hasMatchingHistoryEntry(constraint, history, nowMs, options),
+    hasMatchingHistoryEntry(constraint, history, nowMs, { ...options, unreadableNumberMatches: true }),
   );
   const missingRequirement = requires.some((constraint) =>
-    !hasMatchingHistoryEntry(constraint, history, nowMs, options),
+    !hasMatchingHistoryEntry(constraint, history, nowMs, { ...options, unreadableNumberMatches: false }),
   );
 
   return blockedByMatched || missingRequirement;
@@ -371,7 +369,8 @@ export function evaluateRulesLocally(
 
     if (rule.tools && rule.tools.length > 0 && !rule.tools.includes(toolName)) continue;
 
-    if (!evaluateConditionCollections(rule.conditions, rule.condition_groups, args, options)) continue;
+    const ruleOptions = { ...options, unreadableNumberMatches: rule.action !== 'allow' };
+    if (!evaluateConditionCollections(rule.conditions, rule.condition_groups, args, ruleOptions)) continue;
     if (!sequenceConstraintsTrigger(rule, options)) continue;
 
     const action = rule.action;

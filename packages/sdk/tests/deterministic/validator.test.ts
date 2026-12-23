@@ -52,6 +52,16 @@ describe('validateDeterministic', () => {
     });
   });
 
+  describe('numbers sent as text', () => {
+    it('should enforce number limits', () => {
+      const constraints = [makeConstraint({ argumentName: 'amount', maximum: 1000 })];
+      expect(validateDeterministic('tool', { amount: '12000' }, constraints).reason).toContain('value 12000 must be <= 1000');
+      expect(validateDeterministic('tool', { amount: '12,000' }, constraints).reason).toContain('value is not a number');
+      expect(validateDeterministic('tool', { amount: '10' }, constraints).decision).toBe('allow');
+      expect(validateDeterministic('tool', { amount: '' }, constraints).decision).toBe('allow');
+    });
+  });
+
   describe('string constraints', () => {
     it('should enforce minLength', () => {
       const constraints = [makeConstraint({ argumentName: 'name', minLength: 3 })];

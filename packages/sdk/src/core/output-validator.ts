@@ -291,6 +291,7 @@ export class OutputValidator {
         now: validationContext.now,
         nowMs: validationContext.nowMs,
         feedRefMissing: 'useFallback',
+        unreadableNumberMatches: true,
       }
     );
   }

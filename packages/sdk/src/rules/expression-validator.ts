@@ -106,6 +106,7 @@ export class ExpressionValidator {
         evalContext,
         {
           now: context.timestamp,
+          unreadableNumberMatches: rule.action !== 'allow',
           evaluateExpression: (expression, expressionContext) =>
             this.evaluateExpression(expression, expressionContext),
         }

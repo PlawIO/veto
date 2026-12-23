@@ -48,7 +48,7 @@ import type {
 import { compile, evaluate } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
 import { evaluateConditionCollections } from '../rules/condition-evaluator.js';
-import { describeLoadError, findLocalRuleProblems, reportLoadError } from '../rules/rule-problems.js';
+import { describeLoadError, describeMatch, findLocalRuleProblems, reportLoadError } from '../rules/rule-problems.js';
 import { isEmptyApiKey } from './api-key.js';
 import { describeCallProblem, wrapToolFunctions, type NamedTool } from './tool-functions.js';
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
@@ -2163,7 +2163,7 @@ export class Veto {
       return { decision: 'allow' };
     }
 
-    const reason = decisiveRule.description ?? `Matched rule: ${decisiveRule.name}`;
+    const reason = describeMatch(decisiveRule, localContext);
     const metadata = this.toLocalRuleMetadata(decisiveRule);
 
     if (decisiveRule.action === 'require_approval') {
@@ -2303,6 +2303,7 @@ export class Veto {
       localContext,
       {
         now: validationContext.timestamp,
+        unreadableNumberMatches: rule.action !== 'allow',
         evaluateExpression: (expression, evalContext) =>
           this.evaluateLocalExpression(expression, evalContext),
       }
@@ -2350,11 +2351,11 @@ export class Veto {
     }
 
     const blockedByMatched = blockedBy.some((constraint) =>
-      this.hasMatchingHistoryEntry(constraint, history, now)
+      this.hasMatchingHistoryEntry(constraint, history, now, true)
     );
 
     const missingRequirement = requires.some((constraint) =>
-      !this.hasMatchingHistoryEntry(constraint, history, now)
+      !this.hasMatchingHistoryEntry(constraint, history, now, false)
     );
 
     return blockedByMatched || missingRequirement;
@@ -2363,7 +2364,8 @@ export class Veto {
   private hasMatchingHistoryEntry(
     constraint: NonNullable<Rule['requires']>[number],
     history: readonly ToolCallHistoryEntry[],
-    now: Date
+    now: Date,
+    unreadableNumberMatches: boolean
   ): boolean {
     const nowMs = now.getTime();
     const withinMs = typeof constraint.within === 'number'
@@ -2394,6 +2396,7 @@ export class Veto {
         historicalContext,
         {
           now: entry.timestamp,
+          unreadableNumberMatches,
           evaluateExpression: (expression, evalContext) =>
             this.evaluateLocalExpression(expression, evalContext),
         }

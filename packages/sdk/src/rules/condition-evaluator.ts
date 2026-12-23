@@ -1,3 +1,4 @@
+import { isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
 import { isSafePattern } from '../deterministic/regex-safety.js';
 import type {
   ConditionOperator,
@@ -20,6 +21,12 @@ export interface ConditionEvaluationOptions {
    * an enforcement rule.
    */
   feedRefMissing?: 'useFallback' | 'noMatch';
+  /**
+   * Whether a limit counts as passed when the value to compare isn't a number,
+   * such as "12,000". Rules that stop a call set this, so that an amount Veto
+   * can't read doesn't get through.
+   */
+  unreadableNumberMatches?: boolean;
 }
 
 interface TimeWindowValue {
@@ -486,9 +493,15 @@ export function evaluateLegacyCondition(
   fieldValue: unknown,
   operator: ConditionOperator,
   expected: unknown,
-  options: Pick<ConditionEvaluationOptions, 'allowNestedObjectStringSearch'> = {}
+  options: Pick<ConditionEvaluationOptions, 'allowNestedObjectStringSearch' | 'unreadableNumberMatches'> = {}
 ): boolean {
   const allowNestedObjectStringSearch = options.allowNestedObjectStringSearch === true;
+  const compareWithLimit = (matches: (value: number, limit: number) => boolean): boolean => {
+    if (typeof expected !== 'number' || !Number.isFinite(expected)) return false;
+    const value = readNumber(fieldValue);
+    if (value !== undefined) return matches(value, expected);
+    return options.unreadableNumberMatches === true && isUnreadableNumber(fieldValue);
+  };
 
   switch (operator) {
     case 'equals':
@@ -570,22 +583,14 @@ export function evaluateLegacyCondition(
       return collectNestedStrings(fieldValue)
         .some((value) => regex.test(value));
     }
-    case 'greater_than': {
-      if (typeof fieldValue !== 'number' || typeof expected !== 'number') return false;
-      return Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue > expected;
-    }
-    case 'greater_than_or_equal': {
-      if (typeof fieldValue !== 'number' || typeof expected !== 'number') return false;
-      return Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue >= expected;
-    }
-    case 'less_than': {
-      if (typeof fieldValue !== 'number' || typeof expected !== 'number') return false;
-      return Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue < expected;
-    }
-    case 'less_than_or_equal': {
-      if (typeof fieldValue !== 'number' || typeof expected !== 'number') return false;
-      return Number.isFinite(fieldValue) && Number.isFinite(expected) && fieldValue <= expected;
-    }
+    case 'greater_than':
+      return compareWithLimit((value, limit) => value > limit);
+    case 'greater_than_or_equal':
+      return compareWithLimit((value, limit) => value >= limit);
+    case 'less_than':
+      return compareWithLimit((value, limit) => value < limit);
+    case 'less_than_or_equal':
+      return compareWithLimit((value, limit) => value <= limit);
     case 'length_greater_than': {
       const fieldLength = getLengthComparableValue(fieldValue);
       if (fieldLength === null) {
@@ -674,20 +679,20 @@ export function evaluateCondition(
       const resolvedReferenceValue = Number(referenceValue);
 
       if (
-        Number.isNaN(resolvedFieldValue)
-        || Number.isNaN(resolvedExpectedValue)
+        Number.isNaN(resolvedExpectedValue)
         || Number.isNaN(resolvedReferenceValue)
         || resolvedReferenceValue === 0
       ) {
         return false;
       }
+      if (Number.isNaN(resolvedFieldValue)) {
+        return options.unreadableNumberMatches === true && isUnreadableNumber(fieldValue);
+      }
 
       return resolvedFieldValue > (resolvedReferenceValue * resolvedExpectedValue / 100);
     }
 
-    return evaluateLegacyCondition(fieldValue, condition.operator, expected, {
-      allowNestedObjectStringSearch: options.allowNestedObjectStringSearch,
-    });
+    return evaluateLegacyCondition(fieldValue, condition.operator, expected, options);
   }
 
   return false;

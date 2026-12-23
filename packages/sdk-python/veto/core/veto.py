@@ -120,6 +120,7 @@ from veto.rules.rule_files import (
 )
 from veto.rules.rule_problems import (
     describe_load_error,
+    describe_match,
     find_rule_problems,
     report_load_error,
 )
@@ -1377,6 +1378,7 @@ class Veto:
             context=local_context,
             now=context.timestamp,
             feed_provider=self._feed_provider,
+            unreadable_number_matches=rule.get("action") != "allow",
         )
         if not conditions_match:
             return False
@@ -1406,12 +1408,7 @@ class Veto:
             if not self._matches_local_rule(rule, context, local_context):
                 continue
 
-            rule_name = rule.get("name") if isinstance(rule.get("name"), str) else "Unnamed Rule"
-            reason = (
-                rule.get("description")
-                if isinstance(rule.get("description"), str)
-                else f"Matched rule: {rule_name}"
-            )
+            reason = describe_match(rule, local_context)
             metadata = self._to_local_rule_metadata(rule)
             action = rule.get("action")
 

@@ -347,18 +347,18 @@ describe('evaluateCondition', () => {
     )).toBe(false);
   });
 
-  it('greater_than rejects string values', () => {
+  it('greater_than reads a number sent as text', () => {
     expect(evaluateCondition(
       { field: 'x', operator: 'greater_than', value: 100 },
       { x: '150' },
-    )).toBe(false);
+    )).toBe(true);
   });
 
-  it('less_than rejects string values', () => {
+  it('less_than reads a number sent as text', () => {
     expect(evaluateCondition(
       { field: 'x', operator: 'less_than', value: 100 },
       { x: '50' },
-    )).toBe(false);
+    )).toBe(true);
   });
 
   it('greater_than rejects Infinity', () => {

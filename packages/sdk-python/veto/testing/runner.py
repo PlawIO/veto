@@ -160,6 +160,7 @@ def _matches_conditions(rule: Dict[str, Any], test_case: VetoTestCase) -> bool:
             "tool_name": test_case.tool,
             "fixture": context,
         },
+        unreadable_number_matches=rule.get("action") != "allow",
     )
 
 
