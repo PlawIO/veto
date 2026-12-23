@@ -1,5 +1,16 @@
 # veto-cli
 
+## 1.17.4
+
+### Patch Changes
+
+- [#263](https://github.com/PlawIO/veto/pull/263) [`77e958a`](https://github.com/PlawIO/veto/commit/77e958a2f748a93bffe0af85a91368ccc5dadc0e) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Correct the `npx` commands in the readme.
+
+- [#256](https://github.com/PlawIO/veto/pull/256) [`6c1565f`](https://github.com/PlawIO/veto/commit/6c1565fb9d0a7747a19f3d7db06532858a019192) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Preserve CLI command entries when publishing with npm 11.
+
+- Updated dependencies [[`c69c7e9`](https://github.com/PlawIO/veto/commit/c69c7e959468968a081a69bb830ecc7ba769718e), [`3f34e79`](https://github.com/PlawIO/veto/commit/3f34e79473a6ba5eaa436a60d3dd8f81eb8b41f4), [`6c1565f`](https://github.com/PlawIO/veto/commit/6c1565fb9d0a7747a19f3d7db06532858a019192)]:
+  - veto-sdk@2.15.0
+
 ## 1.17.3
 
 ### Patch Changes
