@@ -123,16 +123,22 @@ describe('finalizeToolCall', () => {
     expect(result.name).toBe('search_web');
   });
 
-  it('returns empty args for malformed JSON', () => {
+  it('returns malformed JSON as it is, for guard() to refuse', () => {
     const tc: PendingToolCall = { index: 0, id: 'tc_1', name: 'search_web', argumentsRaw: '{"unclosed' };
     const result = finalizeToolCall(tc);
-    expect(result.arguments).toEqual({});
+    expect(result.arguments).toBe('{"unclosed');
   });
 
-  it('returns empty args for array JSON (not object)', () => {
+  it('returns array JSON as it is, for guard() to refuse', () => {
     const tc: PendingToolCall = { index: 0, id: 'tc_1', name: 'search_web', argumentsRaw: '[1,2]' };
     const result = finalizeToolCall(tc);
-    expect(result.arguments).toEqual({});
+    expect(result.arguments).toEqual([1, 2]);
+  });
+
+  it('returns empty args when the call has none', () => {
+    const tc: PendingToolCall = { index: 0, id: 'tc_1', name: 'search_web', argumentsRaw: '' };
+    expect(finalizeToolCall(tc).arguments).toEqual({});
+    expect(finalizeToolCall({ ...tc, argumentsRaw: 'null' }).arguments).toEqual({});
   });
 });
 

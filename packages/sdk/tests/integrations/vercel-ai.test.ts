@@ -111,6 +111,20 @@ describe('Vercel AI SDK Middleware', () => {
       expect(toolCallPart.args).toBe('{"to":"safe@example.com","body":"sanitized"}');
     });
 
+    it('checks and rewrites the arguments where the AI SDK puts them', async () => {
+      const toolCall = { type: 'tool-call', toolCallId: 'tc_1', toolName: 'transfer_funds', input: '{"amount":12000}' };
+      const doGenerate = vi.fn().mockResolvedValue({ content: [toolCall] });
+      const veto = createMockVeto('allow');
+
+      await createVetoMiddleware(veto).wrapGenerate!({ doGenerate, doStream: vi.fn(), params: {}, model: {} });
+
+      expect(veto.validateToolCall).toHaveBeenCalledWith(
+        expect.objectContaining({ name: 'transfer_funds', arguments: { amount: 12000 } }),
+      );
+      expect(toolCall).toEqual({ ...toolCall, input: '{"modified":true}' });
+      expect(toolCall).not.toHaveProperty('args');
+    });
+
     it('should skip non-tool-call content parts', async () => {
       const veto = createMockVeto('allow');
       const middleware = createVetoMiddleware(veto);
@@ -445,7 +459,7 @@ describe('Vercel AI SDK Middleware', () => {
 
       expect(chunks.some(c => c.type === 'tool-call')).toBe(true);
       expect(veto.validateToolCall).toHaveBeenCalledWith(
-        expect.objectContaining({ arguments: {} }),
+        expect.objectContaining({ arguments: 'not-json' }),
       );
     });
   });

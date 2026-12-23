@@ -10,6 +10,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import yaml
 
+from veto.rules.condition_evaluator import evaluate_condition_collections
+from veto.rules.rule_files import load_rule_files, read_rule_file
 from veto.testing.types import (
     TestExpect,
     VetoTestCase,
@@ -17,6 +19,7 @@ from veto.testing.types import (
     VetoTestRunResult,
     VetoTestSuite,
 )
+from veto.utils.logger import create_logger
 
 
 def normalize_expected_decision(expected: str) -> str:
@@ -83,30 +86,25 @@ def load_suites(fixtures_path: str) -> tuple[list[VetoTestSuite], list[str]]:
 
 
 def load_rules(policy_path: str) -> List[Dict[str, Any]]:
-    """Load rules from policy YAML files."""
-    rules: List[Dict[str, Any]] = []
+    """Load rules from policy YAML files. Raises when a file can't be used.
+
+    A test against the rules that are left would pass or fail for the wrong reason.
+    """
     path = Path(policy_path).resolve()
-
+    logger = create_logger("warn")
     if path.is_file():
-        files = [path]
-    elif path.is_dir():
-        rules_dir = path / "rules"
-        if rules_dir.is_dir():
-            files = sorted(rules_dir.rglob("*.yaml")) + sorted(rules_dir.rglob("*.yml"))
-        else:
-            files = sorted(path.rglob("*.yaml")) + sorted(path.rglob("*.yml"))
+        loaded = read_rule_file(path, logger)
     else:
-        return rules
+        rules_dir = path / "rules"
+        folder = load_rule_files(rules_dir if rules_dir.is_dir() else path, True, logger)
+        if folder.no_rule_files is not None:
+            folder.problems.append(folder.no_rule_files)
+        loaded = folder
 
-    for f in files:
-        try:
-            parsed = yaml.safe_load(f.read_text())
-            if isinstance(parsed, dict) and "rules" in parsed:
-                rules.extend(parsed["rules"])
-        except Exception:
-            continue
-
-    return rules
+    problems = [*loaded.problems, *loaded.local_problems]
+    if problems:
+        raise ValueError("\n".join(problems))
+    return loaded.rules
 
 
 def evaluate_test_case(
@@ -121,8 +119,7 @@ def evaluate_test_case(
         if rule_tools and test_case.tool not in rule_tools:
             continue
 
-        conditions = rule.get("conditions", [])
-        if conditions and not _evaluate_conditions(conditions, test_case):
+        if not _matches_conditions(rule, test_case):
             continue
 
         action = rule.get("action", "allow")
@@ -140,42 +137,30 @@ def evaluate_test_case(
     return "allow", None
 
 
-def _evaluate_conditions(conditions: List[Dict[str, Any]], test_case: VetoTestCase) -> bool:
-    """Simplified condition evaluator for test fixtures."""
-    for cond in conditions:
-        field = cond.get("field", "")
-        operator = cond.get("operator", "")
-        value = cond.get("value")
+def _matches_conditions(rule: Dict[str, Any], test_case: VetoTestCase) -> bool:
+    """Compare the way the engine does, so a passing test means the rule works."""
+    context = test_case.context or {}
 
-        if field.startswith("arguments."):
-            actual = test_case.arguments.get(field[len("arguments."):])
-        elif field.startswith("context."):
-            actual = (test_case.context or {}).get(field[len("context."):])
-        else:
-            actual = test_case.arguments.get(field)
-            if actual is None and test_case.context:
-                actual = test_case.context.get(field)
+    def with_fixture_context(condition: Dict[str, Any]) -> Dict[str, Any]:
+        root, _, name = str(condition.get("field", "")).partition(".")
+        if root != "context" or name.partition(".")[0] not in context:
+            return condition
+        return {**condition, "field": f"fixture.{name}"}
 
-        if operator == "equals" and actual != value:
-            return False
-        elif operator == "not_equals" and actual == value:
-            return False
-        elif operator == "contains" and (actual is None or str(value) not in str(actual)):
-            return False
-        elif operator == "greater_than" and (actual is None or value is None or float(actual) <= float(value)):
-            return False
-        elif operator == "less_than" and (actual is None or value is None or float(actual) >= float(value)):
-            return False
-        elif operator == "in" and actual not in (value if isinstance(value, list) else [value]):
-            return False
-        elif operator == "not_in" and actual in (value if isinstance(value, list) else [value]):
-            return False
-        elif operator == "exists" and actual is None:
-            return False
-        elif operator == "not_exists" and actual is not None:
-            return False
-
-    return True
+    groups = rule.get("condition_groups")
+    return evaluate_condition_collections(
+        conditions=[with_fixture_context(item) for item in rule.get("conditions") or []],
+        condition_groups=[[with_fixture_context(item) for item in group] for group in groups]
+        if groups
+        else None,
+        context={
+            **context,
+            **test_case.arguments,
+            "arguments": test_case.arguments,
+            "tool_name": test_case.tool,
+            "fixture": context,
+        },
+    )
 
 
 def run_tests(

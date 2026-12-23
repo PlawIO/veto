@@ -130,6 +130,9 @@ def _parse_clock_to_minutes(raw: str) -> Optional[int]:
 def _normalize_time_window(
     expected: Any,
 ) -> Optional[tuple[int, int, str, Optional[set[str]]]]:
+    if isinstance(expected, str):
+        start, _, end = expected.partition("-")
+        expected = {"start": start, "end": end, "timezone": "UTC"}
     if not isinstance(expected, Mapping):
         return None
 
@@ -192,8 +195,8 @@ def _get_zoned_day_and_minute(
     timestamp: datetime, timezone_name: str
 ) -> Optional[tuple[str, int]]:
     try:
-        zone = ZoneInfo(timezone_name)
-    except (ZoneInfoNotFoundError, ValueError):
+        zone = timezone.utc if timezone_name == "UTC" else ZoneInfo(timezone_name)
+    except (ZoneInfoNotFoundError, ValueError, OSError):
         return None
 
     try:
@@ -214,7 +217,7 @@ def _previous_day(day: str) -> str:
     return DAY_ORDER[(index + len(DAY_ORDER) - 1) % len(DAY_ORDER)]
 
 
-def _evaluate_time_window(
+def evaluate_time_window(
     field_value: Any, expected: Any
 ) -> Optional[tuple[bool, bool]]:
     normalized = _normalize_time_window(expected)
@@ -368,10 +371,10 @@ def evaluate_legacy_condition(field_value: Any, operator: str, expected: Any) ->
             return not any(e.lower() == lower if isinstance(e, str) else e == field_value for e in expected)
         return field_value not in expected
     if operator == "within_hours":
-        result = _evaluate_time_window(field_value, expected)
+        result = evaluate_time_window(field_value, expected)
         return bool(result and result[0] and result[1])
     if operator == "outside_hours":
-        result = _evaluate_time_window(field_value, expected)
+        result = evaluate_time_window(field_value, expected)
         return bool(result and result[0] and not result[1])
     return False
 

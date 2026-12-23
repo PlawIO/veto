@@ -8,7 +8,9 @@ rules:
     action: block
     tools: [go_to_url]
     conditions:
-      - expression: "arguments.url contains 'malware'"
+      - field: arguments.url
+        operator: contains
+        value: "malware"
   - id: block-admin-pages
     name: Block Admin Pages
     description: Prevent navigating to admin panels
@@ -16,7 +18,9 @@ rules:
     action: block
     tools: [go_to_url]
     conditions:
-      - expression: "arguments.url contains '/admin'"
+      - field: arguments.url
+        operator: contains
+        value: "/admin"
   - id: block-sensitive-input
     name: Block Password Input
     description: Block typing passwords into forms
@@ -24,4 +28,6 @@ rules:
     action: block
     tools: [input_text]
     conditions:
-      - expression: "arguments.text contains 'password123'"
+      - field: arguments.text
+        operator: contains
+        value: "password123"

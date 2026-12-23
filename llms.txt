@@ -44,7 +44,7 @@ from veto import protect
 safe = await protect(tools)
 ```
 
-`protect(tools)` loads local `./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present. Without local policy or explicit options, it uses `@veto/safe-defaults` in observe mode, warning/logging suspicious destructive shell, sensitive file mutation, database mutation, and network money-movement patterns without hard blocking.
+`protect(tools)` loads local `./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present. If Veto can't use a rule file, strict mode refuses every call and names the file. Without local policy or explicit options, it enforces the built-in packs that fit the tools' names, such as `@veto/financial` for `transfer_funds`. When none fits, it uses `@veto/safe-defaults` in observe mode, warning/logging suspicious destructive shell, sensitive file mutation, database mutation, and network money-movement patterns without hard blocking.
 
 ## Add local policy
 
@@ -54,10 +54,14 @@ npx --package veto-cli@latest veto init
 
 Creates `./veto/veto.config.yaml` and `./veto/rules/defaults.yaml` with strict local deny rules.
 
+Every rule file starts with `version: "1.0"`:
+
 ```yaml
+version: "1.0"
 rules:
   - id: block-large-transfers
     name: Block transfers over $1,000
+    description: Amount exceeds limit
     enabled: true
     severity: high
     action: block

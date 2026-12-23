@@ -490,6 +490,9 @@ export class VetoCloudClient {
       objectPayload.rules,
       objectPayload.data
     );
+    if (!rules) {
+      throw new Error("The server's answer has no list of rules, so Veto can't tell which calls to refuse.");
+    }
     const outputRules = this.extractArray<OutputRule>(
       objectPayload.outputRules,
       objectPayload.output_rules
@@ -501,14 +504,8 @@ export class VetoCloudClient {
     };
   }
 
-  private extractArray<T>(...candidates: unknown[]): T[] {
-    for (const candidate of candidates) {
-      if (Array.isArray(candidate)) {
-        return candidate as T[];
-      }
-    }
-
-    return [];
+  private extractArray<T>(...candidates: unknown[]): T[] | undefined {
+    return candidates.find((candidate) => Array.isArray(candidate)) as T[] | undefined;
   }
 
   private async fetchWithTimeout(

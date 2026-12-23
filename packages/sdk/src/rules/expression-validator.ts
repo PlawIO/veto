@@ -19,6 +19,7 @@ import { RuleLoader, type YamlParser } from './loader.js';
 import { compile, evaluate } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
 import { evaluateConditionCollections } from './condition-evaluator.js';
+import { describeLoadError, findLocalRuleProblems } from './rule-problems.js';
 
 export interface ExpressionValidatorConfig {
   rulesDir?: string;
@@ -42,6 +43,7 @@ export class ExpressionValidator {
   private readonly config: ExpressionValidatorConfig;
   private readonly ruleLoader: RuleLoader;
   private readonly compiledCache = new Map<string, ASTNode>();
+  private checked: { rules: readonly Rule[]; problems: string[] } = { rules: [], problems: [] };
   private isInitialized = false;
 
   constructor(options: ExpressionValidatorOptions) {
@@ -57,7 +59,7 @@ export class ExpressionValidator {
   async initialize(): Promise<void> {
     if (this.isInitialized) return;
 
-    if (this.config.rulesDir && this.config.yamlParser) {
+    if (this.config.rulesDir) {
       this.ruleLoader.loadFromDirectory(
         this.config.rulesDir,
         this.config.recursiveRuleSearch ?? true,
@@ -78,6 +80,11 @@ export class ExpressionValidator {
   async validate(context: ValidationContext): Promise<ValidationResult> {
     if (!this.isInitialized) {
       await this.initialize();
+    }
+
+    const loadError = describeLoadError([...this.ruleLoader.getLoadProblems(), ...this.checkRules()]);
+    if (loadError) {
+      return { decision: 'deny', reason: loadError };
     }
 
     const rules = this.ruleLoader.getRulesForTool(context.toolName);
@@ -118,6 +125,15 @@ export class ExpressionValidator {
           };
         }
 
+        if (rule.action === 'require_approval' || rule.action === 'require_payment') {
+          const needs = rule.action === 'require_approval' ? 'an approval' : 'a payment';
+          return {
+            decision: 'deny',
+            reason: `${rule.description ?? `Matched rule: ${rule.name}`} (needs ${needs}, which this validator can't ask for)`,
+            metadata: { ruleId: rule.id, ruleName: rule.name },
+          };
+        }
+
         if (rule.action === 'allow') {
           return {
             decision: 'allow',
@@ -128,6 +144,16 @@ export class ExpressionValidator {
     }
 
     return { decision: 'allow' };
+  }
+
+  /** The loader builds a new list whenever its rules change, so each list is checked once. */
+  private checkRules(): string[] {
+    const { allRules } = this.ruleLoader.getRules();
+    if (this.checked.rules !== allRules) {
+      this.checked = { rules: allRules, problems: findLocalRuleProblems(allRules) };
+      for (const problem of this.checked.problems) this.logger.error(problem);
+    }
+    return this.checked.problems;
   }
 
   toNamedValidator(): NamedValidator {

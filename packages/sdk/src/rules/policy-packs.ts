@@ -159,6 +159,12 @@ export function resolvePolicyPackExtends(
     );
   }
 
+  for (const list of ['rules', 'output_rules']) {
+    if ((policyData[list] ?? null) !== null && !Array.isArray(policyData[list])) {
+      throw new Error(`"${list}" must be a list. Start each rule with a dash.`);
+    }
+  }
+
   const normalizedPackName = normalizePolicyPackName(policyData.extends);
   const packPath = resolveBuiltInPolicyPackPath(normalizedPackName);
   const packContent = readFileSync(packPath, 'utf-8');

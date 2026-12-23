@@ -16,6 +16,7 @@ from typing import Any
 
 from veto.cloud.client import VetoCloudClient, VetoCloudConfig
 from veto.core.veto import Veto, VetoOptions
+from veto.rules.rule_files import read_rule_file
 from veto.receipts import (
     append_receipt,
     build_decision_receipt,
@@ -26,6 +27,7 @@ from veto.receipts import (
     verify_file,
     verify_receipt_chain,
 )
+from veto.utils.logger import create_logger
 
 DEFAULT_RECEIPTS_PATH = Path(".veto/receipts.ndjson")
 
@@ -136,18 +138,6 @@ def _load_pyyaml() -> Any:
         ) from exc
 
     return yaml
-
-
-def _load_policy_validator() -> tuple[type[Exception], Any]:
-    try:
-        from veto.rules.schema_validator import PolicySchemaError, validate_policy_ir
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "jsonschema is required to validate policy files. Install it with "
-            "`pip install 'veto[rules]'`."
-        ) from exc
-
-    return PolicySchemaError, validate_policy_ir
 
 
 def _write_yaml(path: Path, data: dict[str, Any], *, force: bool) -> bool:
@@ -397,27 +387,10 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 def _cmd_validate_policy(args: argparse.Namespace) -> int:
     path = Path(args.path)
-    try:
-        yaml = _load_pyyaml()
-        policy_error_type, validate_policy_ir = _load_policy_validator()
-        data = yaml.safe_load(path.read_text(encoding="utf-8"))
-        try:
-            validate_policy_ir(data)
-        except policy_error_type as exc:
-            payload = _error("policy_invalid", str(exc))
-            _print(payload, json_output=args.json)
-            return 1
-    except ModuleNotFoundError as exc:
-        payload = _error(
-            "missing_optional_dependency",
-            str(exc),
-            next_step="pip install 'veto[rules]'",
-        )
-        _print(payload, json_output=args.json)
-        return 1
-    except Exception as exc:
-        payload = _error("policy_validate_failed", f"Failed to validate {path}: {exc}")
-        _print(payload, json_output=args.json)
+    loaded = read_rule_file(path.resolve(), create_logger("warn"))
+    problems = [*loaded.problems, *loaded.local_problems]
+    if problems:
+        _print(_error("policy_invalid", "\n".join(problems)), json_output=args.json)
         return 1
 
     _print(_ok({"path": str(path)}), json_output=args.json)

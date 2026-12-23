@@ -352,14 +352,15 @@ describe('protect', () => {
     await expect(wrapped[0].handler({ any: 'value' })).resolves.toBe('allowed');
   });
 
-  it('falls through when local policy discovery hits broken filesystem entries', async () => {
+  it('refuses when the local rules folder has a link to something that is not there', async () => {
     mkdirSync(join(testDir, 'veto', 'rules'), { recursive: true });
     symlinkSync(join(testDir, 'missing-rules-dir'), join(testDir, 'veto', 'rules', 'broken-link'));
     const tool = createTool('non_matching_tool', 'allowed');
 
     const wrapped = await protect([tool], { logLevel: 'silent' });
 
-    await expect(wrapped[0].handler({ any: 'value' })).resolves.toBe('allowed');
+    await expect(wrapped[0].handler({ any: 'value' })).rejects.toThrow(/broken-link is a link to something that isn't there/);
+    expect(tool.handler).not.toHaveBeenCalled();
   });
 
   it('re-evaluates heuristics on repeated no-options calls instead of reusing allow-all state', async () => {

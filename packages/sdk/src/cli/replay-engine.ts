@@ -7,13 +7,15 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { compile as compileExpression, evaluate, type ASTNode } from '../compiler/index.js';
 import { RuleLoader } from '../rules/loader.js';
 import { evaluateConditionCollections } from '../rules/condition-evaluator.js';
+import { findLocalRuleProblems } from '../rules/rule-problems.js';
 import type { Rule } from '../rules/types.js';
 import { silentLogger } from '../utils/logger.js';
+import { readRulesLocation } from './policy-paths.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -521,8 +523,17 @@ export function getPathType(inputPath: string): 'file' | 'directory' {
   throw new Error(`Path must be a file or directory: ${inputPath}`);
 }
 
+/** Throws when the SDK would refuse every call with these rules, because a preview without them would be wrong. */
 export function createSnapshotFromLoader(kind: SnapshotKind, source: string, loader: RuleLoader): PolicySnapshot {
   const loaded = loader.getRules();
+  const problems = [
+    ...loader.getLoadProblems(),
+    ...findLocalRuleProblems(loaded.allRules, loaded.allOutputRules).map((problem) => `${source}: ${problem}`),
+  ];
+  if (problems.length > 0) {
+    throw new Error(problems.join('\n'));
+  }
+
   const rulesByTool = new Map<string, Rule[]>();
 
   for (const [toolName, rules] of loaded.rulesByTool.entries()) {
@@ -538,6 +549,13 @@ export function createSnapshotFromLoader(kind: SnapshotKind, source: string, loa
   };
 }
 
+/** A veto/ folder names its rules folder in its config. Any other folder holds the rules itself. */
+function locateRules(dir: string): { rulesDir: string; recursiveRules: boolean } {
+  const isVetoDir = existsSync(join(dir, 'veto.config.yaml'))
+    || (basename(dir) === 'veto' && existsSync(join(dir, 'rules')));
+  return isVetoDir ? readRulesLocation(dir) : { rulesDir: dir, recursiveRules: true };
+}
+
 export function loadPolicySnapshot(inputPath: string): PolicySnapshot {
   const resolvedPath = resolve(inputPath);
   const pathType = getPathType(resolvedPath);
@@ -549,6 +567,7 @@ export function loadPolicySnapshot(inputPath: string): PolicySnapshot {
     return createSnapshotFromLoader('file', resolvedPath, loader);
   }
 
-  loader.loadFromDirectory(resolvedPath, true);
+  const { rulesDir, recursiveRules } = locateRules(resolvedPath);
+  loader.loadFromDirectory(rulesDir, recursiveRules);
   return createSnapshotFromLoader('directory', resolvedPath, loader);
 }

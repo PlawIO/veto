@@ -367,7 +367,7 @@ export function evaluateRulesLocally(
   options: LocalEvalOptions = {},
 ): LocalEvalResult {
   for (const rule of rules) {
-    if (!rule.enabled) continue;
+    if (rule.enabled === false) continue;
 
     if (rule.tools && rule.tools.length > 0 && !rule.tools.includes(toolName)) continue;
 

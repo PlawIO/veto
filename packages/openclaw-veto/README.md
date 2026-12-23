@@ -67,9 +67,11 @@ Example:
 ### File access
 
 ```yaml
+version: "1.0"
 rules:
   - id: block-sensitive-files
     name: Block sensitive file reads
+    description: Reading secrets is not allowed
     enabled: true
     severity: critical
     action: block
@@ -78,15 +80,16 @@ rules:
       - field: arguments.path
         operator: matches
         value: "(^|/)(\\.env|id_rsa|id_ed25519)$"
-    message: Reading secrets is not allowed
 ```
 
 ### Shell commands
 
 ```yaml
+version: "1.0"
 rules:
   - id: require-approval-for-destructive-shell
     name: Require approval for destructive shell commands
+    description: Destructive shell commands require approval
     enabled: true
     severity: high
     action: require_approval
@@ -95,24 +98,24 @@ rules:
       - field: arguments.command
         operator: matches
         value: "\\b(rm -rf|sudo rm|shutdown|reboot)\\b"
-    message: Destructive shell commands require approval
 ```
 
 ### External APIs
 
 ```yaml
+version: "1.0"
 rules:
   - id: block-unapproved-webhooks
     name: Block outbound requests to unapproved domains
+    description: Outbound API calls must target approved domains
     enabled: true
     severity: high
     action: block
     tools: [http_request, fetch]
     conditions:
       - field: arguments.url
-        operator: not_matches
-        value: "^https://(api\\.)?(example\\.com|stripe\\.com|slack\\.com)/"
-    message: Outbound API calls must target approved domains
+        operator: matches
+        value: "^(?!https://(api\\.)?(example\\.com|stripe\\.com|slack\\.com)/)"
 ```
 
 ## What the plugin does

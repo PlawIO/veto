@@ -64,8 +64,8 @@ jobs:
       - name: Smoke release artifacts
         run: pnpm smoke:release-artifacts
 
-      - name: Smoke TS base package without runtime dependencies
-        run: pnpm smoke:ts-base-no-deps
+      - name: Smoke TS base package without optional peers
+        run: pnpm smoke:ts-base
 
       - name: Typecheck
         run: pnpm turbo typecheck --filter='./packages/*'
@@ -86,8 +86,8 @@ jobs:
           cache: "pip"
           cache-dependency-path: packages/sdk-python/pyproject.toml
 
-      - name: Smoke base wheel without runtime dependencies
-        run: python scripts/smoke-python-base-no-deps.py
+      - name: Smoke base wheel without extras
+        run: python scripts/smoke-python-base.py
 
       - name: Install dependencies
         working-directory: packages/sdk-python

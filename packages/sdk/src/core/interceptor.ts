@@ -67,6 +67,18 @@ export interface InterceptorOptions {
   ) => void | Promise<void>;
   /** Optional output validator for post-execution output checks */
   outputValidator?: OutputValidationEngine;
+  /** True in the modes that never stop a tool for want of an approval. */
+  onlyRecords?: boolean;
+}
+
+/** Nobody can approve a call while it runs, so one that still needs an approval is refused. */
+function denyUnapproved(result: ValidationResult): ValidationResult {
+  if (result.decision !== 'require_approval') return result;
+  return {
+    ...result,
+    decision: 'deny',
+    reason: result.reason ? `Approval required: ${result.reason}` : 'Approval required',
+  };
 }
 
 /**
@@ -202,6 +214,7 @@ export class Interceptor {
     result: ValidationResult
   ) => void | Promise<void>;
   private readonly outputValidator?: OutputValidationEngine;
+  private readonly onlyRecords: boolean;
 
   constructor(options: InterceptorOptions) {
     this.logger = options.logger;
@@ -217,6 +230,7 @@ export class Interceptor {
     this.onAfterValidation = options.onAfterValidation;
     this.onDenied = options.onDenied;
     this.outputValidator = options.outputValidator;
+    this.onlyRecords = options.onlyRecords ?? false;
   }
 
   private buildCustomContext(call: ToolCall): Record<string, unknown> | undefined {
@@ -288,14 +302,11 @@ export class Interceptor {
       this.budgetTracker?.releaseReservation(budgetReservation);
       throw error;
     }
-    const validationResult = aggregatedResult.finalResult;
+    const { finalArguments } = aggregatedResult;
+    const validationResult = this.onlyRecords
+      ? aggregatedResult.finalResult
+      : denyUnapproved(aggregatedResult.finalResult);
     const isShadowOverride = validationResult.metadata?.shadow === true;
-
-    // Determine final arguments (may be modified by validators)
-    const finalArguments =
-      validationResult.decision === 'modify' && validationResult.modifiedArguments
-        ? validationResult.modifiedArguments
-        : call.arguments;
 
     // Record in history. Use the *final* arguments — these are what the tool
     // actually executed against, so the audit trail matches reality. Earlier

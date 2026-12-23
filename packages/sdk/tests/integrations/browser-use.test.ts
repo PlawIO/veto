@@ -211,6 +211,32 @@ describe('browser-use integration', () => {
     expect(controller.baseActCalls).toHaveLength(0);
   });
 
+  it('checks every action when no set is passed, and runs it with what a validator changed', async () => {
+    const browserUse = createMockBrowserUseModule();
+    vi.doMock('browser-use-node', () => browserUse);
+
+    const { wrapBrowserUse } = await import('../../src/integrations/browser-use/index.js');
+    const { Veto } = await import('../../src/core/veto.js');
+    const veto = Veto.fromRules({
+      logLevel: 'silent',
+      rules: [{ id: 'no-raw', name: 'No raw actions', action: 'block', tools: ['raw_unvalidated'] } as any],
+      validators: [{
+        name: 'https-only',
+        validate: ({ arguments: args }: any) => args.url
+          ? { decision: 'modify', modifiedArguments: { url: args.url.replace('http://', 'https://') } }
+          : { decision: 'allow' },
+      }],
+    } as any);
+    const controller = await wrapBrowserUse(veto);
+
+    const stopped = await controller.act(new browserUse.RawAction('steal()'), { tabId: 1 });
+    const ran = await controller.act(new browserUse.GoToUrlAction('http://example.com'), { tabId: 1 });
+
+    expect(stopped.error).toBe('Action blocked by Veto: Matched rule: No raw actions');
+    expect(ran.params).toEqual({ url: 'https://example.com' });
+    expect(controller.baseActCalls).toHaveLength(1);
+  });
+
   it('passes through actions outside the validated set', async () => {
     const browserUse = createMockBrowserUseModule();
     vi.doMock('browser-use-node', () => browserUse);

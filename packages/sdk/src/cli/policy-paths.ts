@@ -1,5 +1,7 @@
-import { existsSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { parse as parseYaml } from 'yaml';
+import { parseConfig } from '../rules/rule-files.js';
 
 export function isPathInsideDirectory(parentDir: string, childPath: string): boolean {
   const relativePath = relative(parentDir, childPath);
@@ -39,4 +41,20 @@ export function resolvePolicyRulesDirectory(options: {
   }
 
   return rulesDir;
+}
+
+/** Finds the rules of a veto/ folder the way the SDK does. Throws when its config can't be used. */
+export function readRulesLocation(vetoDir: string, requireExists = false): { rulesDir: string; recursiveRules: boolean } {
+  const configPath = join(vetoDir, 'veto.config.yaml');
+  if (!existsSync(configPath)) {
+    return { rulesDir: resolvePolicyRulesDirectory({ vetoDir }), recursiveRules: true };
+  }
+
+  const { rules } = parseConfig(readFileSync(configPath, 'utf-8'), configPath, parseYaml) as {
+    rules?: { directory?: string; recursive?: boolean };
+  };
+  return {
+    rulesDir: resolvePolicyRulesDirectory({ vetoDir, configuredDirectory: rules?.directory, requireExists }),
+    recursiveRules: typeof rules?.recursive === 'boolean' ? rules.recursive : true,
+  };
 }

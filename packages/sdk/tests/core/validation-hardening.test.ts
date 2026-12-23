@@ -75,8 +75,8 @@ describe('validation hardening — budget tokens', () => {
 
     const matched = errors.find(
       (line) =>
-        line.includes('unsafe `matches` regex') &&
-        line.includes('"ruleId":"groups-broken"'),
+        line.includes('groups-broken') &&
+        line.includes('could take too long to check'),
     );
     expect(matched).toBeDefined();
   });

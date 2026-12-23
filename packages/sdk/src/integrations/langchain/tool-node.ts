@@ -8,8 +8,74 @@ export interface VetoToolNodeOptions {
   onDeny?: (toolName: string, args: Record<string, unknown>, reason: string) => void | Promise<void>;
 }
 
+interface NodeToolCall {
+  name: string;
+  args: Record<string, unknown>;
+  id?: string;
+}
+
+interface PendingCalls {
+  /** The calls that LangGraph's ToolNode would run. */
+  calls: NodeToolCall[];
+  /** The state for a ToolNode that should run only these. */
+  withCalls: (calls: NodeToolCall[]) => unknown;
+}
+
 async function loadOptionalModule<T>(moduleName: string): Promise<T> {
   return await import(moduleName) as T;
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function isFromModel(message: any): boolean {
+  return Array.isArray(message?.tool_calls) || message?.getType?.() === 'ai' || message?._getType?.() === 'ai';
+}
+
+function findCalls(state: any): PendingCalls {
+  // Send('tools', { ...state, lg_tool_call }) asks for this one call only.
+  if (isObject(state) && 'lg_tool_call' in state) {
+    return {
+      calls: [state.lg_tool_call as NodeToolCall],
+      withCalls: ([call]) => ({ ...state, lg_tool_call: call }),
+    };
+  }
+
+  const messages: unknown = Array.isArray(state) ? state : state?.messages;
+  if (!Array.isArray(messages)) {
+    throw new Error(
+      'Veto found no messages in this state, so it can\'t check which tools LangGraph would run. '
+      + 'Pass what LangGraph gives a node: { messages }, a list of messages, or { lg_tool_call }.'
+    );
+  }
+
+  // LangGraph runs the calls in the model's latest message, even when other messages follow it.
+  let index = messages.length - 1;
+  while (index >= 0 && !isFromModel(messages[index])) index -= 1;
+  const message = messages[index];
+  const answered = new Set(messages.map((item) => item?.tool_call_id).filter((id) => id !== undefined));
+  const calls: NodeToolCall[] = message?.tool_calls ?? [];
+
+  return {
+    calls: calls.filter(({ id }) => id === undefined || !answered.has(id)),
+    withCalls: (replacements) => {
+      if (replacements.length === calls.length && replacements.every((call, i) => call === calls[i])) return state;
+      const copy = Object.assign(Object.create(Object.getPrototypeOf(message)), message, { tool_calls: replacements });
+      const changed = messages.map((item, position) => (position === index ? copy : item));
+      return Array.isArray(state) ? changed : { ...state, messages: changed };
+    },
+  };
+}
+
+/** Puts the messages for denied calls in front of what the ToolNode returned for the others. */
+function addDenials(state: unknown, denials: unknown[], result: any): unknown {
+  if (!Array.isArray(result)) return { ...result, messages: [...denials, ...(result?.messages ?? [])] };
+  if (Array.isArray(state) && result.every((item) => isObject(item) && 'tool_call_id' in item)) {
+    return [...denials, ...result];
+  }
+  // A tool returned a Command, so LangGraph takes a list with one update per item.
+  return [Array.isArray(state) ? denials : { messages: denials }, ...result];
 }
 
 /**
@@ -47,44 +113,31 @@ export function createVetoToolNode(
   const onAllow = options?.onAllow;
   const onDeny = options?.onDeny;
 
-  return async (state: { messages: any[] }) => {
-    const lastMessage = state.messages[state.messages.length - 1];
+  return async (state: any) => {
+    const { calls, withCalls } = findCalls(state);
 
-    const toolCalls: Array<{ name: string; args: Record<string, unknown>; id?: string }> =
-      lastMessage?.tool_calls ?? [];
+    // Validate ALL tool calls before running any.
+    const approved: NodeToolCall[] = [];
+    const denied: Array<{ callId: string; reason: string }> = [];
 
-    if (toolCalls.length === 0) {
-      return toolNode.invoke(state);
-    }
-
-    // Validate ALL tool calls before deciding.
-    // Track denied by index to avoid ID mismatch when tool calls lack an explicit id.
-    const denied: Array<{ callId: string; reason: string; index: number }> = [];
-    const deniedIndices = new Set<number>();
-
-    for (let i = 0; i < toolCalls.length; i++) {
-      const tc = toolCalls[i];
-      const callId = tc.id ?? generateToolCallId();
-
-      const result = await veto.validateToolCall({
-        id: callId,
-        name: tc.name,
-        arguments: tc.args ?? {},
-      });
+    for (const call of calls) {
+      const callId = call.id ?? generateToolCallId();
+      const args = call.args ?? {};
+      const result = await veto.validateToolCall({ id: callId, name: call.name, arguments: args });
 
       if (!result.allowed) {
         const reason = result.validationResult?.reason ?? 'Policy violation';
-        denied.push({ callId, reason, index: i });
-        deniedIndices.add(i);
-        if (onDeny) await onDeny(tc.name, tc.args, reason);
-      } else {
-        if (onAllow) await onAllow(tc.name, tc.args);
+        denied.push({ callId, reason });
+        if (onDeny) await onDeny(call.name, args, reason);
+        continue;
       }
+
+      if (onAllow) await onAllow(call.name, args);
+      const changed = JSON.stringify(result.finalArguments) !== JSON.stringify(args);
+      approved.push(changed ? { ...call, args: result.finalArguments } : call);
     }
 
-    if (denied.length === 0) {
-      return toolNode.invoke(state);
-    }
+    if (denied.length === 0) return toolNode.invoke(withCalls(approved));
 
     // Build denial messages
     let ToolMessage: any;
@@ -104,19 +157,10 @@ export function createVetoToolNode(
     );
 
     // If ALL calls denied, return denials only
-    if (denied.length === toolCalls.length) {
-      return { messages: denialMessages };
+    if (approved.length === 0) {
+      return Array.isArray(state) ? denialMessages : { messages: denialMessages };
     }
 
-    // Partial denial — execute allowed calls, merge with denial messages
-    const allowedCalls = toolCalls.filter((_: any, idx: number) => !deniedIndices.has(idx));
-    const modifiedMessages = [...state.messages];
-    const lastMsg = modifiedMessages[modifiedMessages.length - 1];
-    modifiedMessages[modifiedMessages.length - 1] = { ...lastMsg, tool_calls: allowedCalls };
-
-    const allowedResult = await toolNode.invoke({ ...state, messages: modifiedMessages });
-    return {
-      messages: [...denialMessages, ...(allowedResult?.messages ?? [])],
-    };
+    return addDenials(state, denialMessages, await toolNode.invoke(withCalls(approved)));
   };
 }

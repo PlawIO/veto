@@ -20,7 +20,9 @@ const safeTools = await protect(tools);
 const agent = createAgent({ tools: safeTools });
 ```
 
-`protect(tools)` is the public entrypoint. It loads `./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present. Without local policy or explicit options, it uses the built-in `@veto/safe-defaults` pack in observe mode: suspicious destructive shell, file, database, or money-movement network patterns are warned/logged, not blocked.
+`protect(tools)` is the public entrypoint. It loads `./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present. Without local policy or explicit options, it enforces the built-in packs that fit your tools' names, such as `@veto/financial` for `transfer_funds`. When none fits, it uses `@veto/safe-defaults` in observe mode: suspicious destructive shell, file, database, or money-movement network patterns are warned/logged, not blocked.
+
+`tools` can be a list, or an object keyed by tool name such as the one Vercel AI SDK takes. You get the same shape back.
 
 ## 60-second denied call
 
@@ -60,9 +62,12 @@ npx --package veto-cli@latest veto init
 For public no-install CLI usage, use the owned `veto-cli` package form: `npx --package veto-cli@latest veto ...`. The unscoped `veto` npm name is reserved/local pending transfer; `veto-cli` and `veto-sdk` bins remain compatibility paths for existing users.
 
 ```yaml
+# veto/rules/transfers.yaml
+version: "1.0"
 rules:
   - id: block-large-transfers
     name: Block transfers over $1,000
+    description: Amount exceeds limit
     enabled: true
     severity: high
     action: block
@@ -74,6 +79,18 @@ rules:
 ```
 
 Actions are `block`, `allow`, `warn`, `log`, and `require_approval`.
+
+### If Veto can't use your rules
+
+In strict mode, the default, Veto refuses every call when a rule file is missing, can't be read or has a mistake in it. The refusal and the startup log name the file and say what to fix, and `veto.getRuntimeInfo().rulesLoadError` holds the same text. In `log` and `shadow` mode your tools keep running and the startup log shows the problem.
+
+A project that only sets a budget needs a rule file too. This one is enough:
+
+```yaml
+# veto/rules/none.yaml
+version: "1.0"
+rules: []
+```
 
 ## Runtime adapters
 
@@ -113,12 +130,19 @@ const safeCrewTool = wrapCrewAITool(veto, crewTool);
 Output rules can opt into NVIDIA GLiNER PII detection for semantic redaction or blocking beyond regex fallbacks. Enable it explicitly and provide `NVIDIA_API_KEY` or `VETO_NVIDIA_API_KEY`; the synchronous `validateOutput()` API remains regex-only, while wrapped tools and `validateOutputAsync()` run the detector when configured.
 
 ```yaml
+# veto/veto.config.yaml
+version: "1.0"
+mode: "strict"
 pii:
   enabled: true
   provider: "nvidia-gliner-pii"
   model: "nvidia/gliner-pii"
   threshold: 0.45
+```
 
+```yaml
+# veto/rules/pii.yaml
+version: "1.0"
 output_rules:
   - id: redact-pii
     name: Redact semantic PII
@@ -233,6 +257,8 @@ decision = await veto.guard("transfer_funds", {"amount": 1500})
 ```
 
 ### `veto.guard(toolName, args, context?)`
+
+Pass the tool's name as text and its arguments as an object. OpenAI sends arguments as JSON text, so parse them first. In strict mode Veto refuses a call it can't check and says what to pass.
 
 ```ts
 const result = await veto.guard("transfer_funds", { amount: 5000 });

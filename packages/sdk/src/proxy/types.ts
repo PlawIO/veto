@@ -9,7 +9,7 @@ export interface ProxyConfig {
   port: number;
   /** Upstream target URL. Default: https://api.openai.com */
   target: string;
-  /** Max bytes to buffer before giving up and flushing. Default: 1MB */
+  /** Largest answer with a tool call to check, in bytes. Strict mode blocks larger ones. Default: 1MB */
   maxBufferBytes: number;
   /** Path to veto config directory. Default: ./veto */
   configDir: string;

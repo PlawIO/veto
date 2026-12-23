@@ -1,15 +1,22 @@
 import { Veto } from './veto.js';
 import type { OutputRule, Rule } from '../rules/types.js';
 import type { ProtectOptions } from '../core/protect.js';
+import { EMPTY_API_KEY_PROBLEM, isEmptyApiKey } from '../core/api-key.js';
+import { listTools, restoreShape, type NamedTool, type ToolSet } from '../core/tool-functions.js';
 export type { ProtectMode, ProtectOptions } from '../core/protect.js';
 
-type ProtectInitSource = 'rules' | 'apiKey' | 'allow-all';
+type ProtectInitSource = 'rules' | 'apiKey' | 'no-rules';
 
 interface ProtectInitDecision {
   source: ProtectInitSource;
   rules: Rule[];
   outputRules: OutputRule[];
+  /** What to tell someone whose options lead to no rules. */
+  problem?: string;
 }
+
+const NO_RULES_PROBLEM = 'No rules were passed to protect(). This build of Veto, for browsers and Cloudflare Workers, '
+  + "can't read rule files or policy packs. Pass your rules in code: protect(tools, { rules }).";
 
 let _defaultInstance: Veto | null = null;
 const _instanceCache = new Map<string, Veto>();
@@ -47,11 +54,7 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(',')}}`;
 }
 
-function toToolsArray<T extends { name: string }>(input: T | T[]): T[] {
-  return Array.isArray(input) ? input : [input];
-}
-
-function buildInitDecision<T extends { name: string }>(
+function buildInitDecision<T extends NamedTool>(
   _tools: readonly T[],
   options: ProtectOptions
 ): ProtectInitDecision {
@@ -63,7 +66,7 @@ function buildInitDecision<T extends { name: string }>(
     };
   }
 
-  if (options.apiKey) {
+  if (options.apiKey?.trim()) {
     return {
       source: 'apiKey',
       rules: [],
@@ -72,9 +75,10 @@ function buildInitDecision<T extends { name: string }>(
   }
 
   return {
-    source: 'allow-all',
+    source: 'no-rules',
     rules: [],
     outputRules: [],
+    problem: isEmptyApiKey(options) ? EMPTY_API_KEY_PROBLEM : NO_RULES_PROBLEM,
   };
 }
 
@@ -100,10 +104,8 @@ function createCacheKey(options: ProtectOptions, decision: ProtectInitDecision):
   });
 }
 
-function createAllowAllInstance(options: ProtectOptions): Veto {
-  return Veto.fromRules({
-    rules: [],
-    outputRules: [],
+function toRuntimeOptions(options: ProtectOptions) {
+  return {
     mode: options.mode,
     logLevel: options.logLevel,
     sessionId: options.sessionId,
@@ -115,11 +117,23 @@ function createAllowAllInstance(options: ProtectOptions): Veto {
     onApprovalRequired: options.onApprovalRequired,
     budget: options.budget,
     costs: options.costs,
-  });
+  };
+}
+
+function createAllowAllInstance(options: ProtectOptions): Veto {
+  return Veto.fromRules({ ...toRuntimeOptions(options), rules: [], outputRules: [] });
 }
 
 function toInitError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+function notifyInitError(options: ProtectOptions, error: Error): void {
+  try {
+    options.onInitError?.(error);
+  } catch (callbackError) {
+    void callbackError;
+  }
 }
 
 function reportInitError(options: ProtectOptions, error: Error, allowAll: boolean): void {
@@ -128,11 +142,7 @@ function reportInitError(options: ProtectOptions, error: Error, allowAll: boolea
     : 'Veto initialization failed; failing closed and refusing to run tools unprotected';
   const metadata = { error: error.message };
 
-  try {
-    options.onInitError?.(error);
-  } catch (callbackError) {
-    void callbackError;
-  }
+  notifyInitError(options, error);
 
   if (options.logger) {
     options.logger.warn(message, metadata);
@@ -144,7 +154,7 @@ function reportInitError(options: ProtectOptions, error: Error, allowAll: boolea
   }
 }
 
-async function initializeVeto<T extends { name: string }>(tools: readonly T[], options: ProtectOptions): Promise<Veto> {
+async function initializeVeto<T extends NamedTool>(tools: readonly T[], options: ProtectOptions): Promise<Veto> {
   const decision = buildInitDecision(tools, options);
   const cacheKey = createCacheKey(options, decision);
 
@@ -157,26 +167,22 @@ async function initializeVeto<T extends { name: string }>(tools: readonly T[], o
 
   try {
     if (decision.source === 'apiKey') {
-      instance = await Veto.fromCloud({
-        apiKey: options.apiKey!,
-        endpoint: options.endpoint,
-      });
+      instance = await Veto.fromCloud({ ...toRuntimeOptions(options), apiKey: options.apiKey! });
+    } else if (decision.problem) {
+      instance = Veto.withoutRules(toRuntimeOptions(options), decision.problem);
     } else {
       instance = Veto.fromRules({
+        ...toRuntimeOptions(options),
         rules: decision.rules,
         outputRules: decision.outputRules,
-        mode: options.mode,
-        logLevel: options.logLevel,
-        sessionId: options.sessionId,
-        agentId: options.agentId,
-        userId: options.userId,
-        role: options.role,
-        apiKey: options.apiKey,
-        endpoint: options.endpoint,
-        onApprovalRequired: options.onApprovalRequired,
-        budget: options.budget,
-        costs: options.costs,
       });
+    }
+
+    if (instance.rulesLoadError) {
+      const rulesError = new Error(instance.rulesLoadError);
+      if (options.allowAllOnInitError === true) throw rulesError;
+      notifyInitError(options, rulesError);
+      options.logger?.warn(rulesError.message);
     }
   } catch (error) {
     const initError = toInitError(error);
@@ -192,35 +198,35 @@ async function initializeVeto<T extends { name: string }>(tools: readonly T[], o
   return instance;
 }
 
-export async function protect<T extends { name: string }>(
+export async function protect<T extends NamedTool>(
   tools: T[],
   options?: ProtectOptions
 ): Promise<T[]>;
-export async function protect<T extends { name: string }>(
+export async function protect<T extends NamedTool>(
   tool: T,
   options?: ProtectOptions
 ): Promise<T>;
-export async function protect<T extends { name: string }>(
-  input: T | T[],
+export async function protect<T extends ToolSet>(
+  tools: T,
   options?: ProtectOptions
-): Promise<T | T[]> {
+): Promise<T>;
+export async function protect(
+  input: object,
+  options?: ProtectOptions
+): Promise<object> {
+  const tools = listTools(input);
   if (options === undefined && _defaultInstance) {
-    return Array.isArray(input)
-      ? _defaultInstance.wrap(input)
-      : _defaultInstance.wrapTool(input);
+    return restoreShape(input, _defaultInstance.wrap(tools));
   }
 
   const normalizedOptions = options ?? {};
-  const tools = toToolsArray(input);
   const instance = await initializeVeto(tools, normalizedOptions);
 
   if (options === undefined) {
     _defaultInstance = instance;
   }
 
-  return Array.isArray(input)
-    ? instance.wrap(input)
-    : instance.wrapTool(input);
+  return restoreShape(input, instance.wrap(tools));
 }
 
 export function __resetProtectCacheForTests(): void {

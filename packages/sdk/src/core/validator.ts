@@ -34,6 +34,8 @@ export interface ValidationEngineOptions {
 export interface AggregatedValidationResult {
   /** Final decision after running all validators */
   finalResult: ValidationResult;
+  /** The arguments that were checked last, with every change validators made. The tool has to run with these. */
+  finalArguments: Record<string, unknown>;
   /** Results from individual validators */
   validatorResults: Array<{
     validatorName: string;
@@ -160,6 +162,7 @@ export class ValidationEngine {
         span?.end();
         return {
           finalResult: defaultResult,
+          finalArguments: context.arguments,
           validatorResults: [],
           totalDurationMs,
         };
@@ -210,13 +213,16 @@ export class ValidationEngine {
             });
             break;
           } else if (result.decision === 'modify' && result.modifiedArguments) {
-            // Update context with modified arguments for next validator
-            currentContext = {
-              ...currentContext,
-              arguments: result.modifiedArguments,
-            };
+            // Update context with modified arguments for next validator. Whoever calls guard()
+            // runs the tool with the arguments they asked about, so those have to pass every check.
+            if (context.source !== 'guard') {
+              currentContext = {
+                ...currentContext,
+                arguments: result.modifiedArguments,
+              };
+            }
             finalResult = result;
-          } else if (result.decision === 'allow') {
+          } else if (result.decision === 'allow' && (result.reason ?? result.metadata) !== undefined) {
             // Continue to next validator
             finalResult = result;
           }
@@ -271,6 +277,7 @@ export class ValidationEngine {
 
       return {
         finalResult,
+        finalArguments: currentContext.arguments,
         validatorResults,
         totalDurationMs,
       };

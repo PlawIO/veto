@@ -1,14 +1,15 @@
 """
 Browser-Use integration for Veto.
 
-Wraps browser-use's ``Tools`` class so that every browser action is validated
-through Veto Cloud before execution. Tool schemas are automatically synced
-to Veto Cloud for policy configuration.
+Wraps browser-use's ``Tools`` class so that every browser action is checked
+by Veto before it runs. It needs browser-use 0.7 or later, below 1.0: from 1.0
+on, the agent drives the browser by writing Python, so there are no separate
+actions to check.
 
 The integration works by subclassing ``Tools`` and overriding ``act()`` —
-the single dispatch point for all browser actions (navigate, click, input,
-scroll, search, extract, done, etc.). Each action is validated against
-Veto Cloud policies before the original implementation runs.
+the single dispatch point for all browser actions, built-in ones and the ones
+you add with ``@tools.action``. When calls are checked by Veto Cloud, the
+built-in actions are also synced to it for policy configuration.
 
 Usage::
 
@@ -24,6 +25,8 @@ Usage::
 from __future__ import annotations
 
 import logging
+from collections.abc import Collection
+from importlib.metadata import PackageNotFoundError, version
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -35,8 +38,8 @@ from veto.utils.id import generate_tool_call_id
 
 logger = logging.getLogger("veto.integrations.browser_use")
 
-# Default set of browser-use actions that are validated through Veto.
-# These names match the keys in the browser-use action registry.
+# The most common browser-use actions, to build your own set from. Every action
+# is checked when you don't pass a set.
 DEFAULT_VALIDATED_ACTIONS: set[str] = {
     "navigate",
     "search",
@@ -48,10 +51,28 @@ DEFAULT_VALIDATED_ACTIONS: set[str] = {
 }
 
 
+def _describe_unusable_browser_use() -> str:
+    install = "Install one that does with: pip install 'browser-use<1'"
+    try:
+        installed = version("browser-use")
+    except PackageNotFoundError:
+        return (
+            "browser-use is required for this integration. "
+            "Install it with: pip install 'browser-use<1'"
+        )
+    if int(installed.split(".")[0]) >= 1:
+        return (
+            f"wrap_browser_use() doesn't work with browser-use {installed}. From version 1.0 on, the "
+            "agent drives the browser by writing Python, so there are no separate actions for Veto "
+            f"to check. {install}"
+        )
+    return f"wrap_browser_use() needs browser-use 0.7 or later, and {installed} is installed. {install}"
+
+
 async def wrap_browser_use(
     veto: "Veto",
     *,
-    validated_actions: Optional[set[str]] = None,
+    validated_actions: Optional[Collection[str]] = None,
     on_allow: Any = None,
     on_deny: Any = None,
 ) -> Any:
@@ -59,22 +80,19 @@ async def wrap_browser_use(
     Create a browser-use ``Tools`` instance with Veto guardrails.
 
     Returns a drop-in replacement for ``browser_use.tools.service.Tools``
-    where every browser action in *validated_actions* is validated through
-    Veto Cloud before execution. Actions not in the set pass through
-    unvalidated.
+    that checks every browser action before it runs, including the ones you
+    add with ``@tools.action``.
 
-    Tool schemas are automatically extracted from the browser-use action
-    registry and synced to Veto Cloud, so policies can be configured
-    immediately via the Veto dashboard.
+    When calls are checked by Veto Cloud, tool schemas are automatically
+    extracted from the browser-use action registry and synced to it, so
+    policies can be configured immediately via the Veto dashboard.
 
     Args:
         veto:
             An initialized ``Veto`` instance.
         validated_actions:
-            Set of action names to validate. Defaults to
-            ``{"navigate", "search", "click", "input", "extract",
-            "scroll", "done"}``.  Pass a custom set to validate
-            only specific actions.
+            Names of the only actions to check. Every other action then
+            runs unchecked. Leave it out to check them all.
         on_allow:
             Optional async callback ``(action_name: str, params: dict) -> None``
             called when an action is allowed by Veto.
@@ -87,21 +105,21 @@ async def wrap_browser_use(
         A ``Tools`` instance with Veto validation injected into ``act()``.
 
     Raises:
-        ImportError: If ``browser-use`` is not installed.
+        ImportError: If ``browser-use`` is not installed, or a version is
+            that has no separate actions to check.
 
     Example::
 
         from veto import Veto, VetoOptions
         from veto.integrations.browser_use import wrap_browser_use
-        from browser_use import Agent, BrowserSession
-        from langchain_google_genai import ChatGoogleGenerativeAI
+        from browser_use import Agent, BrowserSession, ChatGoogle
 
         veto = await Veto.init(VetoOptions(api_key="your-key"))
         tools = await wrap_browser_use(veto)
 
         agent = Agent(
             task="Search DuckDuckGo for 'best laptops 2025'",
-            llm=ChatGoogleGenerativeAI(model="gemini-2.0-flash"),
+            llm=ChatGoogle(model="gemini-2.5-flash"),
             tools=tools,
             browser_session=BrowserSession(),
         )
@@ -111,12 +129,7 @@ async def wrap_browser_use(
         from browser_use.tools.service import Tools
         from browser_use.agent.views import ActionResult
     except ImportError as exc:
-        raise ImportError(
-            "browser-use is required for this integration. "
-            "Install it with: pip install browser-use"
-        ) from exc
-
-    actions_to_validate = validated_actions or DEFAULT_VALIDATED_ACTIONS
+        raise ImportError(_describe_unusable_browser_use()) from exc
 
     class VetoTools(Tools):  # type: ignore[misc]
         """Browser-use Tools subclass with Veto validation on ``act()``."""
@@ -128,20 +141,23 @@ async def wrap_browser_use(
             **kwargs: Any,
         ) -> Any:
             """
-            Validate *action* through Veto Cloud, then execute it.
+            Check *action* with Veto, then execute it.
 
-            Actions whose name is in *validated_actions* are sent to
-            Veto Cloud for policy evaluation. Denied actions return an
-            ``ActionResult`` with an error message instead of executing.
+            Denied actions return an ``ActionResult`` with an error message
+            instead of executing.
             """
-            # Extract action name and params from the Pydantic model.
-            # browser-use actions are modeled as a union where exactly
-            # one field is set — the field name is the action name.
-            action_dict = action.model_dump(exclude_unset=True)
-            action_name = next(iter(action_dict), None)
-            params = action_dict.get(action_name, {}) if action_name else {}
+            # An action model has a field for its action, named after it.
+            # browser-use runs the first one that has parameters.
+            action_name, params = next(
+                (
+                    (name, params)
+                    for name, params in action.model_dump(exclude_unset=True).items()
+                    if params is not None
+                ),
+                ("", {}),
+            )
 
-            if action_name and action_name in actions_to_validate:
+            if action_name and (not validated_actions or action_name in validated_actions):
                 try:
                     arguments = params if isinstance(params, dict) else {"value": params}
                     result = await veto.validate_tool_call(
@@ -169,6 +185,9 @@ async def wrap_browser_use(
                         if on_allow is not None:
                             await on_allow(action_name, params)
 
+                        if result.validation_result.decision == "modify":
+                            action = type(action).model_validate({action_name: result.final_arguments})
+
                 except Exception as e:
                     logger.error("Error validating %s: %s", action_name, e)
                     return ActionResult(
@@ -179,6 +198,9 @@ async def wrap_browser_use(
 
     # Instantiate the wrapped Tools
     tools = VetoTools()
+
+    if veto._validation_mode != "cloud":
+        return tools
 
     # Sync tool schemas to Veto Cloud.
     # browser-use's RegisteredAction has (name, description, param_model).

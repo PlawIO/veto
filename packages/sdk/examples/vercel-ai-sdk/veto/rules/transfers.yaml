@@ -8,7 +8,9 @@ rules:
     action: block
     tools: [transfer_funds]
     conditions:
-      - expression: "arguments.amount > 10000"
+      - field: arguments.amount
+        operator: greater_than
+        value: 10000
   - id: block-external-transfers
     name: Block External Transfers
     description: Block transfers to external banks
@@ -16,4 +18,6 @@ rules:
     action: block
     tools: [transfer_funds]
     conditions:
-      - expression: "arguments.to_account starts_with 'EXT-'"
+      - field: arguments.to_account
+        operator: starts_with
+        value: "EXT-"

@@ -111,6 +111,20 @@ describe('RedisRateLimitStore', () => {
     expect(client._stored.size).toBe(0);
   });
 
+  it.each([
+    ['numbers, as redis 4 does', 7, 0],
+    ['strings, as later versions do', '7', '0'],
+  ])('clear() reads every page when cursors are %s', async (_title, next, last) => {
+    const scan = vi.fn()
+      .mockResolvedValueOnce({ cursor: next, keys: ['veto:rl:a'] })
+      .mockResolvedValueOnce({ cursor: last, keys: ['veto:rl:b'] });
+
+    await new RedisRateLimitStore({ ...client, scan } as any).clear();
+
+    expect(scan.mock.calls.map(([cursor]) => cursor)).toEqual(['0', '7']);
+    expect(client.del.mock.calls).toEqual([[['veto:rl:a']], [['veto:rl:b']]]);
+  });
+
   it('clear() is a no-op when no keys exist', async () => {
     await store.clear();
     expect(client.del).not.toHaveBeenCalled();

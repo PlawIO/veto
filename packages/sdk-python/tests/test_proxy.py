@@ -395,7 +395,7 @@ def test_encode_sse_event_and_openai_helpers() -> None:
     }
 
     malformed = finalize_tool_call(PendingToolCall(0, "tc_2", "delete_file", '{"path":'))
-    assert malformed["arguments"] == {}
+    assert malformed["arguments"] == '{"path":'
 
     blocked = synth_blocked_event("Denied", request_id="req_1")
     assert '"id":"req_1"' in blocked
@@ -430,7 +430,7 @@ def test_anthropic_helpers() -> None:
     malformed = finalize_anthropic_tool_use(
         AnthropicPendingToolUse(0, "toolu_2", "delete_file", '{"path":')
     )
-    assert malformed["arguments"] == {}
+    assert malformed["arguments"] == '{"path":'
 
     blocked = synth_anthropic_blocked_event("Denied")
     assert "event: content_block_start" in blocked

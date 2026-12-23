@@ -7,7 +7,7 @@
     "start": "tsx browser_agent.ts"
   },
   "dependencies": {
-    "browser-use-node": "^0.2.0",
+    "browser-use-node": "^0.1.11",
     "dotenv": "^16.0.0",
     "veto-sdk": "file:../.."
   },

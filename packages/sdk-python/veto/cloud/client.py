@@ -12,6 +12,7 @@ import os
 import time
 import asyncio
 from urllib.parse import quote
+from weakref import WeakKeyDictionary
 
 from veto.cloud.types import (
     ToolRegistration,
@@ -101,22 +102,32 @@ class VetoCloudClient:
         # Track registered tools to avoid duplicate registrations
         self._registered_tools: set[str] = set()
 
-        # Shared session (lazy-initialized)
-        self._session: Optional["aiohttp.ClientSession"] = None
+        # A session only works on the event loop it was made on, and tools that
+        # aren't async are checked on a loop of their own.
+        self._sessions: WeakKeyDictionary[
+            asyncio.AbstractEventLoop, "aiohttp.ClientSession"
+        ] = WeakKeyDictionary()
 
     def _get_session(self) -> "aiohttp.ClientSession":
         aiohttp = _load_aiohttp()
-        if self._session is None or self._session.closed:
-            self._session = aiohttp.ClientSession(
+        loop = asyncio.get_running_loop()
+        session = self._sessions.get(loop)
+        if session is None or session.closed:
+            session = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=self._config.timeout / 1000),
                 headers=self._get_headers(),
             )
-        return self._session
+            self._sessions[loop] = session
+        return session
 
     async def close(self) -> None:
-        if self._session and not self._session.closed:
-            await self._session.close()
-            self._session = None
+        here = asyncio.get_running_loop()
+        for loop, session in list(self._sessions.items()):
+            if loop is here:
+                await session.close()
+            elif loop.is_running():
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(session.close(), loop))
+        self._sessions.clear()
 
     def _log_debug(self, message: str, data: Optional[dict[str, Any]] = None) -> None:
         """Log debug message if logger available."""

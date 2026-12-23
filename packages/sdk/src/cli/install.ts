@@ -79,7 +79,7 @@ async function main() {
   const projectDir = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
   const configPath = resolve(projectDir, 'veto', 'veto.config.yaml');
   if (!existsSync(configPath)) {
-    allowNotConfigured('Veto is not initialized in this project; run npx veto init to enable enforcement.');
+    allowNotConfigured('Veto is not initialized in this project; run npx --package veto-cli@latest veto init to enable enforcement.');
     return;
   }
 
@@ -734,7 +734,7 @@ function runClaudeCodeInstall(options: InstallOptions): ClaudeCodeInstallResult 
     messages: [
       hookMessage,
       `Claude settings ${settings.updated ? 'updated' : 'already current'}: ${settingsPath}`,
-      'Run `npx veto init` if this project does not have local policies yet.',
+      'Run `npx --package veto-cli@latest veto init` if this project does not have local policies yet.',
       `Uninstall: ${uninstallHint}`,
     ],
   };

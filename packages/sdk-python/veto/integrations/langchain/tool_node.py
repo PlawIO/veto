@@ -22,15 +22,18 @@ Usage::
 
 from __future__ import annotations
 
+import copy
 import inspect
 import logging
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Optional
+
+from veto.integrations.langchain.middleware import create_denial_message
+from veto.types.tool import ToolCall
+from veto.utils.id import generate_tool_call_id
 
 if TYPE_CHECKING:
     from veto.core.veto import Veto
-
-from veto.types.tool import ToolCall
-from veto.utils.id import generate_tool_call_id
 
 logger = logging.getLogger("veto.integrations.langchain")
 
@@ -46,8 +49,8 @@ def create_veto_tool_node(
     Wrap a LangGraph ``ToolNode`` with Veto validation.
 
     Returns an async function with the same signature as a LangGraph node
-    that validates each tool call in the last ``AIMessage`` before
-    delegating to the real ``ToolNode``.
+    that validates each tool call the ``ToolNode`` is about to run before
+    delegating to it. A call that needs an approval nobody has given is denied.
 
     Args:
         veto: An initialized ``Veto`` instance.
@@ -58,104 +61,106 @@ def create_veto_tool_node(
     Returns:
         An async function usable as a LangGraph node.
     """
+    messages_key = getattr(tool_node, "_messages_key", None) or getattr(
+        tool_node, "messages_key", "messages"
+    )
 
-    async def validated_tool_node(state: dict[str, Any]) -> dict[str, Any]:
-        messages = state.get("messages", [])
-        if not messages:
-            result: dict[str, Any] = await tool_node.ainvoke(state)
-            return result
+    async def validated_tool_node(state: Any) -> Any:
+        tool_calls, with_calls = _find_calls(state, messages_key)
 
-        last_message = messages[-1]
-        tool_calls = getattr(last_message, "tool_calls", None) or []
-
-        if not tool_calls:
-            result_pass: dict[str, Any] = await tool_node.ainvoke(state)
-            return result_pass
-
-        # Validate ALL tool calls before deciding.
-        # Track denied by index to avoid ID mismatch when tool calls lack an explicit id.
-        denied: list[dict[str, Any]] = []
-        denied_indices: set[int] = set()
-
-        for i, tc in enumerate(tool_calls):
-            if isinstance(tc, dict):
-                name = tc.get("name", "")
-                args = tc.get("args", {})
-                call_id = tc.get("id") or generate_tool_call_id()
-            else:
-                name = getattr(tc, "name", "")
-                args = getattr(tc, "args", {})
-                call_id = getattr(tc, "id", None) or generate_tool_call_id()
-
-            validation = await veto.validate_tool_call(
-                ToolCall(
-                    id=call_id,
-                    name=name,
-                    arguments=args if isinstance(args, dict) else {},
-                )
-            )
+        # Validate ALL tool calls before running any.
+        approved: list[Any] = []
+        denials: list[Any] = []
+        for tc in tool_calls:
+            name, args = tc["name"], tc["args"]
+            call_id = tc.get("id") or generate_tool_call_id()
+            validation = await veto.validate_tool_call(ToolCall(id=call_id, name=name, arguments=args))
 
             if not validation.allowed:
                 reason = validation.validation_result.reason or "Policy violation"
                 logger.info("BLOCKED %s: %s", name, reason)
-                denied.append({"call_id": call_id, "reason": reason})
-                denied_indices.add(i)
-
+                denials.append(create_denial_message(call_id, name, reason))
                 if on_deny is not None:
                     ret = on_deny(name, args, reason)
                     if inspect.isawaitable(ret):
                         await ret
-            else:
-                logger.info("ALLOWED %s", name)
-                if on_allow is not None:
-                    ret = on_allow(name, args)
-                    if inspect.isawaitable(ret):
-                        await ret
+                continue
 
-        if not denied:
-            result_allowed: dict[str, Any] = await tool_node.ainvoke(state)
-            return result_allowed
+            logger.info("ALLOWED %s", name)
+            if on_allow is not None:
+                ret = on_allow(name, args)
+                if inspect.isawaitable(ret):
+                    await ret
+            changed = validation.final_arguments != validation.original_call.arguments
+            approved.append({**tc, "args": validation.final_arguments} if changed else tc)
 
-        # Build denial messages
-        try:
-            from langchain_core.messages import ToolMessage
-            denial_messages = [
-                ToolMessage(
-                    content=f"Tool call denied by Veto: {d['reason']}",
-                    tool_call_id=d["call_id"],
-                )
-                for d in denied
-            ]
-        except ImportError:
-            denial_messages = [
-                {
-                    "content": f"Tool call denied by Veto: {d['reason']}",
-                    "tool_call_id": d["call_id"],
-                }
-                for d in denied
-            ]
+        if approved == tool_calls:
+            return await tool_node.ainvoke(state)
 
-        # If ALL calls denied, return denials only
-        if len(denied) == len(tool_calls):
-            return {"messages": denial_messages}
-
-        # Partial denial — execute allowed calls, merge with denial messages
-        allowed_calls = [tc for i, tc in enumerate(tool_calls) if i not in denied_indices]
-        modified_messages = list(messages)
-        last_msg = modified_messages[-1]
-
-        # Create a shallow copy of the last message with filtered tool_calls
-        if hasattr(last_msg, "copy"):
-            modified_last = last_msg.copy(update={"tool_calls": allowed_calls})
-        else:
-            modified_last = type(last_msg)(**{**last_msg.__dict__, "tool_calls": allowed_calls})
-        modified_messages[-1] = modified_last
-
-        allowed_result: dict[str, Any] = await tool_node.ainvoke(
-            {**state, "messages": modified_messages}
-        )
-        return {
-            "messages": denial_messages + (allowed_result.get("messages") or []),
-        }
+        denied = denials if _is_message_list(state) else {messages_key: denials}
+        if not approved:
+            return denied
+        return _add_denials(denied, await tool_node.ainvoke(with_calls(approved)))
 
     return validated_tool_node
+
+
+def _is_message_list(state: Any) -> bool:
+    return isinstance(state, list) and not _is_call_list(state)
+
+
+def _is_call_list(state: Any) -> bool:
+    return (
+        isinstance(state, list)
+        and bool(state)
+        and isinstance(state[-1], Mapping)
+        and state[-1].get("type") == "tool_call"
+    )
+
+
+def _find_calls(state: Any, messages_key: str) -> tuple[list[Any], Callable[[list[Any]], Any]]:
+    """Return the calls that LangGraph's ToolNode would run, and how to pass it other calls instead."""
+    if _is_call_list(state):
+        return state, lambda calls: calls
+    if isinstance(state, Mapping) and state.get("__type") == "tool_call_with_context":
+        return [state["tool_call"]], lambda calls: {**state, "tool_call": calls[0]}
+
+    if isinstance(state, list):
+        messages = state
+    elif isinstance(state, Mapping):
+        messages = state.get(messages_key) or []
+    else:
+        messages = getattr(state, messages_key, None) or []
+
+    # LangGraph runs the calls in the model's latest message, even when other messages follow it.
+    index = next((i for i in reversed(range(len(messages))) if hasattr(messages[i], "tool_calls")), None)
+    if index is None:
+        raise ValueError(
+            f"Veto found no message from the model under {messages_key!r}, so it can't check "
+            "which tools LangGraph would run."
+        )
+
+    def with_calls(calls: list[Any]) -> Any:
+        message = messages[index]
+        copy_message = getattr(message, "model_copy", None) or message.copy
+        changed = [*messages]
+        changed[index] = copy_message(update={"tool_calls": calls})
+        if isinstance(state, list):
+            return changed
+        if isinstance(state, Mapping):
+            return {**state, messages_key: changed}
+        updated = copy.copy(state)
+        object.__setattr__(updated, messages_key, changed)
+        return updated
+
+    return list(messages[index].tool_calls or []), with_calls
+
+
+def _add_denials(denied: Any, result: Any) -> Any:
+    """Put the messages for denied calls in front of what the ToolNode returned for the others."""
+    if isinstance(denied, dict) and isinstance(result, Mapping):
+        return {**result, **{key: [*messages, *(result.get(key) or [])] for key, messages in denied.items()}}
+    if isinstance(denied, list) and all(hasattr(item, "tool_call_id") for item in result):
+        return [*denied, *result]
+    # A tool returned a Command, so LangGraph takes a list with one update per item.
+    return [denied, *result]

@@ -2,8 +2,8 @@ import { ToolCallDeniedError, type Veto } from '../../core/veto.js';
 import type { CloudToolRegistration, CloudToolParameter } from '../../cloud/types.js';
 
 /**
- * Default browser-use-node actions validated through Veto.
- * These names match the static `getName()` values in browser-use-node's action classes.
+ * The actions browser-use-node comes with, to build your own set from. Every action is
+ * checked when you don't pass a set.
  */
 export const DEFAULT_VALIDATED_ACTIONS = new Set([
   'go_to_url',
@@ -16,7 +16,7 @@ export const DEFAULT_VALIDATED_ACTIONS = new Set([
 ]);
 
 export interface WrapBrowserUseOptions {
-  /** Set of action names to validate. Defaults to all standard browser-use-node actions. */
+  /** Names of the only actions to check. Every other action then runs unchecked. Leave it out to check them all. */
   validatedActions?: Set<string>;
   /** Called when an action is allowed by Veto. */
   onAllow?: (actionName: string, params: Record<string, unknown>) => void | Promise<void>;
@@ -97,9 +97,8 @@ function buildToolRegistrations(
 /**
  * Create a browser-use-node Controller with Veto validation on every action.
  *
- * Returns a drop-in replacement for `Controller` where each browser action
- * in `validatedActions` is validated through Veto before execution.
- * Actions not in the set pass through unvalidated.
+ * Returns a drop-in replacement for `Controller` that checks each browser action
+ * before it runs, including the ones you register yourself.
  *
  * Tool schemas are automatically registered with Veto Cloud (if in cloud mode)
  * so policies can be configured via the dashboard.
@@ -141,36 +140,26 @@ export async function wrapBrowserUse(
   }
 
   const { Controller, ActionResult } = browserUse;
-  const actionsToValidate = options?.validatedActions ?? DEFAULT_VALIDATED_ACTIONS;
-
-  // Create wrapped tool handlers via veto.wrap() — keeps validateToolCall private
-  const actionTools = [...actionsToValidate].map(name => ({
-    name,
-    handler: async (_params: Record<string, unknown>) => {},
-  }));
-  const wrappedTools = veto.wrap(actionTools);
-  const wrappedHandlers = new Map(
-    wrappedTools.map((t: { name: string; handler: (params: Record<string, unknown>) => Promise<void> }) =>
-      [t.name, t.handler] as const
-    )
-  );
+  const onlyActions = options?.validatedActions?.size ? options.validatedActions : undefined;
 
   class VetoController extends Controller {
     async act(action: any, browserContext: any): Promise<any> {
       const actionName = extractActionName(action);
+      if (!actionName || (onlyActions && !onlyActions.has(actionName))) {
+        return super.act(action, browserContext);
+      }
+
       const params = extractParams(action);
-
-      if (!actionName || !actionsToValidate.has(actionName)) {
-        return super.act(action, browserContext);
-      }
-
-      const wrappedHandler = wrappedHandlers.get(actionName);
-      if (!wrappedHandler) {
-        return super.act(action, browserContext);
-      }
+      let approved = params;
+      const [tool] = veto.wrap([{
+        name: actionName,
+        handler: async (args: Record<string, unknown>): Promise<void> => {
+          approved = args;
+        },
+      }]);
 
       try {
-        await wrappedHandler(params);
+        await tool.handler(params);
 
         if (options?.onAllow) {
           await options.onAllow(actionName, params);
@@ -194,7 +183,11 @@ export async function wrapBrowserUse(
         });
       }
 
-      return super.act(action, browserContext);
+      const isChanged = Object.entries(approved).some(([key, value]) => value !== params[key]);
+      return super.act(
+        isChanged ? Object.assign(Object.create(Object.getPrototypeOf(action)), action, approved) : action,
+        browserContext
+      );
     }
   }
 

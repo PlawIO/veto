@@ -164,6 +164,7 @@ rules:
   });
 
   it('exposes agentId, userId, and role in ValidationContext for custom validators', async () => {
+    writeRules('version: "1.0"\nrules: []\n');
     const observed: Array<Pick<ValidationContext, 'agentId' | 'userId' | 'role'>> = [];
     const contextProbe = {
       name: 'context-probe',

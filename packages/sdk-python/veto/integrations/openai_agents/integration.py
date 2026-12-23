@@ -7,8 +7,10 @@ guardrail hooks.
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, Any, Optional
+
+from veto.integrations.guarded import get_refusal
+from veto.utils.tool_arguments import read_tool_arguments
 
 if TYPE_CHECKING:
     from veto.core.veto import Veto
@@ -68,23 +70,10 @@ def _resolve_tool_name(data: Any) -> str:
     tool_name = getattr(context, "tool_name", None)
     if isinstance(tool_name, str) and tool_name:
         return tool_name
-    return "unknown_tool"
-
-
-def _parse_tool_arguments(data: Any) -> dict[str, Any]:
-    context = getattr(data, "context", None)
-    raw_arguments = getattr(context, "tool_arguments", None)
-    if not isinstance(raw_arguments, str) or raw_arguments == "":
-        return {}
-
-    try:
-        parsed = json.loads(raw_arguments)
-    except json.JSONDecodeError:
-        return {}
-
-    if isinstance(parsed, dict):
-        return parsed
-    return {"value": parsed}
+    raise ValueError(
+        "Veto can't tell which tool this call is for, so it can't check it. "
+        "Pass the data that OpenAI Agents gives a tool guardrail."
+    )
 
 
 def create_veto_input_guardrail(veto: "Veto", name: Optional[str] = None) -> Any:
@@ -99,12 +88,12 @@ def create_veto_input_guardrail(veto: "Veto", name: Optional[str] = None) -> Any
     async def guardrail_function(ctx: Any, agent: Any, input_data: Any) -> Any:
         _ = ctx
         _ = agent
-        result = await veto.guard("agent_input", {"input": input_data})
+        refusal = get_refusal(veto, await veto.guard("agent_input", {"input": input_data}))
 
-        if result.decision == "deny" and result.shadow is not True:
+        if refusal is not None:
             return _build_guardrail_output(
                 tripwire_triggered=True,
-                output_info={"reason": result.reason},
+                output_info={"reason": refusal},
             )
 
         return _build_guardrail_output(tripwire_triggered=False)
@@ -115,6 +104,9 @@ def create_veto_input_guardrail(veto: "Veto", name: Optional[str] = None) -> Any
 def create_veto_output_guardrail(veto: "Veto", name: Optional[str] = None) -> Any:
     """
     Create an OpenAI Agents ``OutputGuardrail`` backed by ``veto.validate_output()``.
+
+    An output guardrail can stop an answer but can't change it, so an answer that
+    a rule would redact is stopped too.
     """
     _require_openai_agents()
     assert OutputGuardrail is not None
@@ -126,11 +118,11 @@ def create_veto_output_guardrail(veto: "Veto", name: Optional[str] = None) -> An
         _ = agent
         result = veto.validate_output("agent_output", str(output))
 
-        if result.decision == "block":
+        if result.decision == "block" or getattr(result, "redactions", 0) > 0:
             return _build_guardrail_output(
                 tripwire_triggered=True,
                 output_info={
-                    "reason": result.reason,
+                    "reason": result.reason or "The answer contains text that a rule redacts.",
                     "matched_rules": result.matched_rule_ids,
                 },
             )
@@ -146,6 +138,9 @@ def create_veto_tool_guardrails(
 ) -> tuple[Any, Any]:
     """
     Create OpenAI Agents tool input/output guardrails backed by Veto.
+
+    A call that a rule blocks, or that needs an approval, is rejected with the
+    reason. To wait for an approval in Veto Cloud, use ``veto.wrap(tools)`` instead.
     """
     _require_openai_agents()
     assert ToolInputGuardrail is not None
@@ -157,12 +152,11 @@ def create_veto_tool_guardrails(
 
     async def input_guardrail_function(data: Any) -> Any:
         tool_name = _resolve_tool_name(data)
-        args = _parse_tool_arguments(data)
-        result = await veto.guard(tool_name, args)
+        args = read_tool_arguments(getattr(getattr(data, "context", None), "tool_arguments", None))
+        refusal = get_refusal(veto, await veto.guard(tool_name, args))
 
-        if result.decision == "deny" and result.shadow is not True:
-            reason = result.reason or "Policy violation"
-            return ToolGuardrailFunctionOutput.reject_content(reason)
+        if refusal is not None:
+            return ToolGuardrailFunctionOutput.reject_content(refusal)
 
         return ToolGuardrailFunctionOutput.allow()
 
@@ -173,6 +167,10 @@ def create_veto_tool_guardrails(
         if result.decision == "block":
             reason = result.reason or "Policy violation"
             return ToolGuardrailFunctionOutput.reject_content(reason)
+
+        # A guardrail can't edit an output, but the message of a rejection replaces it.
+        if getattr(result, "redactions", 0) > 0:
+            return ToolGuardrailFunctionOutput.reject_content(result.output)
 
         return ToolGuardrailFunctionOutput.allow()
 

@@ -180,6 +180,7 @@ rules:
 """,
         encoding="utf-8",
     )
+    (rules_dir / "none.yaml").write_text('version: "1.0"\nrules: []\n', encoding="utf-8")
 
 
 @pytest.mark.asyncio

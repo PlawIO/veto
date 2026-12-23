@@ -212,24 +212,10 @@ rules:
       amount: 0.001
       currency: BTC
 `);
-    // When schema validation fails, Veto should either throw during init
-    // or load zero rules (making the tool call allowed by default).
-    // Either is acceptable as long as it doesn't silently apply the bad rule.
-    let veto: import('../../src/core/veto.js').Veto | null = null;
-    let initError: unknown = null;
-    try {
-      veto = await Veto.init({ configDir: VETO_DIR });
-    } catch (err) {
-      initError = err;
-    }
+    const veto = await Veto.init({ configDir: VETO_DIR });
+    const result = await veto.guard('generate_image', {});
 
-    if (initError) {
-      // Schema error propagated — acceptable
-      expect(initError).toBeDefined();
-    } else {
-      // Schema error suppressed — tool should be allowed (no valid rules)
-      const result = await veto!.guard('generate_image', {});
-      expect(result.decision).toBe('allow');
-    }
+    expect(result.decision).toBe('deny');
+    expect(result.reason).toMatch(/gate-tool.*bitcoin/);
   });
 });

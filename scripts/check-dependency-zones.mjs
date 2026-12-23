@@ -8,11 +8,11 @@ const root = cwd();
 const zones = [
   {
     id: "ts-sdk-runtime",
-    description: "veto-sdk base local enforcement must stay dependency-free; CLI/YAML/schema/integration dependencies live in peers, dev deps, or separate packages.",
+    description: "veto-sdk carries what its own CLI, rule files, and schema checks load; UI and integration dependencies stay optional peers.",
     file: "packages/sdk/package.json",
     type: "package-json",
     field: "dependencies",
-    allowed: [],
+    allowed: ["ajv", "picocolors", "veto-receipt-protocol", "yaml"],
   },
   {
     id: "ts-cli-runtime",
@@ -56,11 +56,11 @@ const zones = [
   },
   {
     id: "python-sdk-base",
-    description: "Python base local enforcement must stay dependency-free; cloud/CLI/proxy/integration dependencies live in extras.",
+    description: "Python base carries what its own rule files, CLI, cloud client, and proxy load; provider and storage dependencies live in extras.",
     file: "packages/sdk-python/pyproject.toml",
     type: "pyproject",
     field: "project.dependencies",
-    allowed: [],
+    allowed: ["aiohttp", "jsonschema", "pydantic", "pyyaml", "sse-starlette"],
   },
 ];
 

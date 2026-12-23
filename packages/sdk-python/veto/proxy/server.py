@@ -7,7 +7,8 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
-from typing import Any, cast
+from collections.abc import Iterable
+from typing import Any
 
 import aiohttp
 from aiohttp import ClientConnectionError, ClientResponse, web
@@ -24,11 +25,13 @@ from veto.proxy.anthropic_interceptor import (
 from veto.proxy.interceptor import (
     PendingToolCall,
     finalize_tool_call,
+    list_tool_calls,
     merge_tool_call_deltas,
     parse_sse_line,
     synth_blocked_event,
 )
 from veto.proxy.types import ProxyConfig, ResolvedProxyFormat
+from veto.utils.tool_arguments import read_tool_arguments
 
 MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024
 HOP_BY_HOP_HEADERS = {
@@ -134,6 +137,12 @@ class ProxyServer:
         if self._veto is None or self._session is None:
             raise RuntimeError("Proxy server is not started")
         return self._veto, self._session
+
+    @property
+    def _only_records(self) -> bool:
+        """Log and shadow modes pass on what the proxy can't check."""
+        veto, _ = self._require_runtime()
+        return veto._only_records
 
     def _warn(self, message: str) -> None:
         veto, _ = self._require_runtime()
@@ -243,21 +252,38 @@ class ProxyServer:
             chunks.append(chunk)
         return b"".join(chunks)
 
-    async def _guard_tool_call(
-        self,
-        name: str,
-        arguments: dict[str, Any],
-    ) -> tuple[bool, str]:
+    async def _find_refusal(self, calls: Iterable[tuple[Any, Any]]) -> str | None:
+        """Ask Veto about each call, and say why the first one it refuses can't run."""
         veto, _ = self._require_runtime()
-        try:
-            result = await veto.guard(name, arguments)
-        except Exception as exc:
-            self._error(f"[veto intercept] Unexpected guard error: {exc}")
-            return True, "Tool call validation failed"
+        for name, arguments in calls:
+            try:
+                result = await veto.guard(name, arguments)
+            except Exception as exc:
+                self._error(f"[veto intercept] Unexpected guard error: {exc}")
+                return "Tool call validation failed"
 
-        if result.decision != "allow":
-            return True, result.reason or f"Tool call '{name}' blocked"
-        return False, ""
+            if result.decision != "allow":
+                return result.reason or f"Tool call '{name}' blocked"
+        return None
+
+    @staticmethod
+    def _asks_for_tools(body: dict[str, Any] | None) -> bool:
+        """Say whether a request can get tool calls back. A stored prompt can bring its own tools."""
+        if body is None:
+            return False
+        return bool(body.get("tools") or body.get("functions")) or isinstance(body.get("prompt"), dict)
+
+    @staticmethod
+    def _refuse_request(reason: str) -> web.Response:
+        """Answer in the error format that both the OpenAI and the Anthropic packages show."""
+        error = {"type": "invalid_request_error", "message": f"[BLOCKED by veto] {reason}"}
+        return web.json_response({"type": "error", "error": error}, status=400)
+
+    def _describe_over_limit(self) -> str:
+        return (
+            "veto intercept can't check this answer, because it's over the limit of "
+            f"{self.config.max_buffer_bytes} bytes. Raise it with max_buffer_bytes."
+        )
 
     async def _proxy_passthrough(
         self,
@@ -293,43 +319,15 @@ class ProxyServer:
                 body=raw_body,
             )
 
-        blocked = False
-        block_reason = "Tool call blocked by veto policy"
         choices = parsed.get("choices") if isinstance(parsed, dict) else None
-        if isinstance(choices, list):
-            for choice in choices:
-                if not isinstance(choice, dict):
-                    continue
-                message = choice.get("message")
-                if not isinstance(message, dict):
-                    continue
-                tool_calls = message.get("tool_calls")
-                if not isinstance(tool_calls, list):
-                    continue
-                for tool_call in tool_calls:
-                    if not isinstance(tool_call, dict):
-                        continue
-                    fn = tool_call.get("function")
-                    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
-                        continue
-                    arguments: dict[str, Any] = {}
-                    raw_arguments = fn.get("arguments")
-                    if isinstance(raw_arguments, str):
-                        try:
-                            parsed_arguments = json.loads(raw_arguments)
-                            if isinstance(parsed_arguments, dict):
-                                arguments = parsed_arguments
-                        except json.JSONDecodeError:
-                            self._warn(
-                                f"[veto intercept] Malformed tool arguments for '{fn['name']}', validating with empty args"
-                            )
-                    blocked, block_reason = await self._guard_tool_call(fn["name"], arguments)
-                    if blocked:
-                        break
-                if blocked:
-                    break
+        refusal = await self._find_refusal(
+            (call.name, {"input": call.input} if call.is_custom else read_tool_arguments(call.input))
+            for choice in (choices if isinstance(choices, list) else [])
+            if isinstance(choice, dict)
+            for call in list_tool_calls(choice.get("message"))
+        )
 
-        if blocked and isinstance(parsed, dict):
+        if refusal is not None:
             blocked_response = {
                 **parsed,
                 "choices": [
@@ -337,7 +335,7 @@ class ProxyServer:
                         "index": 0,
                         "message": {
                             "role": "assistant",
-                            "content": f"[BLOCKED by veto] {block_reason}",
+                            "content": f"[BLOCKED by veto] {refusal}",
                         },
                         "finish_reason": "stop",
                     }
@@ -383,25 +381,17 @@ class ProxyServer:
                 body=raw_body,
             )
 
-        blocked = False
-        block_reason = "Tool call blocked by veto policy"
         content = parsed.get("content") if isinstance(parsed, dict) else None
-        if isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict) or block.get("type") != "tool_use":
-                    continue
-                raw_name = block.get("name")
-                raw_input = block.get("input")
-                name = raw_name if isinstance(raw_name, str) else ""
-                arguments = cast(dict[str, Any], raw_input) if isinstance(raw_input, dict) else {}
-                blocked, block_reason = await self._guard_tool_call(name, arguments)
-                if blocked:
-                    break
+        refusal = await self._find_refusal(
+            (block.get("name"), read_tool_arguments(block.get("input")))
+            for block in (content if isinstance(content, list) else [])
+            if isinstance(block, dict) and block.get("type") == "tool_use"
+        )
 
-        if blocked and isinstance(parsed, dict):
+        if refusal is not None:
             blocked_response = {
                 **parsed,
-                "content": [{"type": "text", "text": f"[BLOCKED by veto] {block_reason}"}],
+                "content": [{"type": "text", "text": f"[BLOCKED by veto] {refusal}"}],
                 "stop_reason": "end_turn",
             }
             body = json.dumps(blocked_response).encode("utf-8")
@@ -460,6 +450,19 @@ class ProxyServer:
             mode = "blocked"
             await response.write(synth_blocked_event(reason).encode("utf-8"))
 
+        async def settle() -> bool:
+            """Check the calls that are held back, and return whether they were let through."""
+            nonlocal mode
+            calls = [finalize_tool_call(tool_call) for tool_call in pending_tool_calls.values()]
+            pending_tool_calls.clear()
+            refusal = await self._find_refusal((call["name"], call["arguments"]) for call in calls)
+            if refusal is not None:
+                await block_stream(refusal)
+                return False
+            await flush_buffer()
+            mode = "passthrough"
+            return True
+
         async def process_line(raw_line: str) -> None:
             nonlocal mode, buffered_bytes, buffered_lines
             line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
@@ -469,9 +472,9 @@ class ProxyServer:
                 return
 
             if parsed.done:
-                if mode == "buffer":
-                    await flush_buffer()
-                await response.write(b"data: [DONE]\n\n")
+                # Some providers end a tool call without finish_reason "tool_calls".
+                if mode != "buffer" or await settle():
+                    await response.write(b"data: [DONE]\n\n")
                 return
 
             if mode == "overflow":
@@ -493,33 +496,11 @@ class ProxyServer:
 
             if buffered_bytes > self.config.max_buffer_bytes:
                 self._warn("[veto intercept] Buffer limit exceeded — blocking stream")
-                await block_stream("Tool call blocked by veto policy")
+                await block_stream(self._describe_over_limit())
                 return
 
             if parsed.finish_reason_tool_calls:
-                blocked = False
-                block_reason = "Tool call blocked by veto policy"
-                for tool_call in pending_tool_calls.values():
-                    finalized = finalize_tool_call(tool_call, self._warn)
-                    finalized_name = finalized.get("name")
-                    finalized_arguments = finalized.get("arguments")
-                    if not isinstance(finalized_name, str):
-                        finalized_name = ""
-                    if not isinstance(finalized_arguments, dict):
-                        finalized_arguments = {}
-                    blocked, block_reason = await self._guard_tool_call(
-                        finalized_name,
-                        cast(dict[str, Any], finalized_arguments),
-                    )
-                    if blocked:
-                        break
-
-                if blocked:
-                    await block_stream(block_reason)
-                else:
-                    await flush_buffer()
-                    mode = "passthrough"
-                pending_tool_calls.clear()
+                await settle()
 
         async for raw_chunk in upstream.content.iter_chunked(65536):
             partial += decoder.decode(raw_chunk)
@@ -534,7 +515,7 @@ class ProxyServer:
             await process_line(partial)
 
         if mode == "buffer":
-            await flush_buffer()
+            await settle()
 
         await response.write_eof()
         return response
@@ -557,6 +538,7 @@ class ProxyServer:
         buffered_bytes = 0
         mode = "passthrough"
         tool_use_indexes: set[int] = set()
+        first_index = 0
         event_line_buffer: list[str] = []
 
         async def flush_buffer() -> None:
@@ -566,34 +548,28 @@ class ProxyServer:
             buffered_chunks = []
             buffered_bytes = 0
 
-        async def validate_pending_tool_uses() -> tuple[bool, str]:
-            blocked = False
-            block_reason = "Tool call blocked by veto policy"
-            for tool_use in pending_tool_uses.values():
-                finalized = finalize_anthropic_tool_use(tool_use, self._warn)
-                finalized_name = finalized.get("name")
-                finalized_arguments = finalized.get("arguments")
-                if not isinstance(finalized_name, str):
-                    finalized_name = ""
-                if not isinstance(finalized_arguments, dict):
-                    finalized_arguments = {}
-                blocked, block_reason = await self._guard_tool_call(
-                    finalized_name,
-                    cast(dict[str, Any], finalized_arguments),
-                )
-                if blocked:
-                    break
-            return blocked, block_reason
-
         async def block_stream(reason: str) -> None:
             nonlocal mode, buffered_chunks, buffered_bytes
             buffered_chunks = []
             buffered_bytes = 0
             mode = "blocked"
-            await response.write(synth_anthropic_blocked_event(reason).encode("utf-8"))
+            await response.write(synth_anthropic_blocked_event(reason, first_index).encode("utf-8"))
+
+        async def settle() -> None:
+            """Check the calls that are held back, then let them through or block them."""
+            nonlocal mode
+            calls = [finalize_anthropic_tool_use(tool_use) for tool_use in pending_tool_uses.values()]
+            pending_tool_uses.clear()
+            tool_use_indexes.clear()
+            refusal = await self._find_refusal((call["name"], call["arguments"]) for call in calls)
+            if refusal is not None:
+                await block_stream(refusal)
+                return
+            await flush_buffer()
+            mode = "passthrough"
 
         async def process_event_lines(lines: list[str]) -> None:
-            nonlocal mode, buffered_bytes, buffered_chunks, event_line_buffer
+            nonlocal mode, buffered_bytes, buffered_chunks, event_line_buffer, first_index
             if not lines:
                 if mode == "passthrough":
                     await response.write(b"\n")
@@ -629,6 +605,7 @@ class ProxyServer:
             if mode == "passthrough":
                 if is_tool_use_event:
                     mode = "buffer"
+                    first_index = event_index if isinstance(event_index, int) else 0
                 else:
                     await response.write(sse_block.encode("utf-8"))
                     return
@@ -645,19 +622,11 @@ class ProxyServer:
 
             if buffered_bytes > self.config.max_buffer_bytes:
                 self._warn("[veto intercept] Buffer limit exceeded — blocking stream")
-                await block_stream("Tool call blocked by veto policy")
+                await block_stream(self._describe_over_limit())
                 return
 
             if parsed.message_stop:
-                blocked, block_reason = await validate_pending_tool_uses()
-                if blocked:
-                    await block_stream(block_reason)
-                else:
-                    await flush_buffer()
-
-                mode = "passthrough"
-                pending_tool_uses.clear()
-                tool_use_indexes.clear()
+                await settle()
 
         async for raw_chunk in upstream.content.iter_chunked(65536):
             partial += decoder.decode(raw_chunk)
@@ -681,11 +650,7 @@ class ProxyServer:
             event_line_buffer = []
 
         if mode == "buffer":
-            blocked, block_reason = await validate_pending_tool_uses()
-            if blocked:
-                await block_stream(block_reason)
-            else:
-                await flush_buffer()
+            await settle()
 
         await response.write_eof()
         return response
@@ -704,15 +669,20 @@ class ProxyServer:
                 return web.Response(status=413, text="Request body too large", content_type="text/plain")
 
             parsed_body: dict[str, Any] | None = None
-            if is_intercept_target:
-                try:
-                    loaded = json.loads(body.decode("utf-8"))
-                    if isinstance(loaded, dict):
-                        parsed_body = loaded
-                except (UnicodeDecodeError, json.JSONDecodeError):
-                    parsed_body = None
+            try:
+                loaded = json.loads(body.decode("utf-8"))
+                if isinstance(loaded, dict):
+                    parsed_body = loaded
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                parsed_body = None
 
-            is_stream = parsed_body is not None and parsed_body.get("stream") is True
+            if not is_intercept_target and self._asks_for_tools(parsed_body):
+                checked = "/v1/messages" if fmt == "anthropic" else "/chat/completions"
+                problem = f"veto intercept can't check tool calls from {request.path}, only from {checked}."
+                if not self._only_records:
+                    return self._refuse_request(problem)
+                self._warn(f"[veto intercept] {problem}")
+
             upstream_url = self._build_upstream_url(request)
             upstream_headers = self._build_upstream_headers(
                 request,
@@ -727,9 +697,19 @@ class ProxyServer:
                 headers=upstream_headers,
                 allow_redirects=False,
             ) as upstream:
-                if not is_intercept_target:
+                encoding = upstream.headers.get("Content-Encoding", "identity")
+                if is_intercept_target and encoding != "identity":
+                    problem = f"veto intercept can't check this answer, because the provider compressed it ({encoding})."
+                    if not self._only_records:
+                        return self._refuse_request(problem)
+                    self._warn(f"[veto intercept] {problem}")
+
+                if not is_intercept_target or encoding != "identity":
                     return await self._proxy_passthrough(request, upstream)
 
+                is_stream = (
+                    parsed_body is not None and parsed_body.get("stream") is True
+                ) or "text/event-stream" in upstream.headers.get("Content-Type", "")
                 if fmt == "anthropic":
                     if is_stream:
                         return await self._intercept_anthropic_sse_stream(request, upstream)

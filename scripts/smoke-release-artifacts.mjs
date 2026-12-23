@@ -106,7 +106,7 @@ function smokeNpm(tmpRoot) {
   const zodDir = join(tmpRoot, "npm-zod4");
   mkdirSync(zodDir);
   writeFileSync(join(zodDir, "package.json"), '{"private":true}\n');
-  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", sdkTarball, "zod@^4.0.0"], { cwd: zodDir });
+  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", receiptTarball, sdkTarball, "zod@^4.0.0"], { cwd: zodDir });
   run("node", ["--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import { getPolicyOutputSchema } from "veto-sdk/policy";

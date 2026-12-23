@@ -8,6 +8,8 @@
  * @module proxy/interceptor
  */
 
+import { readToolArguments } from '../utils/tool-arguments.js';
+
 /**
  * A partially assembled tool call from SSE deltas.
  */
@@ -16,6 +18,23 @@ export interface PendingToolCall {
   id: string;
   name: string;
   argumentsRaw: string;
+  /** Custom tools take plain text instead of JSON */
+  isCustom?: boolean;
+}
+
+/** The parts of a message, or of a streamed delta, that can hold tool calls. */
+export interface OpenAIMessage {
+  tool_calls?: unknown;
+  function_call?: unknown;
+}
+
+/** A tool call in a message, or the piece of one in a streamed delta. */
+interface OpenAIToolCall {
+  index: number;
+  id: unknown;
+  name: unknown;
+  input: unknown;
+  isCustom: boolean;
 }
 
 /**
@@ -34,12 +53,31 @@ export interface SSELineResult {
   finishReasonToolCalls?: boolean;
 }
 
-/** Parse a single SSE line. Returns null for non-data/comment lines. */
-export function parseSSELine(line: string): SSELineResult {
-  if (line === 'data: [DONE]') return { line, done: true };
-  if (!line.startsWith('data: ')) return { line };
+/** Lists a message's tool calls, including custom tools and the older `function_call` format. */
+export function listToolCalls(message: OpenAIMessage | null | undefined): OpenAIToolCall[] {
+  const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : [];
+  const olderCall = message?.function_call ? [{ index: -1, function: message.function_call }] : [];
 
-  const jsonStr = line.slice(6);
+  return [...calls, ...olderCall].map((call: Record<string, unknown> | null) => {
+    const custom = call?.['custom'] as Record<string, unknown> | undefined;
+    const fn = call?.['function'] as Record<string, unknown> | undefined;
+    return {
+      index: typeof call?.['index'] === 'number' ? call['index'] : 0,
+      id: call?.['id'],
+      name: (custom ?? fn)?.['name'],
+      input: custom ? custom['input'] : fn?.['arguments'],
+      isCustom: custom !== undefined,
+    };
+  });
+}
+
+/** Parse a single SSE line. Returns only the line for comments and anything that isn't JSON. */
+export function parseSSELine(line: string): SSELineResult {
+  if (!line.startsWith('data:')) return { line };
+
+  const jsonStr = line.slice(5).trim();
+  if (jsonStr === '[DONE]') return { line, done: true };
+
   let data: Record<string, unknown>;
   try {
     data = JSON.parse(jsonStr) as Record<string, unknown>;
@@ -55,10 +93,7 @@ export function parseSSELine(line: string): SSELineResult {
     if (typeof choice !== 'object' || choice === null) continue;
     const c = choice as Record<string, unknown>;
     if (c['finish_reason'] === 'tool_calls') finishReasonToolCalls = true;
-    const delta = c['delta'] as Record<string, unknown> | undefined;
-    if (delta && Array.isArray(delta['tool_calls']) && (delta['tool_calls'] as unknown[]).length > 0) {
-      hasToolCalls = true;
-    }
+    if (listToolCalls(c['delta'] as OpenAIMessage | undefined).length > 0) hasToolCalls = true;
   }
 
   return { line, data, hasToolCalls, finishReasonToolCalls };
@@ -75,29 +110,17 @@ export function mergeToolCallDeltas(
   const choices = Array.isArray(data['choices']) ? data['choices'] : [];
   for (const choice of choices) {
     if (typeof choice !== 'object' || choice === null) continue;
-    const c = choice as Record<string, unknown>;
-    const delta = c['delta'] as Record<string, unknown> | undefined;
-    if (!delta || !Array.isArray(delta['tool_calls'])) continue;
+    const { delta } = choice as { delta?: OpenAIMessage };
 
-    for (const tc of delta['tool_calls'] as Record<string, unknown>[]) {
-      const idx = typeof tc['index'] === 'number' ? tc['index'] : 0;
-      if (!pending.has(idx)) {
-        pending.set(idx, {
-          index: idx,
-          id: typeof tc['id'] === 'string' ? tc['id'] : '',
-          name: typeof (tc['function'] as Record<string, unknown> | undefined)?.['name'] === 'string'
-            ? (tc['function'] as Record<string, unknown>)['name'] as string
-            : '',
-          argumentsRaw: '',
-        });
-      }
-      const existing = pending.get(idx)!;
-      const fn = tc['function'] as Record<string, unknown> | undefined;
-      if (fn && typeof fn['name'] === 'string' && fn['name'] && !existing.name) {
-        existing.name = fn['name'] as string;
-      }
-      if (fn && typeof fn['arguments'] === 'string') {
-        existing.argumentsRaw += fn['arguments'] as string;
+    for (const { index, id, name, input, isCustom } of listToolCalls(delta)) {
+      const call = pending.get(index) ?? { index, id: '', name: '', argumentsRaw: '', isCustom };
+      pending.set(index, call);
+      if (typeof id === 'string' && !call.id) call.id = id;
+      if (typeof name === 'string' && !call.name) call.name = name;
+      if (typeof input === 'string') {
+        call.argumentsRaw += input;
+      } else if (input) {
+        call.argumentsRaw += JSON.stringify(input);
       }
     }
   }
@@ -105,24 +128,18 @@ export function mergeToolCallDeltas(
 
 /**
  * Parse assembled argument strings into objects.
- * Returns the tool call with a best-effort parsed arguments object.
+ * Text that can't be read comes back as it is, and `veto.guard()` refuses it.
  */
 export function finalizeToolCall(tc: PendingToolCall): {
   name: string;
   id: string;
   arguments: Record<string, unknown>;
 } {
-  let args: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(tc.argumentsRaw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      args = parsed as Record<string, unknown>;
-    }
-  } catch {
-     
-    console.warn(`[veto intercept] Malformed tool arguments for '${tc.name}', validating with empty args`);
-  }
-  return { name: tc.name, id: tc.id, arguments: args };
+  return {
+    name: tc.name,
+    id: tc.id,
+    arguments: tc.isCustom ? { input: tc.argumentsRaw } : readToolArguments(tc.argumentsRaw),
+  };
 }
 
 /**

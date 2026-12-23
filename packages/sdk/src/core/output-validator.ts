@@ -43,6 +43,20 @@ export interface OutputValidationResult {
   liftTrace: OutputRuleLiftTrace[];
 }
 
+/** Withholds an output that no rule could check. */
+export function createBlockedOutput(reason: string): OutputValidationResult {
+  return {
+    decision: 'block',
+    output: null,
+    reason,
+    matchedRuleIds: [],
+    liftedRuleIds: [],
+    redactions: 0,
+    trace: [],
+    liftTrace: [],
+  };
+}
+
 export interface OutputValidationContext {
   arguments?: Record<string, unknown>;
   custom?: Record<string, unknown>;

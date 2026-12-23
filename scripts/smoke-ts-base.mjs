@@ -1,18 +1,15 @@
 #!/usr/bin/env node
-import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
+// Installs veto-sdk with none of its optional peers, and checks that what it ships still works.
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 
 const root = resolve(new URL("..", import.meta.url).pathname);
 const sdkDir = join(root, "packages", "sdk");
-const deniedRuntimeDeps = new Set([
-  "ajv",
-  "picocolors",
-  "veto-receipt-protocol",
-  "yaml",
-]);
+const receiptDir = join(root, "packages", "receipt-protocol");
+const expectedRuntimeDeps = ["ajv", "picocolors", "veto-receipt-protocol", "yaml"];
 
 function run(cmd, args, options = {}) {
   execFileSync(cmd, args, {
@@ -35,11 +32,14 @@ const appDir = join(tmp, "app");
 mkdirSync(packDir);
 mkdirSync(appDir);
 
-run("npm", ["pack", "--ignore-scripts", "--pack-destination", packDir], { cwd: sdkDir });
+// pnpm replaces the workspace: version of veto-receipt-protocol, as it does when publishing.
+for (const packageDir of [receiptDir, sdkDir]) {
+  run("pnpm", ["--dir", packageDir, "pack", "--pack-destination", packDir]);
+}
 
 const tarballs = readdirSync(packDir).filter((entry) => entry.endsWith(".tgz"));
-if (tarballs.length !== 1) {
-  throw new Error(`expected one packed veto-sdk tarball, found ${tarballs.join(", ")}`);
+if (tarballs.length !== 2) {
+  throw new Error(`expected packed veto-sdk and veto-receipt-protocol tarballs, found ${tarballs.join(", ")}`);
 }
 
 run("npm", ["init", "-y"], { cwd: appDir });
@@ -52,7 +52,7 @@ run(
     "--omit=optional",
     "--no-audit",
     "--no-fund",
-    join(packDir, tarballs[0]),
+    ...tarballs.map((tarball) => join(packDir, tarball)),
   ],
   { cwd: appDir }
 );
@@ -60,18 +60,9 @@ run(
 const installedPackageJson = JSON.parse(
   readFileSync(join(appDir, "node_modules", "veto-sdk", "package.json"), "utf8")
 );
-const deps = Object.keys(installedPackageJson.dependencies ?? {});
-const unexpectedManifestDeps = deps.filter((dep) => deniedRuntimeDeps.has(dep));
-if (unexpectedManifestDeps.length > 0) {
-  throw new Error(`veto-sdk base manifest has runtime deps: ${unexpectedManifestDeps.join(", ")}`);
-}
-
-const installedTopLevel = new Set(
-  readdirSync(join(appDir, "node_modules")).filter((entry) => entry !== ".package-lock.json")
-);
-const unexpectedInstalledDeps = [...deniedRuntimeDeps].filter((dep) => installedTopLevel.has(dep));
-if (unexpectedInstalledDeps.length > 0) {
-  throw new Error(`base install pulled optional deps: ${unexpectedInstalledDeps.join(", ")}`);
+const deps = Object.keys(installedPackageJson.dependencies ?? {}).sort();
+if (deps.join() !== expectedRuntimeDeps.join()) {
+  throw new Error(`veto-sdk should depend on ${expectedRuntimeDeps.join(", ")}, but depends on ${deps.join(", ")}`);
 }
 
 const vetoBin = join(appDir, "node_modules", ".bin", "veto");
@@ -91,19 +82,23 @@ if (!mcpProxyHelpOutput.includes("Usage: veto-mcp-proxy")) {
   throw new Error("base veto-mcp-proxy --help did not print usage");
 }
 
-const initWithoutPeers = spawnSync(vetoBin, ["init"], {
-  cwd: appDir,
-  encoding: "utf8",
-});
-if (initWithoutPeers.status !== 1) {
-  throw new Error(`base veto init should fail without CLI peers, got ${initWithoutPeers.status}`);
+execFileSync(vetoBin, ["init"], { cwd: appDir, stdio: ["ignore", "inherit", "inherit"] });
+if (!existsSync(join(appDir, "veto", "veto.config.yaml"))) {
+  throw new Error("base veto init did not write veto/veto.config.yaml");
 }
-if (!initWithoutPeers.stderr.includes("optional CLI peer dependencies")) {
-  throw new Error(`base veto init did not explain missing CLI peers: ${initWithoutPeers.stderr}`);
-}
-if (initWithoutPeers.stderr.includes("at ModuleJob") || initWithoutPeers.stderr.includes("Node.js v")) {
-  throw new Error(`base veto init leaked a module stack trace: ${initWithoutPeers.stderr}`);
-}
+
+execFileSync(process.execPath, ["--input-type=module", "-e", `
+  import assert from "node:assert/strict";
+  import { runCli } from "veto-sdk/cli-runner";
+  import * as cli from "veto-sdk/cli";
+  import { toAnthropic, toGoogleTool, toOpenAI } from "veto-sdk/providers";
+  import { validatePolicyIR } from "veto-sdk/rules";
+  assert.equal(typeof runCli, "function");
+  assert.ok(Object.keys(cli).length > 0);
+  for (const convert of [toAnthropic, toGoogleTool, toOpenAI]) assert.equal(typeof convert, "function");
+  validatePolicyIR({ version: "1.0", rules: [] });
+  assert.throws(() => validatePolicyIR({ rules: "none" }), /Invalid policy document/);
+`], { cwd: appDir, stdio: "inherit" });
 
 const sdk = await import(pathToFileURL(join(appDir, "node_modules", "veto-sdk", "dist", "index.js")));
 const local = sdk.Veto.local({

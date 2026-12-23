@@ -10,9 +10,17 @@
 import { readFileSync, readdirSync, statSync, existsSync } from 'node:fs';
 import { join, extname } from 'node:path';
 import type { Logger } from '../utils/logger.js';
-import type { Rule, RuleSet, LoadedRules, OutputRule } from './types.js';
+import {
+  getOutputRulesForTool,
+  getRulesForTool,
+  type LoadedRules,
+  type OutputRule,
+  type Rule,
+  type RuleSet,
+} from './types.js';
 import { validatePolicyIR, PolicySchemaError } from './schema-validator.js';
 import { resolvePolicyPackExtends } from './policy-packs.js';
+import { findUnappliedSettings } from './rule-problems.js';
 
 /**
  * Options for the rule loader.
@@ -40,13 +48,8 @@ function defaultYamlParser(): never {
   );
 }
 
-/**
- * Loads and manages YAML-based rules.
- */
-export class RuleLoader {
-  private readonly logger: Logger;
-  private yamlParser: YamlParser = defaultYamlParser;
-  private loadedRules: LoadedRules = {
+function createEmptyRules(): LoadedRules {
+  return {
     ruleSets: [],
     allRules: [],
     allOutputRules: [],
@@ -56,6 +59,24 @@ export class RuleLoader {
     globalOutputRules: [],
     sourceFiles: [],
   };
+}
+
+interface LoadProblem {
+  text: string;
+  /** The directory that was being loaded. Loading it again replaces its problems. */
+  directory?: string;
+}
+
+/**
+ * Loads and manages YAML-based rules.
+ */
+export class RuleLoader {
+  private readonly logger: Logger;
+  private yamlParser: YamlParser = defaultYamlParser;
+  private loadedRules: LoadedRules = createEmptyRules();
+  private loadProblems: LoadProblem[] = [];
+  /** Everything loaded so far, for reload() to load again. */
+  private loads: Array<() => void> = [];
 
   constructor(options: RuleLoaderOptions) {
     this.logger = options.logger;
@@ -82,41 +103,37 @@ export class RuleLoader {
    *
    * @param dirPath - Path to the directory
    * @param recursive - Whether to search subdirectories
+   * @param strict - Whether to throw at the first file that can't be used. Otherwise
+   *   the problem is kept for getLoadProblems(), and the validators refuse every call.
    * @returns Loaded rules
    */
   loadFromDirectory(dirPath: string, recursive = true, strict = false): LoadedRules {
     this.logger.info('Loading rules from directory', { path: dirPath, recursive });
+    this.loadProblems = this.loadProblems.filter(({ directory }) => directory !== dirPath);
 
-    if (!existsSync(dirPath)) {
-      this.logger.warn('Rules directory does not exist', { path: dirPath });
-      if (strict) {
-        throw new Error(`Rules directory does not exist: ${dirPath}`);
-      }
-      return this.loadedRules;
+    const reject = (text: string, cause?: unknown): void => {
+      if (strict) throw new Error(text, { cause });
+      this.addProblem(text, dirPath);
+    };
+
+    const yamlFiles = existsSync(dirPath) ? this.findYamlFiles(dirPath, recursive) : undefined;
+    this.logger.debug('Found YAML files', { count: yamlFiles?.length ?? 0 });
+    if (yamlFiles === undefined) {
+      reject(`Rules directory does not exist: ${dirPath}`);
+    } else if (yamlFiles.length === 0) {
+      reject(`Rules directory does not contain policy YAML files: ${dirPath}`);
     }
 
-    const yamlFiles = this.findYamlFiles(dirPath, recursive);
-    this.logger.debug('Found YAML files', { count: yamlFiles.length });
-    if (strict && yamlFiles.length === 0) {
-      throw new Error(`Rules directory does not contain policy YAML files: ${dirPath}`);
-    }
-
-    for (const filePath of yamlFiles) {
+    for (const filePath of yamlFiles ?? []) {
       try {
-        this.loadFromFile(filePath);
+        this.addFile(filePath, dirPath);
       } catch (error) {
-        this.logger.error(
-          'Failed to load rule file',
-          { path: filePath },
-          error instanceof Error ? error : new Error(String(error))
-        );
-        if (strict) {
-          throw error;
-        }
+        reject(`${filePath}: ${error instanceof Error ? error.message : String(error)}`, error);
       }
     }
 
     this.buildIndex();
+    this.loads.push(() => this.loadFromDirectory(dirPath, recursive, strict));
     return this.loadedRules;
   }
 
@@ -126,34 +143,9 @@ export class RuleLoader {
    * @param filePath - Path to the YAML file
    */
   loadFromFile(filePath: string): void {
-    this.logger.debug('Loading rules from file', { path: filePath });
-
-    const content = readFileSync(filePath, 'utf-8');
-    const parsed = this.yamlParser(content);
-
-    if (!parsed || typeof parsed !== 'object') {
-      this.logger.warn('Invalid YAML content', { path: filePath });
-      return;
-    }
-
-    const parsedObject = resolvePolicyPackExtends(
-      parsed as Record<string, unknown>,
-      filePath,
-      this.yamlParser
-    );
-
-    this.validateAgainstSchema(parsedObject, filePath);
-
-    const ruleSet = this.parseRuleSet(parsedObject, filePath);
-    if (ruleSet) {
-      this.loadedRules.ruleSets.push(ruleSet);
-      this.loadedRules.sourceFiles.push(filePath);
-      this.logger.info('Loaded rule set', {
-        name: ruleSet.name,
-        ruleCount: ruleSet.rules.length,
-        path: filePath,
-      });
-    }
+    this.addFile(filePath);
+    this.buildIndex();
+    this.loads.push(() => this.loadFromFile(filePath));
   }
 
   /**
@@ -165,27 +157,53 @@ export class RuleLoader {
   loadFromString(content: string, sourceName = 'inline'): void {
     this.logger.debug('Loading rules from string', { source: sourceName });
 
+    this.addSource(content, sourceName);
+    this.buildIndex();
+    this.loads.push(() => this.loadFromString(content, sourceName));
+  }
+
+  private addFile(filePath: string, directory?: string): void {
+    this.logger.debug('Loading rules from file', { path: filePath });
+
+    const ruleSet = this.addSource(readFileSync(filePath, 'utf-8'), filePath, directory);
+    this.logger.info('Loaded rule set', {
+      name: ruleSet.name,
+      ruleCount: ruleSet.rules.length,
+      path: filePath,
+    });
+  }
+
+  private addSource(content: string, source: string, directory?: string): RuleSet {
     const parsed = this.yamlParser(content);
-
     if (!parsed || typeof parsed !== 'object') {
-      this.logger.warn('Invalid YAML content', { source: sourceName });
-      return;
+      throw new Error('There are no rules in this file. Add your rules, or write version: "1.0" and rules: [] if you want none.');
     }
 
-    const parsedObject = resolvePolicyPackExtends(
-      parsed as Record<string, unknown>,
-      sourceName,
-      this.yamlParser
-    );
+    const document = parsed as Record<string, unknown>;
+    const policy = resolvePolicyPackExtends(document, source, this.yamlParser);
+    this.validateAgainstSchema(policy, source);
 
-    this.validateAgainstSchema(parsedObject, sourceName);
+    const ruleSet = this.parseRuleSet(policy, source);
+    this.loadedRules.ruleSets.push(ruleSet);
+    this.loadedRules.sourceFiles.push(source);
 
-    const ruleSet = this.parseRuleSet(parsedObject, sourceName);
-    if (ruleSet) {
-      this.loadedRules.ruleSets.push(ruleSet);
-      this.loadedRules.sourceFiles.push(sourceName);
-      this.buildIndex();
-    }
+    const { own, fromPack } = findUnappliedSettings(document, policy);
+    for (const setting of own) this.addProblem(`${source}: ${setting}`, directory);
+    for (const setting of fromPack) this.logger.warn(setting, { source });
+    return ruleSet;
+  }
+
+  private addProblem(text: string, directory?: string): void {
+    this.loadProblems.push({ text, directory });
+    this.logger.error(text);
+  }
+
+  /**
+   * What stops the rules from being used, one sentence each. Empty when they all loaded.
+   * Doesn't include what loadFromFile() and loadFromString() throw.
+   */
+  getLoadProblems(): string[] {
+    return this.loadProblems.map(({ text }) => text);
   }
 
   /**
@@ -202,6 +220,7 @@ export class RuleLoader {
     };
     this.loadedRules.ruleSets.push(ruleSet);
     this.buildIndex();
+    this.loads.push(() => this.addRules(rules, setName));
     this.logger.info('Added rules programmatically', {
       name: setName,
       count: rules.length,
@@ -222,54 +241,44 @@ export class RuleLoader {
    * @returns Rules that apply to the tool
    */
   getRulesForTool(toolName: string): Rule[] {
-    const toolSpecific = this.loadedRules.rulesByTool.get(toolName) ?? [];
-    return [...this.loadedRules.globalRules, ...toolSpecific].filter(
-      (rule) => rule.enabled
-    );
+    return getRulesForTool(this.loadedRules, toolName);
   }
 
   /**
    * Get output rules applicable to a specific tool.
    */
   getOutputRulesForTool(toolName: string): OutputRule[] {
-    const toolSpecific = this.loadedRules.outputRulesByTool.get(toolName) ?? [];
-    return [...this.loadedRules.globalOutputRules, ...toolSpecific].filter(
-      (rule) => rule.enabled
-    );
+    return getOutputRulesForTool(this.loadedRules, toolName);
   }
 
   /**
    * Clear all loaded rules.
    */
   clear(): void {
-    this.loadedRules = {
-      ruleSets: [],
-      allRules: [],
-      allOutputRules: [],
-      rulesByTool: new Map(),
-      outputRulesByTool: new Map(),
-      globalRules: [],
-      globalOutputRules: [],
-      sourceFiles: [],
-    };
+    this.loadedRules = createEmptyRules();
+    this.loadProblems = [];
+    this.loads = [];
     this.logger.debug('Cleared all rules');
   }
 
   /**
    * Reload rules from previously loaded sources.
+   * If one can't be loaded again, this throws and the current rules stay in place.
    */
   reload(): LoadedRules {
-    const sources = [...this.loadedRules.sourceFiles];
+    const { loadedRules, loadProblems, loads } = this;
     this.clear();
 
-    for (const source of sources) {
-      if (existsSync(source)) {
-        this.loadFromFile(source);
-      }
+    try {
+      for (const load of loads) load();
+    } catch (error) {
+      this.loadedRules = loadedRules;
+      this.loadProblems = loadProblems;
+      this.loads = loads;
+      throw error;
     }
 
-    this.buildIndex();
-    this.logger.info('Reloaded rules', { sourceCount: sources.length });
+    this.logger.info('Reloaded rules', { sourceCount: this.loadedRules.sourceFiles.length });
     return this.loadedRules;
   }
 
@@ -322,7 +331,7 @@ export class RuleLoader {
   private parseRuleSet(
     data: Record<string, unknown>,
     source: string
-  ): RuleSet | null {
+  ): RuleSet {
     // Check if this is a rule set format or just a list of rules
     if (Array.isArray(data)) {
       // It's just an array of rules
@@ -333,20 +342,8 @@ export class RuleLoader {
       };
     }
 
-    // Check for rules array in the object
-    const rules = data.rules as unknown[];
-    if (!rules || !Array.isArray(rules)) {
-      // Maybe it's a single rule
-      if (data.id && data.name) {
-        return {
-          version: '1.0',
-          name: source,
-          rules: [this.parseRule(data, source)],
-        };
-      }
-      this.logger.warn('No rules found in file', { source });
-      return null;
-    }
+    // The schema has made sure that rules is a list when it's there
+    const rules = (data.rules ?? []) as unknown[];
 
     return {
       version: (data.version as string) ?? '1.0',

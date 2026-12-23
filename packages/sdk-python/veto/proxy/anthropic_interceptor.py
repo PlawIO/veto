@@ -6,9 +6,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Any, Callable
+from typing import Any
 
 from veto.proxy.sse import encode_json_sse_event
+from veto.utils.tool_arguments import read_tool_arguments
 
 
 @dataclass(slots=True)
@@ -17,6 +18,8 @@ class AnthropicPendingToolUse:
     id: str
     name: str
     input_raw: str
+    #: Some providers send the whole input at the start instead of in pieces.
+    start_input: Any = None
 
 
 @dataclass(slots=True)
@@ -35,10 +38,10 @@ def parse_anthropic_sse_lines(lines: list[str]) -> AnthropicSSEBlockResult:
     raw = "\n".join(lines)
 
     for line in lines:
-        if line.startswith("event: "):
-            event_type = line[7:].strip()
-        elif line.startswith("data: "):
-            data_str = line[6:]
+        if line.startswith("event:"):
+            event_type = line[6:].strip()
+        elif line.startswith("data:"):
+            data_str = line[5:].strip()
 
     if data_str is None:
         return AnthropicSSEBlockResult(line=raw, event_type=event_type)
@@ -97,6 +100,7 @@ def merge_anthropic_tool_use_delta(
             id=resolved_id,
             name=resolved_name,
             input_raw="",
+            start_input=block.get("input"),
         )
     elif event_type == "content_block_delta":
         delta = data.get("delta")
@@ -107,31 +111,23 @@ def merge_anthropic_tool_use_delta(
             existing.input_raw += delta["partial_json"]
 
 
-def finalize_anthropic_tool_use(
-    tool_use: AnthropicPendingToolUse,
-    warn: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    arguments: dict[str, Any] = {}
-    try:
-        parsed = json.loads(tool_use.input_raw)
-        if isinstance(parsed, dict):
-            arguments = parsed
-    except json.JSONDecodeError:
-        if warn is not None:
-            warn(
-                f"[veto intercept] Malformed tool input for '{tool_use.name}', validating with empty args"
-            )
-
-    return {"name": tool_use.name, "id": tool_use.id, "arguments": arguments}
+def finalize_anthropic_tool_use(tool_use: AnthropicPendingToolUse) -> dict[str, Any]:
+    """Parse the assembled input. Text that can't be read stays text, and ``veto.guard()`` refuses it."""
+    return {
+        "name": tool_use.name,
+        "id": tool_use.id,
+        "arguments": read_tool_arguments(tool_use.input_raw or tool_use.start_input),
+    }
 
 
-def synth_anthropic_blocked_event(reason: str) -> str:
+def synth_anthropic_blocked_event(reason: str, index: int = 0) -> str:
+    """Replace a tool call with text. ``index`` puts it after the blocks the client already has."""
     return "".join(
         [
             encode_json_sse_event(
                 {
                     "type": "content_block_start",
-                    "index": 0,
+                    "index": index,
                     "content_block": {"type": "text", "text": ""},
                 },
                 event="content_block_start",
@@ -139,13 +135,13 @@ def synth_anthropic_blocked_event(reason: str) -> str:
             encode_json_sse_event(
                 {
                     "type": "content_block_delta",
-                    "index": 0,
+                    "index": index,
                     "delta": {"type": "text_delta", "text": f"[BLOCKED by veto] {reason}"},
                 },
                 event="content_block_delta",
             ),
             encode_json_sse_event(
-                {"type": "content_block_stop", "index": 0},
+                {"type": "content_block_stop", "index": index},
                 event="content_block_stop",
             ),
             encode_json_sse_event(
@@ -159,6 +155,6 @@ def synth_anthropic_blocked_event(reason: str) -> str:
                 },
                 event="message_delta",
             ),
-            encode_json_sse_event({}, event="message_stop"),
+            encode_json_sse_event({"type": "message_stop"}, event="message_stop"),
         ]
     )

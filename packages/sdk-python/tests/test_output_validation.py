@@ -35,7 +35,7 @@ rules:
 
 def _mock_cloud_client() -> MagicMock:
     client = MagicMock(spec=VetoCloudClient)
-    client._base_url = "https://api.runveto.com"
+    client._base_url = "https://api.veto.so"
     client._api_key = "test-key"
     client.register_tools = AsyncMock(return_value=MagicMock(success=True, registered_tools=[]))
     client.validate = AsyncMock(
@@ -188,8 +188,8 @@ output_rules:
             {"value": "aaaaaaaa"},
         )
 
-        assert result.decision == "allow"
-        assert result.matched_rule_ids == []
+        assert result.decision == "block"
+        assert "unsafe-block" in (result.reason or "")
 
     async def test_tool_filtering(self, tmp_path: Path) -> None:
         veto = await _init_veto(

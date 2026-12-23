@@ -6,9 +6,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
-from typing import Any, Callable
+from typing import Any
 
 from veto.proxy.sse import encode_json_sse_event, encode_sse_done
+from veto.utils.tool_arguments import read_tool_arguments
 
 
 @dataclass(slots=True)
@@ -17,6 +18,19 @@ class PendingToolCall:
     id: str
     name: str
     arguments_raw: str
+    #: Custom tools take plain text instead of JSON.
+    is_custom: bool = False
+
+
+@dataclass(slots=True)
+class OpenAIToolCall:
+    """A tool call in a message, or the piece of one in a streamed delta."""
+
+    index: int
+    id: Any
+    name: Any
+    input: Any
+    is_custom: bool
 
 
 @dataclass(slots=True)
@@ -28,13 +42,43 @@ class SSELineResult:
     finish_reason_tool_calls: bool = False
 
 
+def list_tool_calls(message: Any) -> list[OpenAIToolCall]:
+    """List a message's tool calls, including custom tools and the older ``function_call`` format."""
+    if not isinstance(message, dict):
+        return []
+
+    tool_calls = message.get("tool_calls")
+    raw_calls = list(tool_calls) if isinstance(tool_calls, list) else []
+    if message.get("function_call"):
+        raw_calls.append({"index": -1, "function": message["function_call"]})
+
+    calls: list[OpenAIToolCall] = []
+    for raw_call in raw_calls:
+        call = raw_call if isinstance(raw_call, dict) else {}
+        is_custom = isinstance(call.get("custom"), dict)
+        details = call["custom"] if is_custom else call.get("function")
+        details = details if isinstance(details, dict) else {}
+        index = call.get("index")
+        calls.append(
+            OpenAIToolCall(
+                index=index if isinstance(index, int) else 0,
+                id=call.get("id"),
+                name=details.get("name"),
+                input=details.get("input" if is_custom else "arguments"),
+                is_custom=is_custom,
+            )
+        )
+    return calls
+
+
 def parse_sse_line(line: str) -> SSELineResult:
-    if line == "data: [DONE]":
-        return SSELineResult(line=line, done=True)
-    if not line.startswith("data: "):
+    if not line.startswith("data:"):
         return SSELineResult(line=line)
 
-    json_str = line[6:]
+    json_str = line[5:].strip()
+    if json_str == "[DONE]":
+        return SSELineResult(line=line, done=True)
+
     try:
         data = json.loads(json_str)
     except json.JSONDecodeError:
@@ -53,11 +97,7 @@ def parse_sse_line(line: str) -> SSELineResult:
                 continue
             if choice.get("finish_reason") == "tool_calls":
                 finish_reason_tool_calls = True
-            delta = choice.get("delta")
-            if not isinstance(delta, dict):
-                continue
-            tool_calls = delta.get("tool_calls")
-            if isinstance(tool_calls, list) and tool_calls:
+            if list_tool_calls(choice.get("delta")):
                 has_tool_calls = True
 
     return SSELineResult(
@@ -79,57 +119,32 @@ def merge_tool_call_deltas(
     for choice in choices:
         if not isinstance(choice, dict):
             continue
-        delta = choice.get("delta")
-        if not isinstance(delta, dict):
-            continue
-        tool_calls = delta.get("tool_calls")
-        if not isinstance(tool_calls, list):
-            continue
 
-        for tool_call in tool_calls:
-            if not isinstance(tool_call, dict):
-                continue
-            index = tool_call.get("index")
-            idx = index if isinstance(index, int) else 0
-            if idx not in pending:
-                fn = tool_call.get("function")
-                name = ""
-                if isinstance(fn, dict) and isinstance(fn.get("name"), str):
-                    name = fn["name"]
-                tool_call_id = tool_call.get("id")
-                resolved_id = tool_call_id if isinstance(tool_call_id, str) else ""
-                pending[idx] = PendingToolCall(
-                    index=idx,
-                    id=resolved_id,
-                    name=name,
-                    arguments_raw="",
-                )
-
-            existing = pending[idx]
-            fn = tool_call.get("function")
-            if isinstance(fn, dict):
-                if isinstance(fn.get("name"), str) and fn["name"] and not existing.name:
-                    existing.name = fn["name"]
-                if isinstance(fn.get("arguments"), str):
-                    existing.arguments_raw += fn["arguments"]
-
-
-def finalize_tool_call(
-    tool_call: PendingToolCall,
-    warn: Callable[[str], None] | None = None,
-) -> dict[str, Any]:
-    arguments: dict[str, Any] = {}
-    try:
-        parsed = json.loads(tool_call.arguments_raw)
-        if isinstance(parsed, dict):
-            arguments = parsed
-    except json.JSONDecodeError:
-        if warn is not None:
-            warn(
-                f"[veto intercept] Malformed tool arguments for '{tool_call.name}', validating with empty args"
+        for piece in list_tool_calls(choice.get("delta")):
+            call = pending.setdefault(
+                piece.index,
+                PendingToolCall(
+                    index=piece.index, id="", name="", arguments_raw="", is_custom=piece.is_custom
+                ),
             )
+            if isinstance(piece.id, str) and not call.id:
+                call.id = piece.id
+            if isinstance(piece.name, str) and not call.name:
+                call.name = piece.name
+            if isinstance(piece.input, str):
+                call.arguments_raw += piece.input
+            elif piece.input:
+                call.arguments_raw += json.dumps(piece.input)
 
-    return {"name": tool_call.name, "id": tool_call.id, "arguments": arguments}
+
+def finalize_tool_call(tool_call: PendingToolCall) -> dict[str, Any]:
+    """Parse the assembled arguments. Text that can't be read stays text, and ``veto.guard()`` refuses it."""
+    raw = tool_call.arguments_raw
+    return {
+        "name": tool_call.name,
+        "id": tool_call.id,
+        "arguments": {"input": raw} if tool_call.is_custom else read_tool_arguments(raw),
+    }
 
 
 def synth_blocked_event(reason: str, request_id: str | None = None) -> str:

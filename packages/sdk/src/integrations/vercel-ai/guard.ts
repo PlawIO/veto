@@ -1,7 +1,7 @@
 import type { Veto } from '../../core/veto.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
   guardRuntimeToolCall,
-  parseJsonObject,
   type RuntimeGuardDecision,
   type RuntimeGuardOptions,
 } from '../shared.js';
@@ -23,6 +23,6 @@ export async function guardVercelAIToolCall(
   return await guardRuntimeToolCall(veto, {
     id: part.toolCallId,
     name: part.toolName,
-    arguments: parseJsonObject(part.args ?? part.input),
+    arguments: readToolArguments(part.args ?? part.input),
   }, options);
 }

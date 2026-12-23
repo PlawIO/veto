@@ -74,14 +74,14 @@ describe('CLI init', () => {
       expect(content).toContain('mode: "local"');
     });
 
-    it('should set api mode when cloud flag is provided', async () => {
+    it('should set cloud mode when cloud flag is provided', async () => {
       await init({ directory: TEST_DIR, cloud: true, quiet: true });
 
       const configPath = join(TEST_DIR, 'veto', 'veto.config.yaml');
       const content = readFileSync(configPath, 'utf-8');
 
       expect(content).toContain('validation:');
-      expect(content).toContain('mode: "api"');
+      expect(content).toContain('mode: "cloud"');
     });
 
     it('should write api key while keeping local mode by default', async () => {
@@ -120,7 +120,7 @@ describe('CLI init', () => {
       }
     });
 
-    it('should set api mode and write api key when cloud and api-key are provided', async () => {
+    it('should set cloud mode and write api key when cloud and api-key are provided', async () => {
       await init({
         directory: TEST_DIR,
         cloud: true,
@@ -131,7 +131,7 @@ describe('CLI init', () => {
       const configPath = join(TEST_DIR, 'veto', 'veto.config.yaml');
       const content = readFileSync(configPath, 'utf-8');
 
-      expect(content).toContain('mode: "api"');
+      expect(content).toContain('mode: "cloud"');
       expect(content).toContain('cloud:');
       expect(content).toContain('apiKey: "veto_sk_xxx"');
       expect(content).toContain('timeout: 30000');

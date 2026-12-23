@@ -219,9 +219,11 @@ class TestRunTests:
         rules_file.write_text(
             yaml.dump(
                 {
+                    "version": "1.0",
                     "rules": [
                         {
                             "id": "block-dangerous",
+                            "name": "Block dangerous tools",
                             "tools": ["delete_file"],
                             "action": "block",
                         }

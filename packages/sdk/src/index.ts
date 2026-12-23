@@ -25,6 +25,7 @@ import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import type { InitOptions, InitResult } from './cli/init.js';
 import type { ProtectOptions } from './core/protect.js';
+import type { NamedTool, ToolSet } from './core/tool-functions.js';
 import type { RunTestsOptions } from './testing/runner.js';
 import type { VetoTestRunResult } from './testing/types.js';
 
@@ -44,22 +45,24 @@ export {
 } from './core/veto.js';
 export type { ProtectOptions, ProtectMode } from './core/protect.js';
 
-export async function protect<T extends { name: string }>(
+export async function protect<T extends NamedTool>(
   tools: T[],
   options?: ProtectOptions
 ): Promise<T[]>;
-export async function protect<T extends { name: string }>(
+export async function protect<T extends NamedTool>(
   tool: T,
   options?: ProtectOptions
 ): Promise<T>;
-export async function protect<T extends { name: string }>(
-  input: T | T[],
+export async function protect<T extends ToolSet>(
+  tools: T,
   options?: ProtectOptions
-): Promise<T | T[]> {
+): Promise<T>;
+export async function protect(
+  input: object,
+  options?: ProtectOptions
+): Promise<object> {
   const { protect: protectImpl } = await import('./core/protect.js');
-  return Array.isArray(input)
-    ? protectImpl(input, options)
-    : protectImpl(input, options);
+  return protectImpl(input as ToolSet, options);
 }
 
 // Core types

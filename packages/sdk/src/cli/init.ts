@@ -106,7 +106,7 @@ export async function init(options: InitOptions = {}): Promise<InitResult> {
   const vetoDir = join(baseDir, 'veto');
   const rulesDir = join(vetoDir, 'rules');
   const configTemplate = createDefaultConfigTemplate({
-    validationMode: cloud ? 'api' : 'local',
+    validationMode: cloud ? 'cloud' : 'local',
     apiKey,
   });
   const gitignoreAdditions = createGitignoreAdditions(apiKey);
@@ -233,10 +233,10 @@ export async function init(options: InitOptions = {}): Promise<InitResult> {
     log('', quiet);
     log('Next steps:', quiet);
     if (selectedPack) {
-      log(`  1. Describe a policy in prose: npx veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml`, quiet);
+      log(`  1. Describe a policy in prose: npx --package veto-cli@latest veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml`, quiet);
       log(`  2. Customize inherited rules from ${selectedPack} in veto/rules/defaults.yaml`, quiet);
     } else {
-      log('  1. Describe a policy in prose: npx veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml', quiet);
+      log('  1. Describe a policy in prose: npx --package veto-cli@latest veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml', quiet);
       log('  2. Or hand-edit YAML rules in veto/rules/', quiet);
     }
     log('  3. Use Veto in your application (local mode is default):', quiet);

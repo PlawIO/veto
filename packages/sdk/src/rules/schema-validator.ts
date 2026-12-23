@@ -43,10 +43,20 @@ interface AjvConstructor {
 
 let _validate: ValidateFunction | null = null;
 
+function loadAjv(): AjvConstructor {
+  try {
+    return (require('ajv/dist/2020') as { Ajv2020: AjvConstructor }).Ajv2020;
+  } catch (error) {
+    throw new Error(
+      'This needs the `ajv` package to check rule files. Install it with `npm install ajv`.',
+      { cause: error }
+    );
+  }
+}
+
 function getValidator(): ValidateFunction {
   if (!_validate) {
-     
-    const { Ajv2020 } = require('ajv/dist/2020') as { Ajv2020: AjvConstructor };
+    const Ajv2020 = loadAjv();
     const ajv = new Ajv2020({ allErrors: true });
     _validate = ajv.compile(POLICY_IR_V1_SCHEMA);
   }

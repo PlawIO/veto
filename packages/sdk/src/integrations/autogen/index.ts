@@ -1,8 +1,8 @@
 import type { Veto } from '../../core/veto.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
   executeGuardedRuntimeToolCall,
   guardRuntimeToolCall,
-  parseJsonObject,
   type GuardedRuntimeExecutionOptions,
   type RuntimeGuardDecision,
   type RuntimeGuardOptions,
@@ -43,7 +43,7 @@ export type {
 const AUTO_GEN_FUNCTION_KEYS = ['func', 'execute', 'run'] as const;
 
 function resolveAutoGenArgs(call: AutoGenFunctionCall): Record<string, unknown> {
-  return parseJsonObject(call.arguments ?? call.args);
+  return readToolArguments(call.arguments ?? call.args);
 }
 
 export async function guardAutoGenToolCall(
@@ -66,7 +66,7 @@ export function wrapAutoGenFunction<TResult, TContext = unknown>(
 ): AutoGenToolFunction<TResult, TContext> {
   return async (args, context) => await executeGuardedRuntimeToolCall(
     veto,
-    { name, arguments: parseJsonObject(args) },
+    { name, arguments: readToolArguments(args) },
     async (guardedArgs) => await fn(guardedArgs, context),
     options,
   );

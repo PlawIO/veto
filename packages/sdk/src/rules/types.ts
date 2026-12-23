@@ -420,7 +420,7 @@ export function getRulesForTool(
 ): Rule[] {
   const toolSpecific = loadedRules.rulesByTool.get(toolName) ?? [];
   return [...loadedRules.globalRules, ...toolSpecific].filter(
-    (rule) => rule.enabled
+    (rule) => rule.enabled !== false
   );
 }
 
@@ -433,6 +433,6 @@ export function getOutputRulesForTool(
 ): OutputRule[] {
   const toolSpecific = loadedRules.outputRulesByTool.get(toolName) ?? [];
   return [...loadedRules.globalOutputRules, ...toolSpecific].filter(
-    (rule) => rule.enabled
+    (rule) => rule.enabled !== false
   );
 }

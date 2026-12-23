@@ -7,7 +7,6 @@ that is handled by the Veto Cloud API.
 
 from typing import (
     Any,
-    Iterator,
     Mapping,
     Callable,
     Literal,
@@ -19,7 +18,7 @@ from typing import (
     cast,
     runtime_checkable,
 )
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import os
 import inspect
 import sys
@@ -47,6 +46,12 @@ from veto.utils.logger import (
 from veto.utils.id import generate_tool_call_id
 from veto.core.validator import ValidationEngine, ValidationEngineOptions
 from veto.core.history import HistoryTracker, HistoryTrackerOptions, HistoryStats
+from veto.core.tool_functions import (
+    UncheckableToolError,
+    describe_call_problem,
+    get_tool_name,
+    wrap_tool_functions,
+)
 from veto.core.interceptor import (
     Interceptor,
     InterceptorOptions,
@@ -66,7 +71,12 @@ from veto.core.events import (
     WebhookEventType,
     parse_event_webhook_config,
 )
-from veto.cloud.client import VetoCloudClient, VetoCloudConfig, ApprovalTimeoutError
+from veto.cloud.client import (
+    DEFAULT_BASE_URL,
+    VetoCloudClient,
+    VetoCloudConfig,
+    ApprovalTimeoutError,
+)
 from veto.cloud.types import ToolRegistration, ToolParameter, ApprovalPollOptions
 from veto.cloud.policy_cache import PolicyCache
 from veto.receipts import (
@@ -101,24 +111,32 @@ from veto.rules.condition_evaluator import (
     rule_applies_to_agent,
 )
 from veto.rules.feed_provider import FeedProvider
-
-
-def _load_pyyaml() -> Any:
-    try:
-        import yaml
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "PyYAML is required for YAML policy files and bundled policy packs. "
-            "Install it with `pip install 'veto[rules]'`, or use "
-            "`Veto.local(rules=[...])` for dependency-free local enforcement."
-        ) from exc
-
-    return yaml
+from veto.rules.rule_files import (
+    LoadedRuleFiles,
+    UnusableConfigError,
+    display_path,
+    load_rule_files,
+    read_config_file,
+)
+from veto.rules.rule_problems import (
+    describe_load_error,
+    find_rule_problems,
+    report_load_error,
+)
+from veto.utils.plain import to_plain
 
 
 # Veto operating mode
 VetoMode = Literal["strict", "log", "shadow"]
 ValidationMode = Literal["cloud", "local", "kernel", "custom", "api"]
+
+# The modes where a server holds the rules, so this machine needs none.
+_SERVER_MODES = ("cloud", "api")
+
+EMPTY_API_KEY_PROBLEM = (
+    "api_key was passed, but it's empty. Check the variable it comes from, "
+    "or leave api_key out if you don't use Veto Cloud."
+)
 
 # Wrapped handler function type
 WrappedHandler = Callable[[dict[str, Any]], Awaitable[Any]]
@@ -175,6 +193,12 @@ class LoadedRulesState:
     rules_by_tool: dict[str, list[dict[str, Any]]]
     global_rules: list[dict[str, Any]]
     economic_policy: Optional[dict[str, Any]] = None
+    # One sentence for each rule, file or folder that can't be used.
+    problems: list[str] = field(default_factory=list)
+    # The same for rules that only Veto's own engine can't apply.
+    local_problems: list[str] = field(default_factory=list)
+    # Says why there was no rule file to read. Fine only when a server holds the rules.
+    no_rule_files: Optional[str] = None
 
 
 @dataclass
@@ -201,7 +225,8 @@ class VetoOptions:
     role: Optional[str] = None
     # Path to veto directory (contains veto.config.yaml and rules/)
     config_dir: Optional[str] = None
-    # Validation mode: "cloud" (default) or "local" for YAML-only local evaluation
+    # Validation mode: "local" checks calls on this machine, and "cloud" on a server.
+    # Without one, an API key or a base URL selects "cloud"; with neither, calls are refused.
     validation_mode: Optional[ValidationMode] = None
     # Additional validators to run (in addition to cloud validation)
     validators: Optional[list[Union[Validator, NamedValidator]]] = None
@@ -235,7 +260,7 @@ class ToolLike(Protocol):
     name: str
 
 
-T = TypeVar("T", bound=ToolLike)
+T = TypeVar("T")
 
 
 class Veto:
@@ -257,21 +282,6 @@ class Veto:
         >>>
         >>> # Pass to AI provider, validation is automatic
     """
-
-    _BUILT_IN_POLICY_PACK_FILE_NAMES: dict[str, str] = {
-        "@veto/safe-defaults": "safe-defaults.yaml",
-        "@veto/coding-agent": "coding-agent.yaml",
-        "@veto/crypto-trading": "crypto-trading.yaml",
-        "@veto/financial": "financial.yaml",
-        "@veto/browser-automation": "browser-automation.yaml",
-        "@veto/data-access": "data-access.yaml",
-        "@veto/communication": "communication.yaml",
-        "@veto/deployment": "deployment.yaml",
-        "@veto/economic-agent": "economic-agent.yaml",
-        "@veto/soc2-lite": "soc2-lite.yaml",
-        "@veto/hipaa-lite": "hipaa-lite.yaml",
-        "@veto/eu-ai-act-starter": "eu-ai-act-starter.yaml",
-    }
 
     @staticmethod
     def _parse_mode(value: Optional[str]) -> Optional[VetoMode]:
@@ -353,18 +363,16 @@ class Veto:
             {
                 "mode": self._mode,
                 "validation_mode": self._validation_mode,
-                "base_url": cloud_client._base_url,
+                "base_url": (
+                    cloud_client._base_url if validation_mode in _SERVER_MODES else None
+                ),
                 "rules_loaded": len(rules.all_rules),
                 "output_rules_loaded": len(output_rules.all_output_rules),
                 "economic_enabled": self._economic_evaluator is not None,
             },
         )
 
-        # Validate rule patterns once at load time. A rejected regex would
-        # otherwise silently make the rule never match — fail-open on
-        # security-relevant misconfig. We emit a loud error per offender
-        # so misconfigured rules surface in startup logs.
-        self._warn_about_unsafe_rule_patterns(rules.all_rules)
+        self._rules_load_error = describe_load_error(self._get_rule_problems())
 
         # Initialize validation engine
         default_decision = "allow"
@@ -374,8 +382,27 @@ class Veto:
             )
         )
 
+        def refuse_first(ctx: ValidationContext) -> ValidationResult:
+            refusal = None if self._only_records else self._refuse_uncheckable(ctx)
+            return refusal or ValidationResult(decision="allow")
+
+        self._validation_engine.add_validator(
+            NamedValidator(
+                name="veto-can-check",
+                description=(
+                    "Refuses calls the rules can't be used for, "
+                    "before any other check can let one through"
+                ),
+                priority=-sys.maxsize,
+                validate=refuse_first,
+            )
+        )
+
         # Add the primary rule validator based on validation mode.
         async def validate_with_mode(ctx: ValidationContext) -> ValidationResult:
+            refusal = self._refuse_uncheckable(ctx)
+            if refusal is not None:
+                return refusal
             if self._validation_mode == "local":
                 return await self._validate_with_local(ctx)
             if self._validation_mode == "kernel":
@@ -428,13 +455,78 @@ class Veto:
                 role=self._role,
                 on_after_validation=self._emit_decision_event,
                 output_validator=self._output_validator,
+                only_records=self._only_records,
             )
         )
 
         # Initialize policy cache for client-side deterministic validation
         self._policy_cache = PolicyCache(self._cloud_client)
 
+        self._report_rules()
         self._logger.info("Veto initialized successfully")
+
+    @property
+    def rules_load_error(self) -> Optional[str]:
+        """Why the rules can't be used, or None when they loaded.
+
+        While this is set, strict mode refuses every tool call with this text as
+        the reason. Log and shadow modes run the tools and record the refusal.
+        """
+        return self._rules_load_error
+
+    @property
+    def _only_records(self) -> bool:
+        """Log and shadow modes run the tools and only record what strict mode would refuse."""
+        return self._mode in ("log", "shadow")
+
+    def _get_rule_problems(self) -> list[str]:
+        rules = self._rules
+        problems = list(rules.problems)
+        if self._validation_mode == "local":
+            problems.extend(rules.local_problems)
+        if rules.no_rule_files is not None and self._validation_mode not in _SERVER_MODES:
+            problems.append(rules.no_rule_files)
+        return problems
+
+    def _report_rules(self) -> None:
+        """Says at startup what the state of the rules means for tool calls."""
+        problems = self._get_rule_problems()
+        if problems:
+            report_load_error(problems, self._mode, self._logger)
+        elif (
+            self._validation_mode not in _SERVER_MODES
+            and not self._rules.all_rules
+            and not self._output_rules.all_output_rules
+        ):
+            self._logger.warn("Veto has no active rules, so no rule will stop a tool call.")
+
+    def _refuse_uncheckable(self, context: ValidationContext) -> Optional[ValidationResult]:
+        """Refuses a call the rules can't be used for, or records that strict mode would."""
+        reason = self._rules_load_error
+        metadata: dict[str, Any] = {"source": "local"}
+        cause = "it can't be checked"
+        if reason is not None:
+            metadata["rules_load_error"] = True
+            cause = "the rules failed to load"
+        else:
+            reason = describe_call_problem(context.tool_name, context.arguments)
+        if reason is None:
+            return None
+
+        details = {"tool": context.tool_name, "reason": reason}
+        if self._should_apply_log_mode_override(context):
+            if self._mode == "shadow":
+                return self._apply_shadow_mode_override(context, "deny", reason, metadata)
+
+            self._logger.warn(f"Tool call would be blocked because {cause} (log mode)", details)
+            return ValidationResult(
+                decision="allow",
+                reason=f"[LOG MODE] Would block: {reason}",
+                metadata={**metadata, "blocked_in_strict_mode": True},
+            )
+
+        self._logger.warn(f"Tool call blocked because {cause}", details)
+        return ValidationResult(decision="deny", reason=reason, metadata=metadata)
 
     def _init_economic_evaluator(self) -> None:
         if not isinstance(self._economic_policy, dict):
@@ -509,114 +601,140 @@ class Veto:
 
         logger = create_logger(log_level, stream_mode)
 
-        # Create cloud client
-        cloud_config = VetoCloudConfig(
-            api_key=options.api_key,
-            base_url=options.base_url
-            or os.environ.get("VETO_API_URL", "https://api.runveto.com"),
-            timeout=options.timeout or 30000,
-            retries=options.retries or 2,
-        )
-        cloud_client = VetoCloudClient(cloud_config, logger)
+        config_dir = Path(options.config_dir or "./veto").resolve()
+        config_path = config_dir / "veto.config.yaml"
+        config: dict[str, Any] = {}
+        config_error: Optional[str] = None
+        try:
+            config = read_config_file(config_path) or {}
+        except UnusableConfigError as error:
+            config_error = str(error)
 
-        # Check for API key
-        if not cloud_client._api_key:
+        def section(name: str) -> dict[str, Any]:
+            value = config.get(name)
+            return value if isinstance(value, dict) else {}
+
+        rules_directory = section("rules").get("directory")
+        if not isinstance(rules_directory, str) or not rules_directory.strip():
+            rules_directory = "rules"
+        rules_dir = Path(os.path.normpath(config_dir / rules_directory))
+
+        validation = config.get("validation")
+        api_key = (
+            (options.api_key or "").strip()
+            or os.environ.get("VETO_API_KEY")
+            or section("cloud").get("apiKey")
+        )
+        base_url = (
+            options.base_url
+            or os.environ.get("VETO_API_URL")
+            or section("cloud").get("baseUrl")
+        )
+        empty_api_key = options.api_key is not None and not options.api_key.strip()
+        validation_mode, problem = cls._choose_validation_mode(
+            requested=options.validation_mode
+            or (validation.get("mode") if isinstance(validation, dict) else validation),
+            api_key=api_key,
+            base_url=base_url,
+            empty_api_key=empty_api_key,
+            config_path=config_path,
+            config_error=config_error,
+            rules_dir=rules_dir,
+        )
+
+        cloud_client = VetoCloudClient(
+            VetoCloudConfig(
+                api_key=api_key,
+                base_url=str(base_url or DEFAULT_BASE_URL),
+                timeout=options.timeout or 30000,
+                retries=options.retries or 2,
+            ),
+            logger,
+        )
+        if validation_mode in _SERVER_MODES and not cloud_client._api_key:
             logger.warn(
                 "No API key provided. Set VETO_API_KEY environment variable or pass api_key in options."
             )
 
-        resolved_config_dir = Path(options.config_dir or "./veto").resolve()
-        rules_dir = resolved_config_dir / "rules"
-        recursive_rules = True
-        config_mode: Optional[VetoMode] = None
-        config_validation_mode: Optional[ValidationMode] = None
-        event_webhook_config: Optional[EventWebhookConfig] = None
-        config_economic_policy: Optional[dict[str, Any]] = None
-        config_kernel: Optional[dict[str, Any]] = None
-        config_custom: Optional[dict[str, Any]] = None
-
-        config_path = resolved_config_dir / "veto.config.yaml"
-        if config_path.exists():
-            try:
-                yaml = _load_pyyaml()
-                with open(config_path, "r", encoding="utf-8") as f:
-                    config_data = yaml.safe_load(f)
-                if isinstance(config_data, dict):
-                    raw_mode = config_data.get("mode")
-                    if raw_mode in ("strict", "log", "shadow"):
-                        config_mode = cast(VetoMode, raw_mode)
-
-                    validation_config = config_data.get("validation")
-                    if isinstance(validation_config, dict):
-                        raw_mode = validation_config.get("mode")
-                        if raw_mode in ("cloud", "local", "kernel", "custom", "api"):
-                            config_validation_mode = raw_mode
-
-                    rules_config = config_data.get("rules")
-                    if isinstance(rules_config, dict):
-                        rules_directory = rules_config.get("directory")
-                        if isinstance(rules_directory, str) and rules_directory.strip():
-                            rules_dir = (resolved_config_dir / rules_directory).resolve()
-                        recursive_value = rules_config.get("recursive")
-                        if isinstance(recursive_value, bool):
-                            recursive_rules = recursive_value
-
-                    events_config = config_data.get("events")
-                    if isinstance(events_config, dict):
-                        event_webhook_config = parse_event_webhook_config(
-                            events_config.get("webhook"),
-                            logger,
-                        )
-
-                    economic_config = config_data.get("economic")
-                    if isinstance(economic_config, dict):
-                        config_economic_policy = dict(economic_config)
-
-                    kernel_config = config_data.get("kernel")
-                    if isinstance(kernel_config, dict):
-                        config_kernel = dict(kernel_config)
-
-                    custom_config = config_data.get("custom")
-                    if isinstance(custom_config, dict):
-                        config_custom = dict(custom_config)
-            except Exception as exc:
-                logger.warn(
-                    "Failed to parse veto.config.yaml for rules configuration",
-                    {"error": str(exc), "path": str(config_path)},
-                )
-
-        validation_mode = (
-            options.validation_mode
-            or config_validation_mode
-            or "cloud"
+        options.mode = (
+            options.mode
+            or cls._parse_mode(config.get("mode"))
+            or cls._parse_mode(os.environ.get("VETO_MODE"))
+            or "strict"
         )
-        env_mode = cls._parse_mode(os.environ.get("VETO_MODE"))
-        options.mode = options.mode or config_mode or env_mode or "strict"
         options.log_level = log_level
-        options.kernel_config = options.kernel_config or config_kernel
-        options.custom_config = options.custom_config or config_custom
+        options.kernel_config = options.kernel_config or section("kernel") or None
+        options.custom_config = options.custom_config or section("custom") or None
 
-        rules = cls._load_rules(
-            rules_dir=rules_dir,
-            recursive=recursive_rules,
-            logger=logger,
+        loaded = (
+            LoadedRuleFiles(problems=[problem])
+            if problem is not None
+            else load_rule_files(
+                rules_dir, section("rules").get("recursive") is not False, logger
+            )
         )
-        if config_economic_policy is not None:
-            rules.economic_policy = config_economic_policy
-        output_rules = cls._load_output_rules(
-            rules_dir=rules_dir,
-            recursive=recursive_rules,
-            logger=logger,
-        )
+        rules = cls._index_rules(loaded.rules)
+        rules.problems = loaded.problems
+        rules.local_problems = loaded.local_problems
+        rules.no_rule_files = loaded.no_rule_files
+        rules.economic_policy = section("economic") or None
 
-        return cls(
+        veto = cls(
             options,
             logger,
             cloud_client,
             rules,
-            output_rules,
+            cls._index_output_rules(loaded.output_rules),
             validation_mode,
-            event_webhook_config,
+            parse_event_webhook_config(section("events").get("webhook"), logger),
+        )
+        if empty_api_key and not api_key and veto.rules_load_error is None:
+            logger.warn(
+                "api_key was passed, but it's empty, so Veto checks calls with the rules "
+                "on this machine and not with Veto Cloud."
+            )
+        return veto
+
+    @staticmethod
+    def _choose_validation_mode(
+        *,
+        requested: Any,
+        api_key: Any,
+        base_url: Any,
+        empty_api_key: bool,
+        config_path: Path,
+        config_error: Optional[str],
+        rules_dir: Path,
+    ) -> tuple[ValidationMode, Optional[str]]:
+        """Decide where calls are checked, or why every call has to be refused.
+
+        Tool arguments go to a server only if the user chose it. A config that
+        can't be read may have said "local" or named another server, so an API
+        key doesn't override it.
+        """
+        uses_server = requested in _SERVER_MODES
+        if config_error is not None and not (uses_server and base_url):
+            return "local", config_error
+
+        if requested in ("local", "kernel", "custom") or uses_server:
+            return cast(ValidationMode, requested), None
+
+        if requested is not None:
+            return "local", (
+                f"Validation mode {requested!r} isn't supported. Use local, cloud, kernel "
+                f"or custom in VetoOptions or in {display_path(config_path)}."
+            )
+
+        if api_key or base_url:
+            return "cloud", None
+
+        if empty_api_key:
+            return "local", EMPTY_API_KEY_PROBLEM
+
+        return "local", (
+            "It wasn't told where to check calls. "
+            f'Add "validation: {{mode: local}}" to {display_path(config_path)} to use the rules '
+            f"in {display_path(rules_dir)}, or set VETO_API_KEY to use Veto Cloud."
         )
 
     @classmethod
@@ -649,35 +767,17 @@ class Veto:
         custom_config: Optional[dict[str, Any]] = None,
         receipt_store: Optional[str] = None,
     ) -> "Veto":
-        # Honor VETO_LOG (e.g. ``stream``, ``stream:verbose``) when no explicit
-        # log_level is passed, so the env-var contract holds for from_rules too.
-        env_log_setting = parse_env_log_setting(os.environ.get("VETO_LOG"))
-        resolved_log_level = (
-            log_level
-            or (env_log_setting.level if env_log_setting else None)
-            or "warn"
-        )
-        resolved_stream_mode = (
-            stream_mode
-            or (env_log_setting.stream_mode if env_log_setting and env_log_setting.stream_mode else None)
-            or "compact"
-        )
-        resolved_mode = mode or cls._parse_mode(os.environ.get("VETO_MODE")) or "strict"
-        logger = create_logger(resolved_log_level, resolved_stream_mode)
-
-        cloud_config = VetoCloudConfig(
-            api_key=api_key,
-            base_url=endpoint or os.environ.get("VETO_API_URL", "https://api.runveto.com"),
-            timeout=timeout or 30000,
-            retries=retries or 2,
-        )
-        cloud_client = VetoCloudClient(cloud_config, logger)
+        plain_rules, plain_output_rules = to_plain(rules), to_plain(output_rules)
+        found = find_rule_problems(plain_rules, plain_output_rules)
+        indexed_rules = cls._index_rules(plain_rules)
+        indexed_rules.problems = found.problems
+        indexed_rules.local_problems = found.local_problems
 
         veto_options = VetoOptions(
             api_key=api_key,
             base_url=endpoint,
-            mode=resolved_mode,
-            log_level=resolved_log_level,
+            mode=mode,
+            log_level=log_level,
             stream_mode=stream_mode,
             session_id=session_id,
             agent_id=agent_id,
@@ -699,18 +799,58 @@ class Veto:
             receipt_store=receipt_store,
         )
 
-        indexed_rules = cls._index_inline_rules(rules)
-        if economic_policy is not None:
-            indexed_rules.economic_policy = dict(economic_policy)
-        indexed_output_rules = cls._index_inline_output_rules(output_rules or [])
+        return cls._with_rules(
+            indexed_rules, cls._index_output_rules(plain_output_rules), veto_options
+        )
 
+    @classmethod
+    def _without_rules(cls, problem: str, options: VetoOptions) -> "Veto":
+        """An instance without usable rules, for a caller that already knows why there are none."""
+        rules = cls._index_rules([])
+        rules.problems = [problem]
+        return cls._with_rules(rules, cls._index_output_rules([]), options)
+
+    @classmethod
+    def _with_rules(
+        cls,
+        rules: LoadedRulesState,
+        output_rules: LoadedOutputRulesState,
+        options: VetoOptions,
+    ) -> "Veto":
+        # Honor VETO_LOG (e.g. ``stream``, ``stream:verbose``) when no explicit
+        # log_level is passed, so the env-var contract holds for from_rules too.
+        env_log_setting = parse_env_log_setting(os.environ.get("VETO_LOG"))
+        log_level = (
+            options.log_level
+            or (env_log_setting.level if env_log_setting else None)
+            or "warn"
+        )
+        stream_mode = (
+            options.stream_mode
+            or (env_log_setting.stream_mode if env_log_setting and env_log_setting.stream_mode else None)
+            or "compact"
+        )
+        logger = create_logger(log_level, stream_mode)
+        cloud_client = VetoCloudClient(
+            VetoCloudConfig(
+                api_key=options.api_key,
+                base_url=options.base_url or os.environ.get("VETO_API_URL") or DEFAULT_BASE_URL,
+                timeout=options.timeout or 30000,
+                retries=options.retries or 2,
+            ),
+            logger,
+        )
         return cls(
-            veto_options,
+            replace(
+                options,
+                mode=options.mode or cls._parse_mode(os.environ.get("VETO_MODE")) or "strict",
+                log_level=log_level,
+            ),
             logger,
             cloud_client,
-            indexed_rules,
-            indexed_output_rules,
-            validation_mode,
+            rules,
+            output_rules,
+            options.validation_mode or "local",
             None,
         )
 
@@ -752,12 +892,14 @@ class Veto:
                     "rules/output_rules/economic_policy, not both"
                 )
             rules, output_rules, economic_policy = cls._extract_local_bundle(bundle)
+        if rules is None and (output_rules is not None or economic_policy is not None or validators):
+            rules = []
 
         resolved_receipt_store = receipt_store if receipt_store is not None else receipts
 
         return cls.from_rules(
-            rules=rules or [],
-            output_rules=output_rules or [],
+            rules=cast(list[dict[str, Any]], rules),
+            output_rules=output_rules,
             mode=mode,
             log_level=log_level,
             stream_mode=stream_mode,
@@ -778,244 +920,18 @@ class Veto:
     @staticmethod
     def _extract_local_bundle(
         bundle: Mapping[str, Any],
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Optional[dict[str, Any]]]:
-        raw_rules = bundle.get("rules", [])
-        raw_output_rules = bundle.get("output_rules", [])
-        raw_economic = bundle.get("economic")
-
-        if not isinstance(raw_rules, list):
-            raise ValueError("bundle.rules must be a list")
-        if not isinstance(raw_output_rules, list):
-            raise ValueError("bundle.output_rules must be a list when provided")
-        if raw_economic is not None and not isinstance(raw_economic, dict):
+    ) -> tuple[Any, Any, Optional[dict[str, Any]]]:
+        for name in ("rules", "output_rules"):
+            if name in bundle and not isinstance(bundle[name], list):
+                raise ValueError(f"bundle.{name} must be a list when provided")
+        economic = bundle.get("economic")
+        if economic is not None and not isinstance(economic, dict):
             raise ValueError("bundle.economic must be an object when provided")
 
-        return (
-            [dict(rule) for rule in raw_rules if isinstance(rule, dict)],
-            [dict(rule) for rule in raw_output_rules if isinstance(rule, dict)],
-            dict(raw_economic) if isinstance(raw_economic, dict) else None,
-        )
-
-    @staticmethod
-    def _find_yaml_files(rules_dir: Path, recursive: bool) -> list[Path]:
-        if not rules_dir.exists() or not rules_dir.is_dir():
-            return []
-
-        if recursive:
-            return [
-                p
-                for p in rules_dir.rglob("*")
-                if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
-            ]
-
-        return [
-            p
-            for p in rules_dir.iterdir()
-            if p.is_file() and p.suffix.lower() in {".yaml", ".yml"}
-        ]
+        return bundle.get("rules"), bundle.get("output_rules"), economic
 
     @classmethod
-    def _get_built_in_policy_pack_names(cls) -> list[str]:
-        return list(cls._BUILT_IN_POLICY_PACK_FILE_NAMES.keys())
-
-    @staticmethod
-    def _normalize_policy_pack_name(pack_name: str) -> str:
-        trimmed = pack_name.strip()
-        if trimmed.startswith("@veto/"):
-            return trimmed
-        return f"@veto/{trimmed}"
-
-    @classmethod
-    def _resolve_policy_pack_path(cls, pack_name: str) -> Path:
-        normalized_name = cls._normalize_policy_pack_name(pack_name)
-        file_name = cls._BUILT_IN_POLICY_PACK_FILE_NAMES.get(normalized_name)
-        if file_name is None:
-            available = ", ".join(cls._get_built_in_policy_pack_names())
-            raise ValueError(
-                f'Unknown policy pack "{pack_name}". Available packs: {available}'
-            )
-
-        pack_dir = Path(__file__).resolve().parent.parent / "packs"
-        pack_path = pack_dir / file_name
-        if not pack_path.exists():
-            raise ValueError(
-                f'Policy pack "{normalized_name}" is bundled but missing at {pack_path}'
-            )
-
-        return pack_path
-
-    @staticmethod
-    def _as_list(value: Any) -> list[Any]:
-        if not isinstance(value, list):
-            return []
-        return list(value)
-
-    @staticmethod
-    def _get_rule_id(rule: Any) -> Optional[str]:
-        if not isinstance(rule, dict):
-            return None
-        rule_id = rule.get("id")
-        return rule_id if isinstance(rule_id, str) else None
-
-    @classmethod
-    def _merge_rules_by_id(
-        cls,
-        base_rules: list[Any],
-        user_rules: list[Any],
-    ) -> list[Any]:
-        merged_rules = list(base_rules)
-        id_to_index: dict[str, int] = {}
-
-        for index, rule in enumerate(merged_rules):
-            rule_id = cls._get_rule_id(rule)
-            if rule_id is not None and rule_id not in id_to_index:
-                id_to_index[rule_id] = index
-
-        for user_rule in user_rules:
-            rule_id = cls._get_rule_id(user_rule)
-            if rule_id is not None and rule_id in id_to_index:
-                merged_rules[id_to_index[rule_id]] = user_rule
-                continue
-
-            merged_rules.append(user_rule)
-            if rule_id is not None:
-                id_to_index[rule_id] = len(merged_rules) - 1
-
-        return merged_rules
-
-    @classmethod
-    def _merge_policy_with_pack(
-        cls,
-        pack_policy: dict[str, Any],
-        user_policy: dict[str, Any],
-    ) -> dict[str, Any]:
-        merged_policy: dict[str, Any] = {**pack_policy, **user_policy}
-
-        if "rules" in pack_policy or "rules" in user_policy:
-            merged_policy["rules"] = cls._merge_rules_by_id(
-                cls._as_list(pack_policy.get("rules")),
-                cls._as_list(user_policy.get("rules")),
-            )
-
-        if "output_rules" in pack_policy or "output_rules" in user_policy:
-            merged_policy["output_rules"] = cls._merge_rules_by_id(
-                cls._as_list(pack_policy.get("output_rules")),
-                cls._as_list(user_policy.get("output_rules")),
-            )
-
-        return merged_policy
-
-    @classmethod
-    def _resolve_policy_pack_extends(
-        cls,
-        policy_data: dict[str, Any],
-        source: str,
-    ) -> dict[str, Any]:
-        raw_extends = policy_data.get("extends")
-        if raw_extends is None:
-            return policy_data
-
-        if not isinstance(raw_extends, str) or raw_extends.strip() == "":
-            raise ValueError(
-                f'Invalid "extends" value in {source}. '
-                'Expected a non-empty string like "@veto/coding-agent".'
-            )
-
-        normalized_pack_name = cls._normalize_policy_pack_name(raw_extends)
-        pack_path = cls._resolve_policy_pack_path(normalized_pack_name)
-        yaml = _load_pyyaml()
-        with open(pack_path, "r", encoding="utf-8") as f:
-            parsed_pack = yaml.safe_load(f)
-
-        if not isinstance(parsed_pack, dict):
-            raise ValueError(
-                f'Policy pack "{normalized_pack_name}" at {pack_path} is not a valid YAML object'
-            )
-
-        merged_policy = cls._merge_policy_with_pack(
-            dict(parsed_pack),
-            {**policy_data, "extends": normalized_pack_name},
-        )
-        return merged_policy
-
-    @classmethod
-    def _load_policy_document(
-        cls,
-        file_path: Path,
-        logger: Logger,
-    ) -> Optional[dict[str, Any]]:
-        try:
-            yaml = _load_pyyaml()
-            with open(file_path, "r", encoding="utf-8") as f:
-                parsed = yaml.safe_load(f)
-        except Exception as exc:
-            logger.error(
-                "Failed to read policy file",
-                {"path": str(file_path)},
-                exc,
-            )
-            return None
-
-        if not isinstance(parsed, dict):
-            return None
-
-        try:
-            parsed_with_extends = cls._resolve_policy_pack_extends(
-                dict(parsed),
-                str(file_path),
-            )
-        except Exception as exc:
-            logger.error(
-                "Skipping invalid policy file during pack resolution",
-                {"path": str(file_path)},
-                exc,
-            )
-            return None
-
-        parsed_for_validation: dict[str, Any] = dict(parsed_with_extends)
-        if (
-            "rules" not in parsed_for_validation
-            and "output_rules" in parsed_for_validation
-        ):
-            parsed_for_validation["rules"] = []
-
-        if (
-            "rules" not in parsed_for_validation
-            and "output_rules" not in parsed_for_validation
-        ):
-            return None
-
-        try:
-            from veto.rules.schema_validator import PolicySchemaError, validate_policy_ir
-
-            validate_policy_ir(parsed_for_validation)
-        except ModuleNotFoundError as exc:
-            logger.error(
-                "Skipping policy file because JSON schema validation dependencies are missing",
-                {
-                    "path": str(file_path),
-                    "hint": "Install with `pip install 'veto[rules]'`.",
-                },
-                exc,
-            )
-            return None
-        except PolicySchemaError as exc:
-            logger.error(
-                "Skipping invalid policy file during rule load",
-                {"path": str(file_path), "error_count": len(exc.errors)},
-                exc,
-            )
-            return None
-
-        return parsed_for_validation
-
-    @classmethod
-    def _load_rules(
-        cls,
-        rules_dir: Path,
-        recursive: bool,
-        logger: Logger,
-    ) -> LoadedRulesState:
+    def _index_rules(cls, rules: Any) -> LoadedRulesState:
         state = LoadedRulesState(
             all_rules=[],
             rules_by_tool={},
@@ -1023,166 +939,7 @@ class Veto:
             economic_policy=None,
         )
 
-        yaml_files = cls._find_yaml_files(rules_dir, recursive)
-        for file_path in yaml_files:
-            parsed_for_validation = cls._load_policy_document(file_path, logger)
-            if parsed_for_validation is None:
-                continue
-
-            rules_raw = parsed_for_validation.get("rules")
-            if not isinstance(rules_raw, list):
-                continue
-
-            for rule in rules_raw:
-                if not isinstance(rule, dict):
-                    continue
-
-                if rule.get("enabled") is False:
-                    continue
-
-                normalized_rule = dict(rule)
-                normalized_rule.setdefault("enabled", True)
-                normalized_rule.setdefault("severity", "medium")
-                normalized_rule.setdefault("action", "block")
-
-                state.all_rules.append(normalized_rule)
-
-                tools = normalized_rule.get("tools")
-                if isinstance(tools, list) and tools:
-                    for tool_name in tools:
-                        if not isinstance(tool_name, str):
-                            continue
-                        tool_rules = state.rules_by_tool.setdefault(tool_name, [])
-                        tool_rules.append(normalized_rule)
-                else:
-                    state.global_rules.append(normalized_rule)
-
-        return state
-
-    @classmethod
-    def _load_output_rules(
-        cls,
-        rules_dir: Path,
-        recursive: bool,
-        logger: Logger,
-    ) -> LoadedOutputRulesState:
-        state = LoadedOutputRulesState(
-            all_output_rules=[],
-            output_rules_by_tool={},
-            global_output_rules=[],
-        )
-
-        yaml_files = cls._find_yaml_files(rules_dir, recursive)
-        for file_path in yaml_files:
-            parsed_for_validation = cls._load_policy_document(file_path, logger)
-            if parsed_for_validation is None:
-                continue
-
-            output_rules_raw = parsed_for_validation.get("output_rules")
-            if not isinstance(output_rules_raw, list):
-                continue
-
-            for output_rule in output_rules_raw:
-                if not isinstance(output_rule, dict):
-                    continue
-
-                if output_rule.get("enabled") is False:
-                    continue
-
-                normalized_rule = dict(output_rule)
-                normalized_rule.setdefault("enabled", True)
-                normalized_rule.setdefault("severity", "medium")
-                normalized_rule.setdefault("action", "log")
-
-                state.all_output_rules.append(normalized_rule)
-
-                tools = normalized_rule.get("tools")
-                if isinstance(tools, list) and tools:
-                    for tool_name in tools:
-                        if not isinstance(tool_name, str):
-                            continue
-                        tool_rules = state.output_rules_by_tool.setdefault(tool_name, [])
-                        tool_rules.append(normalized_rule)
-                else:
-                    state.global_output_rules.append(normalized_rule)
-
-        return state
-
-    def _warn_about_unsafe_rule_patterns(self, rules: list[dict[str, Any]]) -> None:
-        """Surface rules whose ``matches`` regex fails the safety check.
-
-        Such rules silently never match at evaluate time, which is a
-        fail-open misconfig in security-relevant policies. We log an
-        ``error`` here so the user sees the broken rule in startup output;
-        runtime evaluation still treats the condition as False (the safer
-        of the silent options).
-
-        Walks both ``rule.conditions`` (a flat AND list) and
-        ``rule.condition_groups`` (a list-of-lists, OR-of-AND). The latter
-        was missed by the original implementation — an unsafe pattern
-        inside ``condition_groups`` slipped past the load-time check and
-        still failed open at runtime.
-        """
-        from veto.deterministic.regex_safety import is_safe_pattern
-
-        for rule in rules:
-            for cond in Veto._iter_rule_conditions(rule):
-                if not isinstance(cond, dict):
-                    continue
-                if cond.get("operator") != "matches":
-                    continue
-                pattern = cond.get("value")
-                if not isinstance(pattern, str):
-                    continue
-                if is_safe_pattern(pattern):
-                    continue
-                self._logger.error(
-                    "Rule has an unsafe `matches` regex — it will never fire",
-                    {
-                        "rule_id": rule.get("id"),
-                        "field": cond.get("field"),
-                        "pattern": pattern[:128] + ("…" if len(pattern) > 128 else ""),
-                        "hint": (
-                            "pattern length, nested-quantified groups, or "
-                            "overlapping `.*` alternations are rejected by "
-                            "the ReDoS-safety heuristic"
-                        ),
-                    },
-                )
-
-    @staticmethod
-    def _iter_rule_conditions(rule: dict[str, Any]) -> Iterator[Any]:
-        """Yield every condition dict on a rule, regardless of whether it
-        lives in ``rule.conditions`` (flat AND) or ``rule.condition_groups``
-        (OR-of-AND). Tolerant of missing / malformed shapes — bad data
-        just produces fewer yields, never an exception.
-        """
-        flat = rule.get("conditions")
-        if isinstance(flat, list):
-            for cond in flat:
-                yield cond
-
-        groups = rule.get("condition_groups")
-        if isinstance(groups, list):
-            for group in groups:
-                if not isinstance(group, list):
-                    continue
-                for cond in group:
-                    yield cond
-
-    @classmethod
-    def _index_inline_rules(
-        cls,
-        rules: list[dict[str, Any]],
-    ) -> LoadedRulesState:
-        state = LoadedRulesState(
-            all_rules=[],
-            rules_by_tool={},
-            global_rules=[],
-            economic_policy=None,
-        )
-
-        for rule in rules:
+        for rule in rules if isinstance(rules, list) else ():
             if not isinstance(rule, dict):
                 continue
 
@@ -1209,17 +966,14 @@ class Veto:
         return state
 
     @classmethod
-    def _index_inline_output_rules(
-        cls,
-        output_rules: list[dict[str, Any]],
-    ) -> LoadedOutputRulesState:
+    def _index_output_rules(cls, output_rules: Any) -> LoadedOutputRulesState:
         state = LoadedOutputRulesState(
             all_output_rules=[],
             output_rules_by_tool={},
             global_output_rules=[],
         )
 
-        for output_rule in output_rules:
+        for output_rule in output_rules if isinstance(output_rules, list) else ():
             if not isinstance(output_rule, dict):
                 continue
 
@@ -1251,7 +1005,7 @@ class Veto:
 
         Handles various tool formats (LangChain, custom, etc.)
         """
-        tool_name = getattr(tool, "name", None)
+        tool_name = get_tool_name(tool)
         if not tool_name:
             return None
 
@@ -1322,8 +1076,8 @@ class Veto:
 
         # Try function signature inspection as fallback
         if not parameters:
-            func = getattr(tool, "func", None) or getattr(tool, "handler", None)
-            if func and callable(func):
+            func = getattr(tool, "func", None) or getattr(tool, "handler", None) or tool
+            if callable(func):
                 try:
                     sig = inspect.signature(func)
                     for param_name, param in sig.parameters.items():
@@ -1544,6 +1298,13 @@ class Veto:
 
     def validate_output(self, tool_name: str, output: Any) -> OutputValidationResult:
         """Validate and transform tool output against configured output rules."""
+        if self._rules_load_error is not None and not self._only_records:
+            return OutputValidationResult(
+                decision="block",
+                output=None,
+                reason=self._rules_load_error,
+                matched_rule_ids=[],
+            )
         return self._output_validator.validate(tool_name, output)
 
     def _validate_output_or_throw(self, tool_name: str, output: Any) -> Any:
@@ -2374,7 +2135,7 @@ class Veto:
         2. Wraps each tool to intercept calls and validate against configured policies
 
         Args:
-            tools: Array of tools to wrap (LangChain, custom, etc.)
+            tools: Array of tools to wrap (LangChain, custom, plain functions, etc.)
 
         Returns:
             The same tools with Veto validation injected
@@ -2408,244 +2169,43 @@ class Veto:
         Wrap a single tool with Veto validation.
 
         Args:
-            tool: The tool to wrap
+            tool: A tool from an agent framework, an object of your own with a
+                name and a function such as handler or run, or a plain function
 
         Returns:
             The same tool with Veto validation injected
+
+        Raises:
+            UncheckableToolError: In strict mode, if the tool has no name or Veto
+                doesn't know which function runs it. Log and shadow modes warn.
         """
-        tool_name = tool.name
-        veto = self
+        try:
+            wrapped = wrap_tool_functions(
+                tool,
+                approve=self._approve_call,
+                release=self._validate_output_or_throw,
+            )
+        except UncheckableToolError as error:
+            if error.runs_here and not self._only_records:
+                raise
+            self._logger.warn(str(error))
+            return tool
+        self._logger.debug("Tool wrapped", {"name": get_tool_name(tool)})
+        return wrapped
 
-        # CrewAI BaseTool integration
-        if hasattr(tool, "_run") and callable(getattr(tool, "_run")):
-            try:
-                from crewai.tools import BaseTool as CrewAIBaseTool
-            except ImportError:
-                CrewAIBaseTool = None
-
-            if CrewAIBaseTool is not None and isinstance(tool, CrewAIBaseTool):
-                try:
-                    from veto.integrations.crewai import wrap_crewai_tools
-
-                    wrapped_tool = wrap_crewai_tools(veto, [tool])[0]
-                    veto._logger.debug("CrewAI tool wrapped", {"name": tool_name})
-                    return cast(T, wrapped_tool)
-                except Exception:
-                    pass
-
-        # For LangChain tools, we need to wrap the 'func' property
-        if hasattr(tool, "func") and callable(getattr(tool, "func")):
-            original_func = getattr(tool, "func")
-
-            async def wrapped_func(input_data: dict[str, Any]) -> Any:
-                # Validate with Veto
-                result = await veto.validate_tool_call(
-                    ToolCall(
-                        id=generate_tool_call_id(),
-                        name=tool_name,
-                        arguments=input_data,
-                    )
-                )
-
-                if not result.allowed:
-                    raise ToolCallDeniedError(
-                        tool_name,
-                        result.original_call.id or "",
-                        result.validation_result,
-                        self._extract_denial(result),
-                    )
-
-                # Execute the original function with potentially modified arguments
-                final_args = result.final_arguments or input_data
-                if inspect.iscoroutinefunction(original_func):
-                    execution_result = await original_func(final_args)
-                else:
-                    execution_result = original_func(final_args)
-                return veto._validate_output_or_throw(tool_name, execution_result)
-
-            # Create a copy of the tool with the wrapped function
-            try:
-                import copy
-
-                wrapped = copy.copy(tool)
-                object.__setattr__(wrapped, "func", wrapped_func)
-
-                # Also wrap ainvoke if it exists (LangChain async method)
-                if hasattr(tool, "ainvoke"):
-                    original_ainvoke = getattr(tool, "ainvoke")
-
-                    async def wrapped_ainvoke(
-                        input_data: dict[str, Any], *args: Any, **kwargs: Any
-                    ) -> Any:
-                        # LangGraph passes a ToolCall dict with args nested
-                        if (
-                            isinstance(input_data, dict)
-                            and "args" in input_data
-                            and "name" in input_data
-                        ):
-                            call_arguments = input_data["args"]
-                        else:
-                            call_arguments = input_data
-
-                        # Validate with Veto first
-                        result = await veto.validate_tool_call(
-                            ToolCall(
-                                id=generate_tool_call_id(),
-                                name=tool_name,
-                                arguments=call_arguments,
-                            )
-                        )
-
-                        if not result.allowed:
-                            raise ToolCallDeniedError(
-                                tool_name,
-                                result.original_call.id or "",
-                                result.validation_result,
-                                self._extract_denial(result),
-                            )
-
-                        # Call original ainvoke with the original input format
-                        execution_result = await original_ainvoke(
-                            input_data, *args, **kwargs
-                        )
-                        return veto._validate_output_or_throw(
-                            tool_name, execution_result
-                        )
-
-                    object.__setattr__(wrapped, "ainvoke", wrapped_ainvoke)
-
-                # Also wrap sync invoke if it exists
-                if hasattr(tool, "invoke"):
-                    original_invoke = getattr(tool, "invoke")
-
-                    def wrapped_invoke(
-                        input_data: dict[str, Any], *args: Any, **kwargs: Any
-                    ) -> Any:
-                        # For sync invoke, we run validation in a new event loop
-                        import asyncio
-
-                        async def validate_and_invoke() -> dict[str, Any]:
-                            result = await veto.validate_tool_call(
-                                ToolCall(
-                                    id=generate_tool_call_id(),
-                                    name=tool_name,
-                                    arguments=input_data,
-                                )
-                            )
-
-                            if not result.allowed:
-                                raise ToolCallDeniedError(
-                                    tool_name,
-                                    result.original_call.id or "",
-                                    result.validation_result,
-                                    self._extract_denial(result),
-                                )
-
-                            return result.final_arguments or input_data
-
-                        import concurrent.futures
-
-                        try:
-                            loop = asyncio.get_running_loop()
-                        except RuntimeError:
-                            loop = None
-
-                        if loop is not None and loop.is_running():
-                            # Inside a running async loop — run validation
-                            # in a separate thread with its own event loop
-                            with concurrent.futures.ThreadPoolExecutor(
-                                max_workers=1
-                            ) as pool:
-                                final_args = pool.submit(
-                                    asyncio.run, validate_and_invoke()
-                                ).result()
-                            execution_result = original_invoke(
-                                final_args, *args, **kwargs
-                            )
-                            return veto._validate_output_or_throw(
-                                tool_name, execution_result
-                            )
-
-                        # No running loop — use asyncio.run directly
-                        final_args = asyncio.run(validate_and_invoke())
-                        execution_result = original_invoke(
-                            final_args, *args, **kwargs
-                        )
-                        return veto._validate_output_or_throw(
-                            tool_name, execution_result
-                        )
-
-                    object.__setattr__(wrapped, "invoke", wrapped_invoke)
-
-                veto._logger.debug("Tool wrapped", {"name": tool_name})
-                return wrapped
-            except Exception:
-                pass
-
-        # Fallback for other tool types (handler, run, execute, etc.)
-        exec_function_keys = ["handler", "run", "execute", "call", "_call"]
-
-        for key in exec_function_keys:
-            if hasattr(tool, key) and callable(getattr(tool, key)):
-                original_func = getattr(tool, key)
-
-                def create_wrapper(orig: Any) -> Any:
-                    async def wrapper(*args: Any, **kwargs: Any) -> Any:
-                        if len(args) == 1 and isinstance(args[0], dict):
-                            call_args = args[0]
-                        elif kwargs:
-                            call_args = kwargs
-                        else:
-                            call_args = {"args": args}
-
-                        result = await veto.validate_tool_call(
-                            ToolCall(
-                                id=generate_tool_call_id(),
-                                name=tool_name,
-                                arguments=call_args,
-                            )
-                        )
-
-                        if not result.allowed:
-                            raise ToolCallDeniedError(
-                                tool_name,
-                                result.original_call.id or "",
-                                result.validation_result,
-                                self._extract_denial(result),
-                            )
-
-                        final_args = result.final_arguments or call_args
-                        if len(args) == 1 and isinstance(args[0], dict):
-                            if inspect.iscoroutinefunction(orig):
-                                execution_result = await orig(final_args)
-                            else:
-                                execution_result = orig(final_args)
-                            return veto._validate_output_or_throw(
-                                tool_name, execution_result
-                            )
-                        if inspect.iscoroutinefunction(orig):
-                            execution_result = await orig(*args, **kwargs)
-                        else:
-                            execution_result = orig(*args, **kwargs)
-                        return veto._validate_output_or_throw(
-                            tool_name, execution_result
-                        )
-
-                    return wrapper
-
-                try:
-                    import copy
-
-                    wrapped = copy.copy(tool)
-                    object.__setattr__(wrapped, key, create_wrapper(original_func))
-                    veto._logger.debug("Tool wrapped", {"name": tool_name})
-                    return wrapped
-                except Exception:
-                    pass
-
-        # No wrappable function found, return as-is
-        veto._logger.warn("No wrappable function found on tool", {"name": tool_name})
-        return tool
+    async def _approve_call(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Return the arguments the tool may run with, or raise when the call isn't allowed."""
+        result = await self.validate_tool_call(
+            ToolCall(id=generate_tool_call_id(), name=tool_name, arguments=arguments)
+        )
+        if not result.allowed:
+            raise ToolCallDeniedError(
+                tool_name,
+                result.original_call.id or "",
+                result.validation_result,
+                self._extract_denial(result),
+            )
+        return result.final_arguments
 
     def wrap_mcp_tools(
         self,
@@ -2700,7 +2260,7 @@ class Veto:
                     self._extract_denial(result),
                 )
 
-            final_args = result.final_arguments or call_args
+            final_args = result.final_arguments
             mcp_call = MCPToolCallArgs(name=tool_name_raw, arguments=final_args)
 
             if hasattr(server_client, "call_tool") and callable(
@@ -2734,7 +2294,7 @@ class Veto:
         normalized_call = ToolCall(
             id=call.id or generate_tool_call_id(),
             name=call.name,
-            arguments=call.arguments,
+            arguments=to_plain(call.arguments),
             raw_arguments=call.raw_arguments,
         )
 
@@ -3129,6 +2689,7 @@ class Veto:
         economic: Optional[EconomicContext | Mapping[str, Any]] = None,
     ) -> GuardResult:
         """Run a standalone guard check without wrapping or executing a tool."""
+        args = to_plain(args)
         explicit_economic_context: Optional[EconomicContext] = None
         implicit_economic_context: Optional[EconomicContext] = None
 

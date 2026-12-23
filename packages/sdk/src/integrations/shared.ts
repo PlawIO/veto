@@ -57,26 +57,6 @@ export function asRecord(value: unknown): Record<string, unknown> {
   return {};
 }
 
-export function parseJsonObject(value: unknown): Record<string, unknown> {
-  if (typeof value !== 'string') {
-    return asRecord(value);
-  }
-
-  if (value.length === 0) {
-    return {};
-  }
-
-  try {
-    const parsed = JSON.parse(value) as unknown;
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return { value: parsed };
-  } catch {
-    return {};
-  }
-}
-
 export async function guardRuntimeToolCall(
   veto: Veto,
   call: RuntimeToolCall,

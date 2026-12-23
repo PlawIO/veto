@@ -39,7 +39,6 @@ import type { MCPTool, MCPServerClient, MCPToolResult } from '../providers/types
 import type {
   Rule,
   RuleSeverity,
-  RuleSet,
   OutputRule,
   FeedProvider,
   ToolCallContext,
@@ -49,18 +48,26 @@ import type {
 import { compile, evaluate } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
 import { evaluateConditionCollections } from '../rules/condition-evaluator.js';
-import { isSafePattern } from '../deterministic/regex-safety.js';
+import { describeLoadError, findLocalRuleProblems, reportLoadError } from '../rules/rule-problems.js';
+import { isEmptyApiKey } from './api-key.js';
+import { describeCallProblem, wrapToolFunctions, type NamedTool } from './tool-functions.js';
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
 import type { KernelConfig, KernelToolCall } from '../kernel/types.js';
 import type { KernelClient as KernelClientType } from '../kernel/client.js';
 import type { CustomConfig, CustomToolCall, CustomResponse } from '../custom/types.js';
 import type { CustomClient as CustomClientType } from '../custom/client.js';
-import type { VetoCloudConfig, ApprovalData, ApprovalPollOptions, CloudToolRegistration } from '../cloud/types.js';
+import type {
+  VetoCloudConfig,
+  ApprovalData,
+  ApprovalPollOptions,
+  CloudPoliciesResponse,
+  CloudToolRegistration,
+} from '../cloud/types.js';
 import { VetoCloudClient, ApprovalTimeoutError } from '../cloud/client.js';
 import { PolicyCache } from '../cloud/policy-cache.js';
 import { validateDeterministic } from '../deterministic/validator.js';
 import type { LocalValidationResult } from '../deterministic/types.js';
-import { OutputValidator, type OutputValidationResult } from './output-validator.js';
+import { createBlockedOutput, OutputValidator, type OutputValidationResult } from './output-validator.js';
 import { SemanticOutputValidator } from './semantic-output-validator.js';
 import { NvidiaGlinerPiiClient, NvidiaGlinerPiiError } from '../pii/nvidia-gliner-pii.js';
 import type {
@@ -99,6 +106,8 @@ export type VetoMode = 'strict' | 'log' | 'shadow';
  * - "cloud": Use Veto Cloud API with approval workflow support
  */
 export type ValidationMode = 'local' | 'api' | 'kernel' | 'custom' | 'cloud';
+
+const VALIDATION_MODES: readonly ValidationMode[] = ['local', 'api', 'kernel', 'custom', 'cloud'];
 
 type StartupMode = 'local' | 'cloud' | 'self-hosted' | 'api' | 'kernel' | 'custom';
 
@@ -156,6 +165,8 @@ export interface VetoRuntimeInfo {
   validationMode: ValidationMode;
   startupMode: StartupMode;
   cloudReady: boolean;
+  /** Why the rules can't be used. Undefined when they loaded. */
+  rulesLoadError?: string;
 }
 
 const RESERVED_LOCAL_CONTEXT_KEYS = new Set(['market', 'budget', 'portfolio']);
@@ -274,6 +285,12 @@ interface LoadedRulesState {
   outputRulesByTool: Map<string, OutputRule[]>;
   globalRules: Rule[];
   globalOutputRules: OutputRule[];
+  /** One sentence for each rule, file or folder that can't be used. */
+  problems: string[];
+  /** The same for rules that only Veto's own engine can't apply. */
+  localProblems: string[];
+  /** Says why there was no rule file to read. A problem unless a server holds the rules. */
+  noRuleFiles?: string;
 }
 
 interface LoadedLocalRules {
@@ -298,17 +315,8 @@ interface LocalApprovalConfig {
   };
 }
 
-type NodeFsModule = Pick<typeof import('node:fs'),
-  'existsSync' | 'readFileSync' | 'readdirSync' | 'statSync'>;
-type NodePathModule = Pick<typeof import('node:path'),
-  'join' | 'resolve' | 'extname'>;
-type ParseYaml = (content: string) => unknown;
-type ResolvePolicyPackExtends = (
-  policyData: Record<string, unknown>,
-  source: string,
-  yamlParser?: (content: string) => unknown
-) => Record<string, unknown>;
-type ValidatePolicyIR = (data: unknown) => void;
+type NodePathModule = Pick<typeof import('node:path'), 'join' | 'resolve'>;
+type RuleFilesModule = Pick<typeof import('../rules/rule-files.js'), 'loadRuleFiles' | 'readConfigFile'>;
 
 class LocalApprovalTimeoutError extends Error {
   constructor(timeoutMs: number) {
@@ -563,6 +571,7 @@ export class Veto {
   // Client-side deterministic validation cache
   private readonly policyCache: PolicyCache | null = null;
   private readonly remoteOutputRulesByTool = new Map<string, OutputRule[]>();
+  private readonly remoteOutputProblemsByTool = new Map<string, string>();
 
   // Loaded rules
   private rulesState: LoadedRulesState;
@@ -796,18 +805,19 @@ export class Veto {
 
     this.logger.info(`Veto running in ${this.startupMode} mode`);
 
-    // Validate rule patterns once at load time. A rejected regex would
-    // otherwise silently make the rule never match — fail-open on
-    // security-relevant misconfig. Emit a loud error per offender so
-    // misconfigured rules surface in startup logs.
-    this.warnAboutUnsafeRulePatterns(rules.allRules);
-
     // Initialize validation engine
     const defaultDecision = 'allow';
     this.validationEngine = new ValidationEngine({
       logger: this.logger,
       defaultDecision,
       otelTracer: this.otelTracer,
+    });
+
+    this.validationEngine.addValidator({
+      name: 'veto-can-check',
+      description: "Refuses calls the rules can't be used for, before any other check can let one through",
+      priority: Number.NEGATIVE_INFINITY,
+      validate: (ctx) => (this.onlyRecords ? undefined : this.refuseUncheckable(ctx)) ?? { decision: 'allow' },
     });
 
     if (this.identityPolicy?.require_signed === true && this.identityTrustBundle) {
@@ -833,6 +843,9 @@ export class Veto {
               : 'Validates tool calls via external API',
       priority: 50,
       validate: (ctx) => {
+        const refusal = this.refuseUncheckable(ctx);
+        if (refusal) return refusal;
+
         switch (this.validationMode) {
           case 'local':
             return this.validateWithLocal(ctx);
@@ -940,9 +953,63 @@ export class Veto {
       outputValidator: {
         validate: (toolName, output) => this.validateOutputAsync(toolName, output),
       },
+      onlyRecords: this.onlyRecords,
     });
 
+    this.reportRules();
     this.logger.info('Veto initialized successfully');
+  }
+
+  /**
+   * Why the rules can't be used, or undefined when they loaded.
+   *
+   * While this is set, strict mode refuses every tool call with this text as the
+   * reason. Log and shadow modes run the tools and record the refusal.
+   */
+  get rulesLoadError(): string | undefined {
+    return describeLoadError(this.getRuleProblems());
+  }
+
+  /** Refuses a call the rules can't be used for, or records that strict mode would. */
+  private refuseUncheckable(context: ValidationContext): ValidationResult | undefined {
+    const loadError = this.rulesLoadError;
+    if (loadError !== undefined) {
+      return this.denyOrRecord(
+        context,
+        loadError,
+        { source: 'local', rules_load_error: true },
+        'Tool call would be blocked because the rules failed to load (log mode)'
+      );
+    }
+
+    const problem = describeCallProblem(context.toolName, context.arguments);
+    return problem === undefined ? undefined : this.denyOrRecord(
+      context,
+      problem,
+      { source: 'local' },
+      'Tool call would be blocked because it can\'t be checked (log mode)'
+    );
+  }
+
+  private getRuleProblems(): string[] {
+    const { problems, localProblems, noRuleFiles } = this.rulesState;
+    return [
+      ...problems,
+      ...(this.validationMode === 'local' ? localProblems : []),
+      ...(noRuleFiles && this.validationMode !== 'cloud' ? [noRuleFiles] : []),
+    ];
+  }
+
+  /** Says at startup and after a reload what the state of the rules means for tool calls. */
+  private reportRules(): void {
+    const { allRules, allOutputRules } = this.rulesState;
+    const problems = this.getRuleProblems();
+
+    if (problems.length > 0) {
+      reportLoadError(problems, this.mode, this.logger);
+    } else if (this.validationMode !== 'cloud' && allRules.length + allOutputRules.length === 0) {
+      this.logger.warn('Veto has no active rules, so no rule will stop a tool call.');
+    }
   }
 
   /**
@@ -968,54 +1035,46 @@ export class Veto {
    */
   static async init(options: VetoOptions = {}): Promise<Veto> {
     const pathModule = await Veto.loadNodePathModule();
-    const fsModule = await Veto.loadNodeFsModule();
-    const parseYaml = await Veto.loadYamlParser();
+    const { loadRuleFiles, readConfigFile } = await Veto.loadRuleFilesModule();
     const configDir = pathModule.resolve(options.configDir ?? './veto');
 
-    // Determine log level
-    const envLogSetting = Veto.parseEnvLogSetting(process.env.VETO_LOG);
-    const envLogLevel = Veto.parseEnvLogLevel(process.env.VETO_LOG_LEVEL);
-    const explicitLogLevel = Veto.resolveExplicitLogLevel(options);
-    let logLevel: LogLevel = explicitLogLevel ?? envLogSetting?.level ?? envLogLevel ?? 'info';
-    let streamMode: StreamLogMode = options.streamMode ?? envLogSetting?.streamMode ?? 'compact';
-
-    // Load config file
     const configPath = pathModule.join(configDir, 'veto.config.yaml');
-    let config: VetoConfigFile = {};
+    const configFile = await readConfigFile(configPath) as VetoConfigFile | undefined;
+    const config = configFile ?? {};
 
-    if (fsModule.existsSync(configPath)) {
-      const configContent = fsModule.readFileSync(configPath, 'utf-8');
-      config = parseYaml(configContent) as VetoConfigFile;
-      logLevel = explicitLogLevel
-        ?? envLogSetting?.level
-        ?? envLogLevel
-        ?? config.logging?.level
-        ?? 'info';
-      streamMode = options.streamMode
-        ?? envLogSetting?.streamMode
-        ?? config.logging?.streamMode
-        ?? 'compact';
-    }
-
+    const envLogSetting = Veto.parseEnvLogSetting(process.env.VETO_LOG);
+    const logLevel = Veto.resolveExplicitLogLevel(options)
+      ?? envLogSetting?.level
+      ?? Veto.parseEnvLogLevel(process.env.VETO_LOG_LEVEL)
+      ?? config.logging?.level
+      ?? 'info';
+    const streamMode = options.streamMode
+      ?? envLogSetting?.streamMode
+      ?? config.logging?.streamMode
+      ?? 'compact';
     const logger = createLogger(logLevel, streamMode);
 
-    if (!fsModule.existsSync(configPath)) {
-      logger.warn('Veto config not found. Run "npx veto init" to initialize.', {
+    if (!configFile) {
+      logger.warn('Veto config not found. Run "npx --package veto-cli@latest veto init" to create one.', {
         expected: configPath,
       });
     }
 
-    // Load rules
+    const validationMode = config.validation?.mode;
+    if (validationMode !== undefined && !VALIDATION_MODES.includes(validationMode)) {
+      throw new Error(
+        `Veto can't start. validation.mode in ${configPath} is "${String(validationMode)}". `
+        + `Use ${VALIDATION_MODES.slice(0, -1).join(', ')} or cloud.`
+      );
+    }
+
     const rulesDir = pathModule.resolve(configDir, config.rules?.directory ?? './rules');
     const recursive = config.rules?.recursive ?? true;
-    const rules = await Veto.loadRules(
-      rulesDir,
-      recursive,
-      logger,
-      fsModule,
-      pathModule,
-      parseYaml
-    );
+    const rules = await Veto.loadRules(rulesDir, recursive, logger, loadRuleFiles);
+    const emptyApiKey = isEmptyApiKey(options);
+    if (emptyApiKey && rules.state.noRuleFiles) {
+      rules.state.noRuleFiles = `apiKey was passed, but it's empty, so Veto looked for rule files instead. ${rules.state.noRuleFiles}`;
+    }
 
     // Load OTEL tracer before constructing so the validation engine receives it.
     let otelTracer: VetoTracer | null = null;
@@ -1023,8 +1082,8 @@ export class Veto {
       otelTracer = await tryLoadOtel(options.telemetry?.serviceName);
     }
 
-    return new Veto(
-      { ...options, configDir, _otelTracer: otelTracer },
+    const veto = new Veto(
+      { ...options, apiKey: emptyApiKey ? undefined : options.apiKey, configDir, _otelTracer: otelTracer },
       config,
       rules.state,
       logger,
@@ -1035,9 +1094,25 @@ export class Veto {
         sourceFiles: rules.sourceFiles,
       }
     );
+    if (emptyApiKey && veto.validationMode !== 'cloud' && !rules.state.noRuleFiles) {
+      logger.warn("apiKey was passed, but it's empty, so Veto checks calls with the rules on this machine and not with Veto Cloud.");
+    }
+    return veto;
   }
 
   static fromRules(options: VetoBrowserOptions): Veto {
+    return Veto.withRules(options, Veto.checkAndIndexRules(options.rules, options.outputRules));
+  }
+
+  /** @internal An instance without usable rules, for a caller that already knows why there are none. */
+  static withoutRules(options: Omit<VetoBrowserOptions, 'rules' | 'outputRules'>, problem: string): Veto {
+    return Veto.withRules(options, { ...Veto.createEmptyRulesState(), problems: [problem] });
+  }
+
+  private static withRules(
+    options: Omit<VetoBrowserOptions, 'rules' | 'outputRules'>,
+    rules: LoadedRulesState
+  ): Veto {
     const envLogSetting = Veto.parseEnvLogSetting(
       typeof process === 'undefined' ? undefined : process.env.VETO_LOG
     );
@@ -1084,11 +1159,6 @@ export class Veto {
       policy: options.policy,
       identity: options.identity,
     };
-
-    const rules = Veto.indexRules(
-      options.rules,
-      options.outputRules ?? []
-    );
 
     const vetoOptions: VetoOptions = {
       mode: resolvedMode,
@@ -1154,16 +1224,13 @@ export class Veto {
       },
       logger,
     });
-    const remotePolicies = await cloudClient.fetchPolicies();
-    const veto = Veto.fromRules({
-      rules: remotePolicies.policies,
-      outputRules: remotePolicies.outputRules,
+    const veto = Veto.withRules({
       apiKey: options.apiKey,
       endpoint: options.endpoint,
       cloudClient,
       customContext: options.customContext,
       feedProvider: options.feedProvider,
-    });
+    }, Veto.checkAndIndexCloudRules(await cloudClient.fetchPolicies()));
 
     veto.setRefreshInterval(options.refreshIntervalMs);
 
@@ -1352,7 +1419,27 @@ export class Veto {
       outputRulesByTool: new Map(),
       globalRules: [],
       globalOutputRules: [],
+      problems: [],
+      localProblems: [],
     };
+  }
+
+  /** Indexes rules that came from code or a server, or records why they can't be used. */
+  private static checkAndIndexRules(rules: Rule[], outputRules: OutputRule[] = []): LoadedRulesState {
+    const problems = findLocalRuleProblems(rules, outputRules);
+    return problems.length > 0
+      ? { ...Veto.createEmptyRulesState(), problems }
+      : Veto.indexRules(rules, outputRules);
+  }
+
+  private static checkAndIndexCloudRules({ policies, outputRules }: CloudPoliciesResponse): LoadedRulesState {
+    const state = Veto.checkAndIndexRules(policies, outputRules);
+    if (state.problems.length > 0) {
+      state.problems.unshift(
+        "Veto.fromCloud() can't use the rules the server sent. Use Veto.init({ apiKey }) instead, which asks the server about each call."
+      );
+    }
+    return state;
   }
 
   private static indexRules(
@@ -1394,36 +1481,12 @@ export class Veto {
     return state;
   }
 
-  private static async loadNodeFsModule(): Promise<NodeFsModule> {
-    return await import('node:fs') as NodeFsModule;
-  }
-
   private static async loadNodePathModule(): Promise<NodePathModule> {
     return await import('node:path') as NodePathModule;
   }
 
-  private static async loadYamlParser(): Promise<ParseYaml> {
-    const yamlModule = await import('yaml') as { parse: ParseYaml };
-    return yamlModule.parse;
-  }
-
-  private static async loadRuleHelpers(): Promise<{
-    resolvePolicyPackExtends: ResolvePolicyPackExtends;
-    validatePolicyIR: ValidatePolicyIR;
-  }> {
-    const [policyPacksModule, schemaValidatorModule] = await Promise.all([
-      import('../rules/policy-packs.js') as Promise<{
-        resolvePolicyPackExtends: ResolvePolicyPackExtends;
-      }>,
-      import('../rules/schema-validator.js') as Promise<{
-        validatePolicyIR: ValidatePolicyIR;
-      }>,
-    ]);
-
-    return {
-      resolvePolicyPackExtends: policyPacksModule.resolvePolicyPackExtends,
-      validatePolicyIR: schemaValidatorModule.validatePolicyIR,
-    };
+  private static async loadRuleFilesModule(): Promise<RuleFilesModule> {
+    return await import('../rules/rule-files.js');
   }
 
   /**
@@ -1433,86 +1496,15 @@ export class Veto {
     rulesDir: string,
     recursive: boolean,
     logger: Logger,
-    fsModule: NodeFsModule,
-    pathModule: NodePathModule,
-    parseYaml: ParseYaml
+    loadRuleFiles: RuleFilesModule['loadRuleFiles']
   ): Promise<LoadedLocalRules> {
-    const state = Veto.createEmptyRulesState();
-
-    if (!fsModule.existsSync(rulesDir)) {
-      logger.debug('Rules directory not found', { path: rulesDir });
-      return {
-        state,
-        sourceFiles: [],
-      };
-    }
-
-    const yamlFiles = Veto.findYamlFiles(rulesDir, recursive, fsModule, pathModule);
-    logger.debug('Found rule files', { count: yamlFiles.length });
-    const { resolvePolicyPackExtends, validatePolicyIR } = await Veto.loadRuleHelpers();
-
-    for (const filePath of yamlFiles) {
-      try {
-        const content = fsModule.readFileSync(filePath, 'utf-8');
-        const parsed = parseYaml(content) as RuleSet | Rule[] | Record<string, unknown>;
-
-        let rules: Rule[] = [];
-        let outputRules: OutputRule[] = [];
-
-        if (Array.isArray(parsed)) {
-          rules = parsed as Rule[];
-        } else if (parsed && typeof parsed === 'object') {
-          const parsedObject = resolvePolicyPackExtends(
-            parsed as Record<string, unknown>,
-            filePath,
-            parseYaml
-          );
-
-          if ('rules' in parsedObject || 'output_rules' in parsedObject) {
-            const normalizedForSchema = 'rules' in parsedObject
-              ? parsedObject
-              : { ...parsedObject, rules: [] };
-            validatePolicyIR(normalizedForSchema);
-
-            rules = Array.isArray(normalizedForSchema.rules)
-              ? normalizedForSchema.rules as Rule[]
-              : [];
-            outputRules = Array.isArray(normalizedForSchema.output_rules)
-              ? normalizedForSchema.output_rules as OutputRule[]
-              : [];
-          } else if ('id' in parsedObject) {
-            rules = [parsed as unknown as Rule];
-          }
-        }
-
-        const indexedState = Veto.indexRules(rules, outputRules);
-        state.allRules.push(...indexedState.allRules);
-        state.allOutputRules.push(...indexedState.allOutputRules);
-        state.globalRules.push(...indexedState.globalRules);
-        state.globalOutputRules.push(...indexedState.globalOutputRules);
-
-        for (const [toolName, toolRules] of indexedState.rulesByTool.entries()) {
-          const existing = state.rulesByTool.get(toolName) ?? [];
-          state.rulesByTool.set(toolName, [...existing, ...toolRules]);
-        }
-        for (const [toolName, toolOutputRules] of indexedState.outputRulesByTool.entries()) {
-          const existing = state.outputRulesByTool.get(toolName) ?? [];
-          state.outputRulesByTool.set(toolName, [...existing, ...toolOutputRules]);
-        }
-
-        logger.debug('Loaded rules from file', {
-          path: filePath,
-          count: rules.length,
-          outputCount: outputRules.length,
-        });
-      } catch (error) {
-        logger.error(
-          'Failed to load rules file',
-          { path: filePath },
-          error instanceof Error ? error : new Error(String(error))
-        );
-      }
-    }
+    const loaded = await loadRuleFiles(rulesDir, recursive, logger);
+    const state: LoadedRulesState = {
+      ...Veto.indexRules(loaded.rules, loaded.outputRules),
+      problems: loaded.problems,
+      localProblems: loaded.localProblems,
+      noRuleFiles: loaded.noRuleFiles,
+    };
 
     logger.info('Rules loaded', {
       total: state.allRules.length,
@@ -1523,44 +1515,7 @@ export class Veto {
       outputToolSpecific: state.outputRulesByTool.size,
     });
 
-    return {
-      state,
-      sourceFiles: yamlFiles,
-    };
-  }
-
-  /**
-   * Find YAML files in a directory.
-   */
-  private static findYamlFiles(
-    dir: string,
-    recursive: boolean,
-    fsModule: NodeFsModule,
-    pathModule: NodePathModule
-  ): string[] {
-    const files: string[] = [];
-
-    try {
-      const entries = fsModule.readdirSync(dir);
-
-      for (const entry of entries) {
-        const fullPath = pathModule.join(dir, entry);
-        const stat = fsModule.statSync(fullPath);
-
-        if (stat.isDirectory() && recursive) {
-          files.push(...Veto.findYamlFiles(fullPath, recursive, fsModule, pathModule));
-        } else if (stat.isFile()) {
-          const ext = pathModule.extname(entry).toLowerCase();
-          if (ext === '.yaml' || ext === '.yml') {
-            files.push(fullPath);
-          }
-        }
-      }
-    } catch {
-      // Directory doesn't exist or not readable
-    }
-
-    return files;
+    return { state, sourceFiles: loaded.sourceFiles };
   }
 
   /**
@@ -1579,20 +1534,30 @@ export class Veto {
   }
 
   private cacheRemoteOutputRules(toolName: string, outputRules: OutputRule[] | undefined): void {
-    if (!outputRules || outputRules.length === 0) {
-      this.remoteOutputRulesByTool.delete(toolName);
-      return;
-    }
+    this.remoteOutputRulesByTool.delete(toolName);
+    this.remoteOutputProblemsByTool.delete(toolName);
+    if (!outputRules || outputRules.length === 0) return;
 
-    this.remoteOutputRulesByTool.set(toolName, outputRules);
+    const [problem] = findLocalRuleProblems([], outputRules);
+    if (problem) {
+      this.remoteOutputProblemsByTool.set(toolName, `Veto can't use an output rule the server sent. ${problem}`);
+      this.logger.error("Veto can't use an output rule the server sent", { tool: toolName, problem });
+    } else {
+      this.remoteOutputRulesByTool.set(toolName, outputRules);
+    }
   }
 
   private isGuardEvaluation(context: ValidationContext): boolean {
     return context.source === 'guard';
   }
 
+  /** Log and shadow modes run the tools and only record what strict mode would refuse. */
+  private get onlyRecords(): boolean {
+    return this.mode === 'log' || this.mode === 'shadow';
+  }
+
   private shouldApplyLogModeOverride(context: ValidationContext): boolean {
-    return (this.mode === 'log' || this.mode === 'shadow') && !this.isGuardEvaluation(context);
+    return this.onlyRecords && !this.isGuardEvaluation(context);
   }
 
   private shouldEmitShadowStderr(): boolean {
@@ -1723,12 +1688,27 @@ export class Veto {
     reason: string,
     metadata: Record<string, unknown>
   ): ValidationResult {
+    return this.denyOrRecord(
+      context,
+      reason,
+      metadata,
+      'Tool call missing verified signed identity (log mode)'
+    );
+  }
+
+  /** Refuses the call, or in log and shadow modes lets it run and records what strict mode would do. */
+  private denyOrRecord(
+    context: ValidationContext,
+    reason: string,
+    metadata: Record<string, unknown>,
+    logModeMessage: string
+  ): ValidationResult {
     if (this.shouldApplyLogModeOverride(context)) {
       if (this.mode === 'shadow') {
         return this.applyShadowModeOverride(context, 'deny', reason, metadata);
       }
 
-      this.logger.warn('Tool call missing verified signed identity (log mode)', {
+      this.logger.warn(logModeMessage, {
         tool: context.toolName,
         reason,
       });
@@ -1853,17 +1833,6 @@ export class Veto {
       severity: rule.severity,
       policyVersion: '1.0',
     };
-  }
-
-  private isLikelyMCPTool(tool: Record<string, unknown>): boolean {
-    if (typeof tool.name !== 'string') return false;
-    if (typeof tool.inputSchema !== 'object' || tool.inputSchema === null) return false;
-    const schema = tool.inputSchema as Record<string, unknown>;
-    if (schema.type !== 'object') return false;
-    if ('input_schema' in tool) return false;
-    if ('function' in tool) return false;
-    if ('type' in tool && tool.type === 'function') return false;
-    return true;
   }
 
   private fromMcpTool(tool: MCPTool): ToolDefinition {
@@ -3703,62 +3672,6 @@ export class Veto {
     return undefined;
   }
 
-  /**
-   * Surface rules whose `matches` regex fails the safety check.
-   *
-   * Such rules silently never match at evaluate time, which is a
-   * fail-open misconfig in security-relevant policies. We log an
-   * `error` here so the user sees the broken rule in startup output;
-   * runtime evaluation still treats the condition as false.
-   *
-   * Walks both `rule.conditions` (a flat AND list) and
-   * `rule.condition_groups` (a list-of-lists, OR-of-AND). The latter
-   * was missed by the original implementation — an unsafe pattern
-   * inside `condition_groups` slipped past the load-time check and
-   * still failed open at runtime.
-   */
-  private warnAboutUnsafeRulePatterns(rules: ReadonlyArray<unknown>): void {
-    for (const raw of rules) {
-      if (!raw || typeof raw !== 'object') continue;
-      const rule = raw as Record<string, unknown>;
-      for (const cond of this.iterRuleConditions(rule)) {
-        if (!cond || typeof cond !== 'object') continue;
-        const c = cond as Record<string, unknown>;
-        if (c.operator !== 'matches') continue;
-        const pattern = c.value;
-        if (typeof pattern !== 'string') continue;
-        if (isSafePattern(pattern)) continue;
-        this.logger.error('Rule has an unsafe `matches` regex — it will never fire', {
-          ruleId: rule.id,
-          field: c.field,
-          pattern: pattern.length > 128 ? `${pattern.slice(0, 128)}…` : pattern,
-          hint:
-            'pattern length, nested-quantified groups, or overlapping `.*` ' +
-            'alternations are rejected by the ReDoS-safety heuristic',
-        });
-      }
-    }
-  }
-
-  /**
-   * Yield every condition object on a rule, regardless of whether it
-   * lives in `rule.conditions` (flat AND) or `rule.condition_groups`
-   * (OR-of-AND). Tolerant of missing / malformed shapes.
-   */
-  private *iterRuleConditions(rule: Record<string, unknown>): Iterable<unknown> {
-    const flat = rule.conditions;
-    if (Array.isArray(flat)) {
-      for (const cond of flat) yield cond;
-    }
-    const groups = rule.condition_groups;
-    if (Array.isArray(groups)) {
-      for (const group of groups) {
-        if (!Array.isArray(group)) continue;
-        for (const cond of group) yield cond;
-      }
-    }
-  }
-
   private extractMetadataString(
     metadata: Record<string, unknown> | undefined,
     keys: string[]
@@ -3924,7 +3837,7 @@ export class Veto {
    * });
    * ```
    */
-  wrap<T extends { name: string }>(tools: T[]): T[] {
+  wrap<T extends NamedTool>(tools: T[]): T[] {
     return tools.map((tool) => this.wrapTool(tool));
   }
 
@@ -3944,143 +3857,31 @@ export class Veto {
    * @param tool - The tool to wrap
    * @returns The same tool with Veto validation injected
    */
-  wrapTool<T extends { name: string }>(tool: T): T {
-    const toolName = tool.name;
-    const toolAny = tool as Record<string, unknown>;
-    // eslint-disable-next-line @typescript-eslint/no-this-alias
-    const veto = this;
-
-    // For LangChain tools, we need to wrap the 'func' property
-    // and also override 'invoke' to ensure validation happens
-    if (typeof toolAny.func === 'function') {
-      const originalFunc = toolAny.func as (input: Record<string, unknown>) => unknown;
-
-      // Create a new object that inherits from the original
-      const wrapped = Object.create(Object.getPrototypeOf(tool));
-      Object.assign(wrapped, tool);
-
-      // Create wrapped func that validates before executing
-      const wrappedFunc = async (input: Record<string, unknown>): Promise<unknown> => {
-        // Validate with Veto
-        const result = await veto.validateToolCall({
+  wrapTool<T extends NamedTool>(tool: T): T {
+    return wrapToolFunctions(tool, {
+      onlyRecords: this.onlyRecords,
+      logger: this.logger,
+      check: async ({ toolName, arguments: input, passed }, run) => {
+        const result = await this.validateToolCall({
           id: generateToolCallId(),
           name: toolName,
           arguments: input,
-          headers: Veto.extractInvocationHeaders(input),
+          headers: Veto.extractInvocationHeaders(...passed),
         });
 
         if (!result.allowed) {
-          const denial = result.validationResult.metadata?.denial as DenialDetails | undefined;
           throw new ToolCallDeniedError(
             toolName,
             result.originalCall.id || '',
             result.validationResult,
-            denial
+            result.validationResult.metadata?.denial as DenialDetails | undefined
           );
         }
 
-        // Execute the original function with potentially modified arguments
         const finalArgs = result.finalArguments ?? input;
-        const executionResult = await originalFunc.call(tool, finalArgs);
-        return await veto.validateOutputOrThrow(toolName, finalArgs, executionResult);
-      };
-
-      // Replace func
-      wrapped.func = wrappedFunc;
-
-      // Override invoke to use our wrapped func
-      if (typeof toolAny.invoke === 'function') {
-        const originalInvoke = toolAny.invoke as (...args: unknown[]) => Promise<unknown>;
-        wrapped.invoke = async function (input: Record<string, unknown>, ...rest: unknown[]): Promise<unknown> {
-          // Validate with Veto first
-          const result = await veto.validateToolCall({
-            id: generateToolCallId(),
-            name: toolName,
-            arguments: input,
-            headers: Veto.extractInvocationHeaders(input, ...rest),
-          });
-
-          if (!result.allowed) {
-            const denial = result.validationResult.metadata?.denial as DenialDetails | undefined;
-            throw new ToolCallDeniedError(
-              toolName,
-              result.originalCall.id || '',
-              result.validationResult,
-              denial
-            );
-          }
-
-          // Call original invoke with potentially modified arguments
-          const finalArgs = result.finalArguments ?? input;
-          const executionResult = await originalInvoke.call(tool, finalArgs, ...rest);
-          return await veto.validateOutputOrThrow(toolName, finalArgs, executionResult);
-        };
-      }
-
-      veto.logger.debug('Tool wrapped', { name: toolName });
-      return wrapped as T;
-    }
-
-    // Fallback for other tool types (handler, run, execute, etc.)
-    const execFunctionKeys = ['handler', 'run', 'execute', 'call', '_call'];
-
-    for (const key of execFunctionKeys) {
-      if (typeof toolAny[key] === 'function') {
-        const originalFunc = toolAny[key] as (...args: unknown[]) => unknown;
-
-        const wrapped = Object.create(Object.getPrototypeOf(tool));
-        Object.assign(wrapped, tool);
-
-        const wrappedFunc = async (...args: unknown[]): Promise<unknown> => {
-          let callArgs: Record<string, unknown>;
-          const firstArgIsObject = args.length >= 1 && typeof args[0] === 'object' && args[0] !== null;
-          if (firstArgIsObject) {
-            callArgs = args[0] as Record<string, unknown>;
-          } else {
-            callArgs = { args };
-          }
-
-          const result = await veto.validateToolCall({
-            id: generateToolCallId(),
-            name: toolName,
-            arguments: callArgs,
-            headers: Veto.extractInvocationHeaders(...args),
-          });
-
-          if (!result.allowed) {
-            const denial = result.validationResult.metadata?.denial as DenialDetails | undefined;
-            throw new ToolCallDeniedError(
-              toolName,
-              result.originalCall.id || '',
-              result.validationResult,
-              denial
-            );
-          }
-
-          const finalArgs = result.finalArguments ?? callArgs;
-          if (firstArgIsObject) {
-            const executionResult = await originalFunc.call(tool, finalArgs, ...args.slice(1));
-            return await veto.validateOutputOrThrow(toolName, finalArgs, executionResult);
-          }
-          const executionResult = await originalFunc.apply(tool, args);
-          return await veto.validateOutputOrThrow(toolName, finalArgs, executionResult);
-        };
-
-        wrapped[key] = wrappedFunc;
-        veto.logger.debug('Tool wrapped', { name: toolName });
-        return wrapped as T;
-      }
-    }
-
-    // Check if this is an MCP tool (has inputSchema but no execution function)
-    if (this.isLikelyMCPTool(toolAny)) {
-      veto.logger.debug('MCP tool detected, no execution function to wrap', { name: toolName });
-      return tool;
-    }
-
-    // No wrappable function found, return as-is
-    veto.logger.warn('No wrappable function found on tool', { name: toolName });
-    return tool;
+        return await this.validateOutputOrThrow(toolName, finalArgs, await run(finalArgs));
+      },
+    });
   }
 
   /**
@@ -4216,6 +4017,11 @@ export class Veto {
       nowMs?: number;
     } = {}
   ): OutputValidationResult {
+    const reason = this.rulesLoadError ?? this.remoteOutputProblemsByTool.get(toolName);
+    if (reason && !this.onlyRecords) {
+      return createBlockedOutput(reason);
+    }
+
     return this.outputValidator.validate(toolName, output, {
       arguments: context.arguments,
       custom: context.custom ?? this.customContext,
@@ -4240,7 +4046,7 @@ export class Veto {
       now: context.now,
       nowMs: context.nowMs,
     };
-    const syncResult = this.outputValidator.validate(toolName, output, outputContext);
+    const syncResult = this.validateOutput(toolName, output, outputContext);
     if (syncResult.decision === 'block' || !this.semanticOutputValidator) {
       return syncResult;
     }
@@ -4259,6 +4065,7 @@ export class Veto {
       validationMode: this.validationMode,
       startupMode: this.startupMode,
       cloudReady: this.isCloudReady(),
+      rulesLoadError: this.rulesLoadError,
     };
   }
 
@@ -4555,12 +4362,10 @@ export class Veto {
       throw new Error('No cloud client configured');
     }
 
-    const remotePolicies = await this.cloudClient.fetchPolicies();
-    this.rulesState = Veto.indexRules(
-      remotePolicies.policies,
-      remotePolicies.outputRules ?? []
-    );
+    const previousError = this.rulesLoadError;
+    this.rulesState = Veto.checkAndIndexCloudRules(await this.cloudClient.fetchPolicies());
     this.compiledExpressionCache.clear();
+    if (this.rulesLoadError !== previousError) this.reportRules();
 
     this.logger.info('Cloud rules refreshed', {
       rulesLoaded: this.rulesState.allRules.length,
@@ -4573,24 +4378,18 @@ export class Veto {
       throw new Error('No local rules configured');
     }
 
-    const [fsModule, pathModule, parseYaml] = await Promise.all([
-      Veto.loadNodeFsModule(),
-      Veto.loadNodePathModule(),
-      Veto.loadYamlParser(),
-    ]);
-
+    const { loadRuleFiles } = await Veto.loadRuleFilesModule();
     const rules = await Veto.loadRules(
       this.localRulesDir,
       this.localRulesRecursive,
       this.logger,
-      fsModule,
-      pathModule,
-      parseYaml
+      loadRuleFiles
     );
 
     this.rulesState = rules.state;
     this.localSourceFiles = rules.sourceFiles;
     this.compiledExpressionCache.clear();
+    this.reportRules();
 
     this.logger.info('Local rules reloaded', {
       rulesLoaded: this.rulesState.allRules.length,

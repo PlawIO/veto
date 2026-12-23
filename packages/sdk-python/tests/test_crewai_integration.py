@@ -13,10 +13,19 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from veto import Veto
 from veto.core.interceptor import ToolCallDeniedError
 
 MODULE_PATH = "veto.integrations.crewai.integration"
 PACKAGE_PATH = "veto.integrations.crewai"
+
+APPROVAL_RULE = {
+    "id": "approve-transfers",
+    "name": "Approve transfers",
+    "action": "require_approval",
+    "tools": ["transfer_funds"],
+    "conditions": [{"field": "arguments.amount", "operator": "greater_than", "value": 1000}],
+}
 
 
 def _reset_crewai_integration_modules() -> None:
@@ -135,6 +144,36 @@ class TestCrewAIIntegration:
             "transfer_funds",
             {"amount": 5000.0, "to_account": "ACC-001"},
         )
+
+    @pytest.mark.parametrize("function", ["_run", "run"])
+    async def test_stops_a_call_that_needs_approval_whichever_function_runs_it(
+        self, monkeypatch: pytest.MonkeyPatch, function: str
+    ) -> None:
+        BaseTool = _install_fake_crewai(monkeypatch)
+        BaseTool.__module__ = "crewai.tools.base_tool"
+        integration = _load_crewai_integration()
+        sent: list[int] = []
+
+        class TransferTool(BaseTool):
+            name = "transfer_funds"
+
+            def _run(self, amount: int) -> None:
+                sent.append(amount)
+
+            def run(self, amount: int) -> None:
+                self._run(amount=amount)
+
+        def wrap(mode: str) -> object:
+            veto = Veto.from_rules(rules=[APPROVAL_RULE], mode=mode, log_level="silent")
+            return integration.wrap_crewai_tools(veto, [TransferTool()])[0]
+
+        with pytest.raises(ToolCallDeniedError, match="Approval required"):
+            getattr(wrap("strict"), function)(amount=12000)
+        assert sent == []
+
+        getattr(wrap("log"), function)(amount=12000)
+        getattr(wrap("shadow"), function)(amount=12000)
+        assert sent == [12000, 12000]
 
     async def test_shadow_denied_crewai_tool_call_does_not_raise(
         self, monkeypatch: pytest.MonkeyPatch

@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import { createVetoLangChainMiddleware } from '../../src/integrations/langchain/middleware.js';
 import { createVetoToolNode } from '../../src/integrations/langchain/tool-node.js';
 import { createVetoCallbackHandler } from '../../src/integrations/langchain/callback.js';
+import { Veto } from '../../src/core/veto.js';
+import type { NamedValidator } from '../../src/types/config.js';
 
 function createMockVeto(decision: 'allow' | 'deny' = 'allow', reason?: string) {
   return {
@@ -174,6 +176,12 @@ describe('LangGraph ToolNode Wrapper', () => {
   describe('createVetoToolNode', () => {
     it('should delegate to toolNode when all calls are allowed', async () => {
       const veto = createMockVeto('allow');
+      veto.validateToolCall.mockImplementation(async (call: { arguments: unknown }) => ({
+        allowed: true,
+        validationResult: { decision: 'allow' },
+        originalCall: call,
+        finalArguments: call.arguments,
+      }));
       const toolNode = { invoke: vi.fn().mockResolvedValue({ messages: [{ content: 'result' }] }) };
       const vetoNode = createVetoToolNode(veto, toolNode);
 
@@ -413,6 +421,121 @@ describe('LangGraph ToolNode Wrapper', () => {
       expect(result.messages[1].tool_call_id).toBe('tc_2');
       expect(toolNode.invoke).not.toHaveBeenCalled();
     });
+  });
+});
+
+describe('createVetoToolNode with what LangGraph passes a node', () => {
+  const limit = (action: 'block' | 'require_approval') => ({
+    id: 'limit-transfers',
+    name: 'Limit transfers',
+    enabled: true,
+    severity: 'high' as const,
+    action,
+    tools: ['transfer_funds'],
+    conditions: [{ field: 'arguments.amount', operator: 'greater_than' as const, value: 1000 }],
+  });
+  const create = (
+    action: 'block' | 'require_approval' = 'block',
+    options: { mode?: 'strict' | 'log' | 'shadow'; validators?: NamedValidator[] } = {},
+  ) => Veto.fromRules({ rules: [limit(action)], logLevel: 'silent', ...options });
+
+  class AIMessage {
+    constructor(public tool_calls: Array<{ name: string; args: { amount: number }; id: string }> = []) {}
+    getType(): string { return 'ai'; }
+  }
+  const pay = { content: 'pay', getType: () => 'human' };
+  const call = (amount: number, id = 'call-1') => ({ name: 'transfer_funds', args: { amount }, id });
+
+  /** Finds the calls to run the way LangGraph's ToolNode does. */
+  function createToolNode() {
+    const sent: number[] = [];
+    const invoke = async (state: any): Promise<any> => {
+      const messages: any[] = Array.isArray(state) ? state : state.messages;
+      const answered = messages?.map((message) => message.tool_call_id);
+      const calls = state.lg_tool_call
+        ? [state.lg_tool_call]
+        : messages.findLast((message) => message.getType?.() === 'ai').tool_calls
+          .filter(({ id }: { id: string }) => !answered.includes(id));
+      sent.push(...calls.map((item: ReturnType<typeof call>) => item.args.amount));
+      const answers = calls.map((item: ReturnType<typeof call>) => ({ content: 'sent', tool_call_id: item.id }));
+      return Array.isArray(state) ? answers : { messages: answers };
+    };
+    return { sent, invoke };
+  }
+
+  const states: Record<string, (item: ReturnType<typeof call>) => unknown> = {
+    'the model\'s message last': (item) => ({ messages: [pay, new AIMessage([item])] }),
+    'a message after the model\'s': (item) => ({ messages: [new AIMessage([item]), pay] }),
+    'a list of messages': (item) => [pay, new AIMessage([item])],
+    'one call from Send': (item) => ({ messages: [new AIMessage([item, call(20, 'other')])], lg_tool_call: item }),
+    'another call answered already': (item) => ({
+      messages: [new AIMessage([call(5000, 'done'), item]), { content: 'sent', tool_call_id: 'done' }],
+    }),
+  };
+  const contents = (result: any): string[] => (
+    (Array.isArray(result) ? result : result.messages).map((message: { content: string }) => message.content)
+  );
+
+  describe.each(['block', 'require_approval'] as const)('and a rule with action %s', (action) => {
+    it.each(Object.keys(states))('stops the call in %s', async (name) => {
+      const toolNode = createToolNode();
+      const node = createVetoToolNode(create(action), toolNode);
+
+      expect(contents(await node(states[name](call(12000))))).toEqual([expect.stringContaining('denied by Veto')]);
+      expect(toolNode.sent).toEqual([]);
+
+      expect(contents(await node(states[name](call(10))))).toEqual(['sent']);
+      expect(toolNode.sent).toEqual([10]);
+    });
+  });
+
+  it('runs only the approved calls, in a message of the same class', async () => {
+    const toolNode = createToolNode();
+    const asked = new AIMessage([call(12000, 'a'), call(10, 'b')]);
+
+    const result = await createVetoToolNode(create(), toolNode)({ messages: [asked] });
+
+    expect(toolNode.sent).toEqual([10]);
+    expect(contents(result)).toEqual([expect.stringContaining('Limit transfers'), 'sent']);
+    expect(asked.tool_calls).toHaveLength(2);
+  });
+
+  it('passes on what a validator changed', async () => {
+    const toolNode = createToolNode();
+    const lower: NamedValidator = {
+      name: 'lower',
+      priority: 10,
+      validate: () => ({ decision: 'modify', modifiedArguments: { amount: 500 } }),
+    };
+
+    await createVetoToolNode(create('block', { validators: [lower] }), toolNode)({ messages: [new AIMessage([call(12000)])] });
+
+    expect(toolNode.sent).toEqual([500]);
+  });
+
+  it('puts denials next to a Command', async () => {
+    const command = { goto: 'next' };
+    const node = createVetoToolNode(create(), { invoke: async () => [command] });
+
+    const [denied, returned] = await node({ messages: [new AIMessage([call(12000, 'a'), call(10, 'b')])] });
+
+    expect(contents(denied)).toEqual([expect.stringContaining('Limit transfers')]);
+    expect(returned).toBe(command);
+  });
+
+  it('refuses a state without messages', async () => {
+    const node = createVetoToolNode(create(), createToolNode());
+
+    await expect(node({ chat: [new AIMessage([call(12000)])] })).rejects.toThrow('found no messages');
+  });
+
+  it.each(['log', 'shadow'] as const)('runs the tool in %s mode', async (mode) => {
+    const toolNode = createToolNode();
+
+    await createVetoToolNode(create('block', { mode }), toolNode)({ messages: [new AIMessage([call(12000)])] });
+    await createVetoToolNode(create('require_approval', { mode }), toolNode)({ messages: [new AIMessage([call(12000)])] });
+
+    expect(toolNode.sent).toEqual([12000, 12000]);
   });
 });
 

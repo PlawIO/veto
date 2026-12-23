@@ -53,12 +53,13 @@ describe('browser protect', () => {
     await expect(wrapped[0].handler({ url: 'https://blocked.example.com' })).rejects.toBeInstanceOf(ToolCallDeniedError);
   });
 
-  it('falls back to allow-all when no explicit source is provided', async () => {
+  it('refuses calls when no explicit source is provided', async () => {
     const tool = createTool('unknown_tool', 'allowed');
 
     const wrapped = await protect([tool], { logLevel: 'silent' });
 
-    await expect(wrapped[0].handler({ anything: true })).resolves.toBe('allowed');
+    await expect(wrapped[0].handler({ anything: true })).rejects.toThrow(/No rules were passed to protect\(\)/);
+    expect(tool.handler).not.toHaveBeenCalled();
   });
 
   it('passes shadow mode through to Veto without aliasing', async () => {
@@ -91,13 +92,13 @@ describe('browser protect', () => {
     expect(fromRulesSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('reuses allow-all browser instances across different tool names when options are otherwise identical', async () => {
-    const fromRulesSpy = vi.spyOn(Veto, 'fromRules');
+  it('reuses instances without rules across different tool names when options are otherwise identical', async () => {
+    const withoutRulesSpy = vi.spyOn(Veto, 'withoutRules');
 
     await protect([createTool('navigate')], { logLevel: 'silent' });
     await protect([createTool('transfer_funds')], { logLevel: 'silent' });
 
-    expect(fromRulesSpy).toHaveBeenCalledTimes(1);
+    expect(withoutRulesSpy).toHaveBeenCalledTimes(1);
   });
 
   it('creates a new instance when the approval callback changes', async () => {

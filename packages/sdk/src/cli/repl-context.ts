@@ -5,15 +5,9 @@ import { RuleLoader } from '../rules/loader.js';
 import type { LoadedRules, Rule, RuleSet } from '../rules/types.js';
 import { silentLogger } from '../utils/logger.js';
 import { scan, type DiscoveredTool, type ScanReport } from './scan.js';
+import { findLocalRuleProblems } from '../rules/rule-problems.js';
 import { PolicySchemaError } from '../rules/schema-validator.js';
-import { resolvePolicyRulesDirectory } from './policy-paths.js';
-
-interface ReplConfigFile {
-  rules?: {
-    directory?: string;
-    recursive?: boolean;
-  };
-}
+import { readRulesLocation, resolvePolicyRulesDirectory } from './policy-paths.js';
 
 export interface ReplContextScanOptions {
   includeExamples?: boolean;
@@ -38,6 +32,8 @@ export interface ReplSessionContext {
   rulesByTool: Map<string, Rule[]>;
   globalRules: Rule[];
   sourceByRuleId: Map<string, RuleSourceInfo>;
+  /** What stops the project's rules from being used. The SDK refuses every call while there is any. */
+  loadProblems: readonly string[];
   scanReport: ScanReport;
   discoveredTools: DiscoveredTool[];
 }
@@ -47,6 +43,10 @@ interface LoadedRuleState {
   sourceByRuleId: Map<string, RuleSourceInfo>;
   rulesByTool: Map<string, Rule[]>;
   globalRules: Rule[];
+}
+
+interface ProjectRuleState extends LoadedRuleState {
+  loadProblems: readonly string[];
 }
 
 function createEmptyScanReport(projectDir: string, rulesDir: string): ScanReport {
@@ -82,33 +82,15 @@ function createEmptyScanReport(projectDir: string, rulesDir: string): ScanReport
 
 function normalizeRulesConfig(projectDir: string, strictPolicies: boolean): { vetoDir: string; rulesDir: string; recursiveRules: boolean } {
   const vetoDir = resolve(projectDir, 'veto');
-  const configPath = join(vetoDir, 'veto.config.yaml');
-
-  let rulesDir = resolvePolicyRulesDirectory({ vetoDir });
-  let recursiveRules = true;
-
-  if (!existsSync(configPath)) {
-    return { vetoDir, rulesDir, recursiveRules };
-  }
 
   try {
-    const parsed = parseYaml(readFileSync(configPath, 'utf-8')) as ReplConfigFile | null;
-    rulesDir = resolvePolicyRulesDirectory({
-      vetoDir,
-      configuredDirectory: parsed?.rules?.directory,
-      requireExists: strictPolicies,
-    });
-    if (typeof parsed?.rules?.recursive === 'boolean') {
-      recursiveRules = parsed.rules.recursive;
-    }
+    return { vetoDir, ...readRulesLocation(vetoDir, strictPolicies) };
   } catch (error) {
     if (strictPolicies) {
       throw error;
     }
-    return { vetoDir, rulesDir, recursiveRules };
+    return { vetoDir, rulesDir: resolvePolicyRulesDirectory({ vetoDir }), recursiveRules: true };
   }
-
-  return { vetoDir, rulesDir, recursiveRules };
 }
 
 function buildRuleLineIndex(content: string): Map<string, number> {
@@ -198,17 +180,21 @@ function createLoadedRuleState(loaded: LoadedRules): LoadedRuleState {
   };
 }
 
-function loadRulesFromDirectory(rulesDir: string, recursiveRules: boolean, strictPolicies: boolean): LoadedRuleState {
+function loadRulesFromDirectory(rulesDir: string, recursiveRules: boolean, strictPolicies: boolean): ProjectRuleState {
   const loader = new RuleLoader({ logger: silentLogger });
   loader.setYamlParser(parseYaml);
 
-  if (existsSync(rulesDir)) {
-    loader.loadFromDirectory(rulesDir, recursiveRules, strictPolicies);
-  } else if (strictPolicies) {
-    throw new Error(`Rules directory does not exist: ${rulesDir}`);
+  if (strictPolicies || existsSync(rulesDir)) {
+    loader.loadFromDirectory(rulesDir, recursiveRules);
   }
 
-  return createLoadedRuleState(loader.getRules());
+  const loaded = loader.getRules();
+  const loadProblems = [...loader.getLoadProblems(), ...findLocalRuleProblems(loaded.allRules, loaded.allOutputRules)];
+  if (strictPolicies && loadProblems.length > 0) {
+    throw new Error(loadProblems.join('\n'));
+  }
+
+  return { ...createLoadedRuleState(loaded), loadProblems };
 }
 
 function mergeRulesById(baseRules: readonly Rule[], sessionRules: readonly Rule[]): Rule[] {
@@ -308,9 +294,10 @@ function resolveDisplaySource(projectDir: string, source: string): string {
 
 function applyContextRules(
   context: ReplSessionContext,
-  baseline: LoadedRuleState,
+  baseline: ProjectRuleState,
   sessionSourceByRuleId: Map<string, RuleSourceInfo>
 ): void {
+  context.loadProblems = baseline.loadProblems;
   context.baselineRules = baseline.rules;
   context.sourceByRuleId = new Map<string, RuleSourceInfo>(baseline.sourceByRuleId);
 
@@ -355,6 +342,7 @@ export async function createReplSessionContext(
     rulesByTool: baseline.rulesByTool,
     globalRules: baseline.globalRules,
     sourceByRuleId: baseline.sourceByRuleId,
+    loadProblems: baseline.loadProblems,
     scanReport: report,
     discoveredTools: report.discoveredTools,
   };

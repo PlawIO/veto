@@ -137,7 +137,7 @@ describe('protect auto-apply policy packs', () => {
 
     const output = stderrSpy.mock.calls.map(([chunk]) => String(chunk)).join('');
     expect(output).toContain('[veto] Auto-applied policy packs: @veto/communication, @veto/financial');
-    expect(output).toContain("Run 'npx veto test' for details.");
+    expect(output).toContain("To set your own, run 'npx --package veto-cli@latest veto init'.");
   });
 
   it('does not print stderr message when logLevel is silent', async () => {

@@ -4,8 +4,8 @@ Validation engine for tool calls.
 This module handles running validators and aggregating their results.
 """
 
-from typing import Union
-from dataclasses import dataclass
+from typing import Any, Union
+from dataclasses import dataclass, replace
 import inspect
 import time
 
@@ -43,6 +43,9 @@ class AggregatedValidationResult:
     final_result: ValidationResult
     validator_results: list[ValidatorResult]
     total_duration_ms: float
+    #: The arguments that were checked last, with every change validators made.
+    #: The tool has to run with these.
+    final_arguments: dict[str, Any]
 
 
 class ValidationEngine:
@@ -166,6 +169,7 @@ class ValidationEngine:
                 final_result=default_result,
                 validator_results=[],
                 total_duration_ms=(time.perf_counter() - start_time) * 1000,
+                final_arguments=context.arguments,
             )
 
         final_result = ValidationResult(decision="allow")
@@ -229,24 +233,19 @@ class ValidationEngine:
                     break
                 elif (
                     result.decision == "modify"
-                    and result.modified_arguments
+                    and result.modified_arguments is not None
                 ):
-                    # Update context with modified arguments for next validator
-                    current_context = ValidationContext(
-                        tool_name=current_context.tool_name,
-                        arguments=result.modified_arguments,
-                        call_id=current_context.call_id,
-                        timestamp=current_context.timestamp,
-                        call_history=current_context.call_history,
-                        session_id=current_context.session_id,
-                        agent_id=current_context.agent_id,
-                        user_id=current_context.user_id,
-                        role=current_context.role,
-                        source=current_context.source,
-                        custom=current_context.custom,
-                    )
+                    # Update context with modified arguments for next validator.
+                    # Whoever calls guard() runs the tool with the arguments they
+                    # asked about, so those have to pass every check.
+                    if context.source != "guard":
+                        current_context = replace(
+                            current_context, arguments=result.modified_arguments
+                        )
                     final_result = result
-                elif result.decision == "allow":
+                elif result.decision == "allow" and (
+                    result.reason is not None or result.metadata is not None
+                ):
                     # Continue to next validator
                     final_result = result
 
@@ -298,6 +297,7 @@ class ValidationEngine:
             final_result=final_result,
             validator_results=validator_results,
             total_duration_ms=total_duration_ms,
+            final_arguments=current_context.arguments,
         )
 
     def _sort_validators(self) -> None:

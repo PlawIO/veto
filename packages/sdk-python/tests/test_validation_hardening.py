@@ -7,6 +7,7 @@ from veto import Veto
 from veto.core.history import HistoryTracker, HistoryTrackerOptions
 from veto.core.interceptor import Interceptor, InterceptorOptions
 from veto.core.validator import ValidationEngine, ValidationEngineOptions
+from veto.rules.rule_problems import find_rule_problems
 from veto.types.config import (
     NamedValidator,
     ValidationContext,
@@ -120,14 +121,8 @@ def test_safe_regex_pattern_does_not_log_error():
 
 
 def test_unsafe_regex_warn_helper_directly():
-    """Hit the warn-emit helper directly so we can capture log output."""
-    logger = MemoryLogger("error")
-
-    # Build a Veto-like shim that has just what _warn_about_unsafe_rule_patterns needs
-    class Shim:
-        _logger = logger
-
-    Veto._warn_about_unsafe_rule_patterns(Shim(), [
+    """Hit the load-time check directly so we can see what it reports."""
+    problems = find_rule_problems([
         {
             "id": "broken",
             "conditions": [{
@@ -144,15 +139,11 @@ def test_unsafe_regex_warn_helper_directly():
                 "value": "rm -rf",  # safe
             }],
         },
-    ])
+    ]).local_problems
 
-    error_messages = [e.message for e in logger.entries if e.level == "error"]
-    rule_ids = [
-        e.context.get("rule_id") if e.context else None
-        for e in logger.entries if e.level == "error"
-    ]
-    assert any("unsafe" in m for m in error_messages)
-    assert "broken" in rule_ids and "fine" not in rule_ids
+    assert len(problems) == 1
+    assert 'rule "broken"' in problems[0]
+    assert "could take too long to check" in problems[0]
 
 
 def test_unsafe_regex_in_condition_groups_is_caught():
@@ -162,12 +153,7 @@ def test_unsafe_regex_in_condition_groups_is_caught():
     list), so an unsafe pattern inside `condition_groups` slipped past
     the load-time check and silently failed open at runtime.
     """
-    logger = MemoryLogger("error")
-
-    class Shim:
-        _logger = logger
-
-    Veto._warn_about_unsafe_rule_patterns(Shim(), [
+    problems = find_rule_problems([
         {
             "id": "groups-broken",
             "condition_groups": [
@@ -199,12 +185,7 @@ def test_unsafe_regex_in_condition_groups_is_caught():
                 }],
             ],
         },
-    ])
+    ]).local_problems
 
-    rule_ids_with_errors = [
-        e.context.get("rule_id") if e.context else None
-        for e in logger.entries if e.level == "error"
-    ]
-    assert "groups-broken" in rule_ids_with_errors
-    # The mixed rule has both safe + unsafe; we expect exactly one error.
-    assert rule_ids_with_errors.count("mixed") == 1
+    # The mixed rule has both safe + unsafe; we expect exactly one error for it.
+    assert [problem.split(": ")[0] for problem in problems] == ['rule "groups-broken"', 'rule "mixed"']

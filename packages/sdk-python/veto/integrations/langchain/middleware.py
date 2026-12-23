@@ -1,27 +1,9 @@
 """
-LangChain middleware integration for Veto.
+LangChain middleware for Veto.
 
-Provides both class-based and decorator-style middleware that intercepts
-every tool call in a LangChain agent and validates it through Veto
-before execution.
-
-The middleware works with LangChain v1's ``create_agent`` API. When a tool
-call is denied, a ``ToolMessage`` is returned to the model indicating the
-denial instead of executing the tool.
-
-Usage::
-
-    from langchain.agents import create_agent
-    from veto import Veto, VetoOptions
-    from veto.integrations.langchain import VetoMiddleware
-
-    veto = await Veto.init(VetoOptions(api_key="your-key"))
-
-    agent = create_agent(
-        model="openai:gpt-4o",
-        tools=[search_tool, email_tool],
-        middleware=[VetoMiddleware(veto)],
-    )
+Provides both a class-based middleware (``VetoMiddleware``) and a function
+(``veto_wrap_tool_call``) that returns one, for use with
+``langchain.agents.create_agent``.
 """
 
 from __future__ import annotations
@@ -30,23 +12,29 @@ import inspect
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from veto.core.interceptor import ToolCallDeniedError
+from veto.types.tool import ToolCall
+from veto.utils.blocking import run_blocking
+from veto.utils.id import generate_tool_call_id
+
 if TYPE_CHECKING:
     from veto.core.veto import Veto
 
-from veto.core.interceptor import ToolCallDeniedError
-from veto.types.tool import ToolCall
-from veto.utils.id import generate_tool_call_id
+try:
+    from langchain.agents.middleware import AgentMiddleware as _Base
+except ImportError:
+    _Base = object
 
 logger = logging.getLogger("veto.integrations.langchain")
 
 
-class VetoMiddleware:
+class VetoMiddleware(_Base):  # type: ignore[misc]
     """
     Class-based LangChain middleware that validates tool calls through Veto.
 
-    Compatible with the ``middleware`` parameter of ``create_agent`` from
-    ``langchain``. Implements ``wrap_tool_call`` to intercept tool
-    execution and validate against Veto policies.
+    Pass it to ``create_agent`` from ``langchain``. It checks each tool call
+    before the tool runs, in agents you call with ``invoke`` and with
+    ``ainvoke``. A call that needs an approval nobody has given is denied.
 
     Args:
         veto: An initialized ``Veto`` instance.
@@ -81,33 +69,38 @@ class VetoMiddleware:
         on_deny: Optional[Callable[..., Any]] = None,
         throw_on_deny: bool = False,
     ) -> None:
+        super().__init__()
         self._veto = veto
         self._on_allow = on_allow
         self._on_deny = on_deny
         self._throw_on_deny = throw_on_deny
 
-    async def wrap_tool_call(
-        self,
-        request: Any,
-        handler: Callable[..., Any],
-    ) -> Any:
+    def wrap_tool_call(self, request: Any, handler: Callable[..., Any]) -> Any:
         """Validate the tool call, then pass through or deny."""
-        tc = request.tool_call if hasattr(request, "tool_call") else request.get("tool_call", {})
-        if isinstance(tc, dict):
-            tool_name = tc.get("name", "")
-            args = tc.get("args", {})
-            call_id = tc.get("id") or generate_tool_call_id()
-        else:
-            tool_name = getattr(tc, "name", "")
-            args = getattr(tc, "args", {})
-            call_id = getattr(tc, "id", None) or generate_tool_call_id()
+        if inspect.iscoroutinefunction(handler):
+            return self.awrap_tool_call(request, handler)
+        request, denial = run_blocking(self._check(request))
+        return handler(request) if denial is None else denial
+
+    async def awrap_tool_call(self, request: Any, handler: Callable[..., Any]) -> Any:
+        """Validate the tool call, then pass through or deny."""
+        request, denial = await self._check(request)
+        if denial is not None:
+            return denial
+        result = handler(request)
+        return await result if inspect.isawaitable(result) else result
+
+    __call__ = wrap_tool_call
+
+    async def _check(self, request: Any) -> tuple[Any, Any]:
+        """Return the request to run, and the message to answer with when it's denied."""
+        tc = request["tool_call"] if isinstance(request, dict) else request.tool_call
+        args = tc["args"]
+        call_id = tc.get("id") or generate_tool_call_id()
+        tool_name = tc["name"]
 
         result = await self._veto.validate_tool_call(
-            ToolCall(
-                id=call_id,
-                name=tool_name,
-                arguments=args if isinstance(args, dict) else {},
-            )
+            ToolCall(id=call_id, name=tool_name, arguments=args)
         )
 
         if not result.allowed:
@@ -126,14 +119,7 @@ class VetoMiddleware:
                     result.validation_result,
                 )
 
-            try:
-                from langchain_core.messages import ToolMessage
-                return ToolMessage(
-                    content=f"Tool call denied by Veto: {reason}",
-                    tool_call_id=call_id,
-                )
-            except ImportError:
-                return {"content": f"Tool call denied by Veto: {reason}", "tool_call_id": call_id}
+            return request, create_denial_message(call_id, tool_name, reason)
 
         logger.info("ALLOWED %s", tool_name)
         if self._on_allow is not None:
@@ -141,22 +127,22 @@ class VetoMiddleware:
             if inspect.isawaitable(ret):
                 await ret
 
-        # Forward modified arguments when Veto has sanitized/changed them
-        if result.final_arguments and result.final_arguments != args:
-            if isinstance(tc, dict):
-                modified_tc = {**tc, "args": result.final_arguments}
-            else:
-                modified_tc = type(tc)(**{**tc.__dict__, "args": result.final_arguments})
+        if result.final_arguments == result.original_call.arguments:
+            return request, None
+        changed = {**tc, "args": result.final_arguments}
+        if isinstance(request, dict):
+            return {**request, "tool_call": changed}, None
+        return request.override(tool_call=changed), None
 
-            if hasattr(request, "tool_call"):
-                modified_request = type(request)(**{**request.__dict__, "tool_call": modified_tc})
-            elif isinstance(request, dict):
-                modified_request = {**request, "tool_call": modified_tc}
-            else:
-                modified_request = request
-            return await handler(modified_request)
 
-        return await handler(request)
+def create_denial_message(call_id: str, tool_name: str, reason: str) -> Any:
+    """Tell the model that its call didn't run, and why."""
+    content = f"Tool call denied by Veto: {reason}"
+    try:
+        from langchain_core.messages import ToolMessage
+    except ImportError:
+        return {"content": content, "tool_call_id": call_id}
+    return ToolMessage(content=content, tool_call_id=call_id, name=tool_name, status="error")
 
 
 def veto_wrap_tool_call(
@@ -165,12 +151,11 @@ def veto_wrap_tool_call(
     on_allow: Optional[Callable[..., Any]] = None,
     on_deny: Optional[Callable[..., Any]] = None,
     throw_on_deny: bool = False,
-) -> Callable[..., Any]:
+) -> VetoMiddleware:
     """
-    Create a decorator-style ``wrap_tool_call`` middleware function.
+    Create a ``VetoMiddleware`` with a function call.
 
-    This is an alternative to ``VetoMiddleware`` for users who prefer
-    the decorator API over class-based middleware.
+    What it returns can also be called as ``(request, handler)``.
 
     Usage::
 
@@ -179,10 +164,9 @@ def veto_wrap_tool_call(
         agent = create_agent(
             model="openai:gpt-4o",
             tools=[search_tool],
-            middleware=[{"name": "veto", "wrapToolCall": veto_wrap_tool_call(veto)}],
+            middleware=[veto_wrap_tool_call(veto)],
         )
     """
-    mw = VetoMiddleware(
+    return VetoMiddleware(
         veto, on_allow=on_allow, on_deny=on_deny, throw_on_deny=throw_on_deny
     )
-    return mw.wrap_tool_call

@@ -440,8 +440,9 @@ output_rules:
     const veto = await Veto.init({ configDir: VETO_DIR });
     const result = veto.validateOutput('unsafe_tool', { value: 'aaaaaaaa' });
 
-    expect(result.decision).toBe('allow');
-    expect(result.matchedRuleIds).toHaveLength(0);
+    expect(result.decision).toBe('block');
+    expect(result.output).toBeNull();
+    expect(result.reason).toMatch(/unsafe-block.*\(a\+\)\+/);
   });
 
   it('applies output rules only to matching tools', async () => {

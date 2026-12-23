@@ -11,16 +11,10 @@ Python policy runtime for AI agent tool calls. Veto wraps your tools, evaluates 
 pip install veto
 ```
 
-The base install has no third-party runtime dependencies. It supports inline
-local enforcement with `Veto.local(...)` and receipt verification helpers.
-
-With policy-file, cloud, proxy, admin, or provider extras:
+This covers rule files, built-in policy packs, the `veto` command, Veto Cloud
+and the proxy. Extras add a model provider's package:
 
 ```bash
-pip install veto[rules]
-pip install veto[cloud]
-pip install veto[proxy]
-pip install veto[admin]
 pip install veto[openai]
 pip install veto[anthropic]
 pip install veto[gemini]
@@ -36,12 +30,12 @@ safe = await protect(tools)
 agent = create_agent(tools=safe)
 ```
 
-`protect(tools)` is the high-level entrypoint. Install `veto[rules]` when using
-YAML policy files or built-in policy packs. It loads `./veto/veto.config.yaml`
-and `./veto/rules/*.yaml` when present. Without local policy or explicit
-options, it uses the built-in `@veto/safe-defaults` pack in observe mode:
-suspicious destructive shell, file, database, or money-movement network
-patterns are warned/logged, not blocked.
+`protect(tools)` is the high-level entrypoint. It loads
+`./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present. Without local
+policy or explicit options, it enforces the built-in packs that fit your tools'
+names, such as `@veto/financial` for `transfer_funds`. When none fits, it uses
+`@veto/safe-defaults` in observe mode: suspicious destructive shell, file,
+database, or money-movement network patterns are warned/logged, not blocked.
 
 ## TypeScript parity
 
@@ -54,7 +48,7 @@ const agent = createAgent({ tools: safeTools });
 
 ## Local policy
 
-For a dependency-free inline policy:
+For an inline policy:
 
 ```python
 from veto import Veto
@@ -81,13 +75,15 @@ veto = Veto.local(
 decision = await veto.validate("transfer_funds", {"amount": 5000})
 ```
 
-For YAML policy files, install `veto[rules]`:
+For YAML policy files:
 
 ```bash
 veto init
 ```
 
 ```yaml
+# veto/rules/transfers.yaml
+version: "1.0"
 rules:
   - id: limit-transfers
     name: Limit large transfers
@@ -102,6 +98,22 @@ rules:
 ```
 
 Actions are `block`, `allow`, `warn`, `log`, and `require_approval`.
+
+### If Veto can't use your rules
+
+In strict mode, the default, Veto refuses every call when a rule file is
+missing, can't be read or has a mistake in it. The refusal and the startup log
+name the file and say what to fix, and `veto.rules_load_error` holds the same
+text. In `log` and `shadow` mode your tools keep running and the startup log
+shows the problem.
+
+A project that only sets a budget needs a rule file too. This one is enough:
+
+```yaml
+# veto/rules/none.yaml
+version: "1.0"
+rules: []
+```
 
 ## API
 
@@ -172,6 +184,10 @@ safe = veto.wrap(tools)
 result = await veto.guard("transfer_funds", {"amount": 1500})
 ```
 
+`guard()` takes the tool's name as text and its arguments as a dict. Model
+providers often send arguments as JSON text, so parse them first. In strict mode
+Veto refuses a call it can't check and says what to pass.
+
 TypeScript equivalent:
 
 ```ts
@@ -209,10 +225,12 @@ Built-in packs match the TypeScript SDK: `@veto/safe-defaults`, `@veto/coding-ag
 Python now exposes the same MCP adapter and feed-backed rule helpers as TypeScript:
 
 ```python
+import time
+
 from veto import InMemoryFeedProvider, FeedSnapshot, Veto
 
 feed = InMemoryFeedProvider()
-feed.put("gambling-sites", FeedSnapshot(data=["casino.example"], refreshed_at_ms=0))
+feed.put("gambling-sites", FeedSnapshot(data=["casino.example"], refreshed_at_ms=time.time() * 1000))
 
 veto = Veto.from_rules(
     rules=[{
@@ -228,13 +246,17 @@ veto = Veto.from_rules(
                 "feed_id": "gambling-sites",
                 "version": "latest",
                 "max_staleness_sec": 3600,
-                "fallback": "fail_open",
+                "fallback": "fail_closed",
             },
         }],
     }],
     feed_provider=feed,
 )
 ```
+
+`fallback` decides what happens when the list is missing or older than
+`max_staleness_sec`: `fail_closed` applies the rule to every call, and
+`fail_open` skips it.
 
 TypeScript equivalent:
 
@@ -243,7 +265,10 @@ import { evaluateRulesLocally } from "veto-sdk";
 import { InMemoryFeedProvider } from "veto-sdk/rules";
 
 const feed = new InMemoryFeedProvider();
-feed.put("gambling-sites", { data: ["casino.example"], refreshed_at_ms: 0 });
+feed.put("gambling-sites", {
+  data: ["casino.example"],
+  refreshed_at_ms: Date.now(),
+});
 
 const result = evaluateRulesLocally(
   [
@@ -263,7 +288,7 @@ const result = evaluateRulesLocally(
             feed_id: "gambling-sites",
             version: "latest",
             max_staleness_sec: 3600,
-            fallback: "fail_open",
+            fallback: "fail_closed",
           },
         },
       ],

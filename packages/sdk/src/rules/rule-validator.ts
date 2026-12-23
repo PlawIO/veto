@@ -17,6 +17,7 @@ import type { ToolCallHistoryEntry } from '../types/config.js';
 import type { Rule, ToolCallContext, ToolCallHistorySummary } from './types.js';
 import { RuleLoader, type YamlParser } from './loader.js';
 import { ValidationAPIClient, type ValidationAPIConfig } from './api-client.js';
+import { describeLoadError } from './rule-problems.js';
 
 /**
  * Configuration for the rule-based validator.
@@ -30,7 +31,7 @@ export interface RuleValidatorConfig {
   yamlParser?: YamlParser;
   /** Whether to search subdirectories for rules */
   recursiveRuleSearch?: boolean;
-  /** Whether rule load errors should abort initialization */
+  /** Whether rule load errors should abort initialization. Without it, they make the validator refuse every call. */
   strictRuleLoading?: boolean;
   /** Behavior when API is unavailable */
   failMode?: 'open' | 'closed';
@@ -114,18 +115,11 @@ export class RuleValidator {
     }
 
     if (this.config.rulesDir) {
-      if (!this.config.yamlParser) {
-        this.logger.warn(
-          'Rules directory specified but no YAML parser provided. ' +
-          'Call setYamlParser() before initialize() or use addRules().'
-        );
-      } else {
-        this.ruleLoader.loadFromDirectory(
-          this.config.rulesDir,
-          this.config.recursiveRuleSearch ?? true,
-          this.config.strictRuleLoading ?? false
-        );
-      }
+      this.ruleLoader.loadFromDirectory(
+        this.config.rulesDir,
+        this.config.recursiveRuleSearch ?? true,
+        this.config.strictRuleLoading ?? false
+      );
     }
 
     this.isInitialized = true;
@@ -179,6 +173,11 @@ export class RuleValidator {
     // Auto-initialize if not already done
     if (!this.isInitialized) {
       await this.initialize();
+    }
+
+    const loadError = describeLoadError(this.ruleLoader.getLoadProblems());
+    if (loadError) {
+      return { decision: 'deny', reason: loadError };
     }
 
     // Get applicable rules

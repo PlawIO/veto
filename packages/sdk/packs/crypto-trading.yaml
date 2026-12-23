@@ -262,15 +262,16 @@ rules:
       - field: arguments.leverage
         operator: greater_than
         value: 1
-      - field: timestamp
-        operator: outside_hours
-        value: "06:00-23:59"
+      - field: context.time
+        operator: within_hours
+        value: "00:00-06:00"
     message: "No leveraged trades between midnight and 6am. Sleep on it."
 
 settings:
   default_action: allow
   fail_mode: closed
 
+# Veto does not apply this section from a policy file.
 economic:
   budgets:
     - scope: session
@@ -298,6 +299,7 @@ economic:
     budget_exceeded: "Daily budget hit: ${spent}/${limit} USD. Done for today — no more trades until next session."
     approval_required: "This ${cost} trade pushes you past the ${threshold} approval threshold. Confirm?"
 
+# Veto does not apply this section from a policy file.
 sessionConstraints:
   maxCalls: 100 # Adjust: max tool calls per session (conservative: 50, moderate: 100, aggressive: 250)
   budget: 1000 # Adjust: session spend budget in USD for deterministic tracking (conservative: 500, moderate: 1000, aggressive: 5000)

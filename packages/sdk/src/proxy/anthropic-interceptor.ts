@@ -9,11 +9,15 @@
  * @module proxy/anthropic-interceptor
  */
 
+import { readToolArguments } from '../utils/tool-arguments.js';
+
 export interface AnthropicPendingToolUse {
   index: number;
   id: string;
   name: string;
   inputRaw: string;
+  /** Some providers send the whole input at the start instead of in pieces */
+  startInput?: unknown;
 }
 
 export interface AnthropicSSELineResult {
@@ -35,10 +39,10 @@ export function parseAnthropicSSELines(lines: string[]): AnthropicSSELineResult 
   const raw = lines.join('\n');
 
   for (const line of lines) {
-    if (line.startsWith('event: ')) {
-      eventType = line.slice(7).trim();
-    } else if (line.startsWith('data: ')) {
-      dataStr = line.slice(6);
+    if (line.startsWith('event:')) {
+      eventType = line.slice(6).trim();
+    } else if (line.startsWith('data:')) {
+      dataStr = line.slice(5).trim();
     }
   }
 
@@ -96,6 +100,7 @@ export function mergeAnthropicToolUseDelta(
       id: typeof block['id'] === 'string' ? block['id'] : '',
       name: typeof block['name'] === 'string' ? block['name'] : '',
       inputRaw: '',
+      ...(block['input'] ? { startInput: block['input'] } : {}),
     });
   } else if (eventType === 'content_block_delta') {
     const delta = data['delta'] as Record<string, unknown> | undefined;
@@ -110,49 +115,53 @@ export function mergeAnthropicToolUseDelta(
 
 /**
  * Parse the accumulated input JSON into an arguments object.
+ * Text that can't be read comes back as it is, and `veto.guard()` refuses it.
  */
 export function finalizeAnthropicToolUse(tc: AnthropicPendingToolUse): {
   name: string;
   id: string;
   arguments: Record<string, unknown>;
 } {
-  let args: Record<string, unknown> = {};
-  try {
-    const parsed = JSON.parse(tc.inputRaw);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      args = parsed as Record<string, unknown>;
-    }
-  } catch {
-    console.warn(`[veto intercept] Malformed tool input for '${tc.name}', validating with empty args`);
-  }
-  return { name: tc.name, id: tc.id, arguments: args };
+  return {
+    name: tc.name,
+    id: tc.id,
+    arguments: readToolArguments(tc.inputRaw || tc.startInput),
+  };
 }
 
 /**
  * Synthesize Anthropic SSE events that replace a tool_use block with a
  * text block containing the block reason, followed by message_stop.
+ *
+ * @param index - Where the block goes, after the blocks the client already has
  */
-export function synthAnthropicBlockedEvent(reason: string): string {
+export function synthAnthropicBlockedEvent(reason: string, index = 0): string {
   const blockStart = {
     type: 'content_block_start',
-    index: 0,
+    index,
     content_block: { type: 'text', text: '' },
   };
   const blockDelta = {
     type: 'content_block_delta',
-    index: 0,
+    index,
     delta: { type: 'text_delta', text: `[BLOCKED by veto] ${reason}` },
   };
   const blockStop = {
     type: 'content_block_stop',
-    index: 0,
+    index,
+  };
+  const messageDelta = {
+    type: 'message_delta',
+    delta: { stop_reason: 'end_turn', stop_sequence: null },
+    usage: { output_tokens: 0 },
   };
 
   return [
     `event: content_block_start\ndata: ${JSON.stringify(blockStart)}`,
     `event: content_block_delta\ndata: ${JSON.stringify(blockDelta)}`,
     `event: content_block_stop\ndata: ${JSON.stringify(blockStop)}`,
-    `event: message_stop\ndata: {}`,
+    `event: message_delta\ndata: ${JSON.stringify(messageDelta)}`,
+    `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}`,
   ]
     .map((s) => s + '\n\n')
     .join('');

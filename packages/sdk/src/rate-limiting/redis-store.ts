@@ -5,13 +5,14 @@
  * atomically prunes expired entries, checks the count, and records
  * the new call — no TOCTOU race across cluster nodes.
  *
- * Requires the `redis` npm package (^4.0.0) as an optional peer dependency.
+ * Takes a connected client from the `redis` npm package, version 4 or later.
  */
 
 type RedisClient = {
   scriptLoad(script: string): Promise<string>;
   evalSha(sha: string, options: { keys: string[]; arguments: string[] }): Promise<unknown>;
-  scan(cursor: number, options: { MATCH: string; COUNT: number }): Promise<{ cursor: number; keys: string[] }>;
+  // redis 4 takes and returns cursors as numbers, and later versions as strings.
+  scan(cursor: any, options: { MATCH: string; COUNT: number }): Promise<{ cursor: number | string; keys: string[] }>;
   del(keys: string | string[]): Promise<number>;
 };
 
@@ -74,13 +75,13 @@ export class RedisRateLimitStore implements RateLimitStore {
   }
 
   async clear(): Promise<void> {
-    let cursor = 0;
+    let cursor = '0';
     do {
       const result = await this.client.scan(cursor, { MATCH: this.keyPrefix + '*', COUNT: 100 });
-      cursor = result.cursor;
+      cursor = String(result.cursor);
       if (result.keys.length > 0) {
         await this.client.del(result.keys);
       }
-    } while (cursor !== 0);
+    } while (cursor !== '0');
   }
 }

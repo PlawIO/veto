@@ -92,6 +92,7 @@ describe('guard() with economic policies', () => {
   beforeEach(() => {
     if (existsSync(TEST_DIR)) rmSync(TEST_DIR, { recursive: true });
     mkdirSync(RULES_DIR, { recursive: true });
+    writeFileSync(join(RULES_DIR, 'no-rules.yaml'), 'version: "1.0"\nrules: []\n', 'utf-8');
   });
 
   afterEach(() => {

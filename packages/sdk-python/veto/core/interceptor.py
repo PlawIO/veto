@@ -6,7 +6,7 @@ and routing them through the validation pipeline.
 """
 
 from typing import Any, Callable, Optional, Protocol, Union, Awaitable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 import inspect
 import time
@@ -53,6 +53,16 @@ class InterceptorOptions:
         ]
     ] = None
     output_validator: Optional[OutputValidationProtocol] = None
+    #: True in the modes that never stop a tool for want of an approval.
+    only_records: bool = False
+
+
+def _deny_unapproved(result: ValidationResult) -> ValidationResult:
+    """Nobody can approve a call while it runs, so one that still needs an approval is refused."""
+    if result.decision != "require_approval":
+        return result
+    reason = f"Approval required: {result.reason}" if result.reason else "Approval required"
+    return replace(result, decision="deny", reason=reason)
 
 
 @dataclass
@@ -178,6 +188,7 @@ class Interceptor:
         )
         self._on_denied = options.on_denied
         self._output_validator = options.output_validator
+        self._only_records = options.only_records
 
     async def intercept(self, call: ToolCall) -> InterceptionResult:
         """
@@ -232,18 +243,15 @@ class Interceptor:
 
         # Run validation
         aggregated_result = await self._validation_engine.validate(context)
-        validation_result = aggregated_result.final_result
+        final_arguments = aggregated_result.final_arguments
+        validation_result = (
+            aggregated_result.final_result
+            if self._only_records
+            else _deny_unapproved(aggregated_result.final_result)
+        )
         is_shadow_override = bool(
             validation_result.metadata
             and validation_result.metadata.get("shadow") is True
-        )
-
-        # Determine final arguments (may be modified by validators)
-        final_arguments = (
-            validation_result.modified_arguments
-            if validation_result.decision == "modify"
-            and validation_result.modified_arguments
-            else call.arguments
         )
 
         # Record in history. Use the *final* arguments — these are what the

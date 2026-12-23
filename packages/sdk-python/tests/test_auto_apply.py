@@ -172,7 +172,7 @@ async def test_auto_apply_prints_selected_packs_to_stderr(isolated_cwd, capsys: 
 
     output = capsys.readouterr().err
     assert "[veto] Auto-applied policy packs: @veto/communication, @veto/financial" in output
-    assert "Run 'npx veto test' for details." in output
+    assert "Run 'npx --package veto-cli@latest veto test' for details." in output
 
 
 async def test_auto_apply_stderr_suppressed_when_silent(isolated_cwd, capsys: pytest.CaptureFixture[str]):

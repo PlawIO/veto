@@ -25,6 +25,22 @@ rules:
   );
 }
 
+/** For tests about calls that no rule covers. An empty rules folder would refuse them. */
+function writeUnrelatedRule(): void {
+  writeFileSync(
+    join(RULES_DIR, 'unrelated.yaml'),
+    `
+version: "1.0"
+rules:
+  - id: block-database-deletes
+    name: Block database deletes
+    action: block
+    tools: [delete_database]
+`,
+    'utf-8'
+  );
+}
+
 // Mock fetch for API tests
 const mockFetch = vi.fn();
 global.fetch = mockFetch;
@@ -361,6 +377,7 @@ rules:
     it('reloads local rules after new files are written', async () => {
       rmSync(join(VETO_DIR, 'veto.config.yaml'));
       writeLocalConfig();
+      writeUnrelatedRule();
 
       const veto = await Veto.init({ configDir: VETO_DIR });
       const before = await veto.guard('trade', { amount_usd: 150 });
@@ -631,7 +648,7 @@ rules:
       expect(custom.ruleId).toBe('custom-block-prod-path');
     });
 
-    it('should skip invalid extends packs without crashing initialization', async () => {
+    it('should refuse calls when a policy pack does not exist, without crashing initialization', async () => {
       writeLocalConfig();
 
       writeFileSync(
@@ -646,12 +663,14 @@ extends: "@veto/does-not-exist"
       const veto = await Veto.init({ configDir: VETO_DIR });
       const result = await veto.guard('run_shell', { command: 'rm -rf /tmp' });
 
-      expect(result.decision).toBe('allow');
+      expect(result.decision).toBe('deny');
+      expect(result.reason).toMatch(/bad-pack\.yaml.*@veto\/does-not-exist/);
     });
   });
 
   describe('wrap', () => {
     it('should wrap tools and preserve execution', async () => {
+      writeUnrelatedRule();
       const handler = vi.fn().mockResolvedValue('result');
       const tools = [{
         name: 'test_tool',
@@ -784,6 +803,7 @@ rules:
     });
 
     it('should clear history', async () => {
+      writeUnrelatedRule();
       const veto = await Veto.init({ configDir: VETO_DIR });
       const tools = [{ name: 't', handler: async () => 'ok', inputSchema: {} }];
       const wrapped = veto.wrap(tools);
@@ -796,6 +816,7 @@ rules:
     });
 
     it('should export decision history as JSON and CSV', async () => {
+      writeUnrelatedRule();
       const veto = await Veto.init({ configDir: VETO_DIR });
       const tools = [{
         name: 'history_export_tool',
@@ -999,6 +1020,7 @@ logging:
     });
 
     it('should default to allow when no rules apply', async () => {
+      writeUnrelatedRule();
       writeFileSync(
         join(VETO_DIR, 'veto.config.yaml'),
         `
@@ -1833,6 +1855,7 @@ logging:
 
   describe('wrapMCPTools', () => {
     it('should wrap MCP tools and validate before calling server', async () => {
+      writeUnrelatedRule();
       const mcpTools = [
         {
           name: 'read_file',
@@ -1909,6 +1932,7 @@ rules:
     });
 
     it('should handle callTool without arguments', async () => {
+      writeUnrelatedRule();
       const mcpTools = [
         {
           name: 'list_tools',

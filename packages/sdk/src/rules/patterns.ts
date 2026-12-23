@@ -4,7 +4,9 @@
  * These are references only. They are not applied automatically.
  */
 export const OUTPUT_PATTERN_SSN = '\\b\\d{3}-\\d{2}-\\d{4}\\b';
-export const OUTPUT_PATTERN_CREDIT_CARD = '\\b(?:\\d[ -]*?){13,16}\\b';
+/** 13 to 16 digits with any number of spaces or dashes between them. Written out because Veto rejects nested repeats. */
+export const OUTPUT_PATTERN_CREDIT_CARD =
+  `\\b\\d${'[ -]*\\d'.repeat(12)}${'(?:[ -]*\\d)?'.repeat(3)}\\b`;
 export const OUTPUT_PATTERN_OPENAI_API_KEY = '\\bsk-(?:proj-)?[A-Za-z0-9]{20,}\\b';
 export const OUTPUT_PATTERN_GITHUB_API_KEY =
   '(?:\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\\b|\\bgithub_pat_[A-Za-z0-9_]{82}\\b)';

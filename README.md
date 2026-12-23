@@ -31,7 +31,7 @@ const safeTools = await protect(tools);
 npm install veto-sdk
 ```
 
-Pass `safeTools` to LangChain, LangGraph, Vercel AI SDK, OpenAI Agents, MCP adapters, Claude SDK, Google ADK, Mastra, AutoGen, CrewAI, or your own tool runner. If `./veto/veto.config.yaml` and `./veto/rules/*.yaml` exist, `protect()` loads them. Without local policy, Veto applies `@veto/safe-defaults` in observe mode so suspicious shell/file/db/money-movement patterns are logged without surprise blocking.
+Pass `safeTools` to LangChain, LangGraph, Vercel AI SDK, OpenAI Agents, MCP adapters, Claude SDK, Google ADK, Mastra, AutoGen, CrewAI, or your own tool runner. If `./veto/veto.config.yaml` and `./veto/rules/*.yaml` exist, `protect()` loads them. If Veto can't use a rule file, strict mode refuses every call and names the file. Without local policy, `protect()` enforces the built-in packs that fit your tools' names, such as `@veto/financial` for `transfer_funds`. When none fits, `@veto/safe-defaults` logs suspicious shell, file, database and money-movement calls without blocking them.
 
 The unscoped `veto` npm name is not controlled by Plaw yet; use the owned `veto-cli` package form until transfer completes.
 
@@ -123,9 +123,12 @@ npx --package veto-cli@latest veto policy generate --tool bash --prompt "block r
 ```
 
 ```yaml
+# veto/rules/transfers.yaml
+version: "1.0"
 rules:
   - id: block-large-transfers
     name: Block transfers over $1,000
+    description: Amount exceeds limit
     enabled: true
     severity: high
     action: block

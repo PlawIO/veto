@@ -1,9 +1,9 @@
 version: "1.0"
 name: "@veto/economic-agent"
 description: >
-  Sensible economic authorization defaults for AI agents that spend money.
-  Covers session budgets, approval thresholds, and payer validation.
-  One line to economic auth: extends: "@veto/economic-agent"
+  Rules for AI agents that spend money. Asks for approval when a call costs more
+  than $50, and blocks transfers and withdrawals. The economic section below is
+  not applied from a policy file, so this pack does not cap total spending.
 
 rules:
   - id: economic-high-value-action
@@ -36,6 +36,7 @@ settings:
   default_action: allow
   fail_mode: closed
 
+# Veto does not apply this section from a policy file.
 economic:
   budgets:
     - scope: session

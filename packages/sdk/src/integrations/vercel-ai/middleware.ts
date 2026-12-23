@@ -1,5 +1,6 @@
 import { ToolCallDeniedError, type Veto } from '../../core/veto.js';
 import { generateToolCallId } from '../../utils/id.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 
 /**
  * Stream part types emitted by the Vercel AI SDK language model spec v3.
@@ -14,10 +15,12 @@ interface ToolCallStreamPart {
 
 interface ToolCallGeneratePart {
   type: 'tool-call';
-  toolCallType: 'function';
   toolCallId: string;
   toolName: string;
-  args: string;
+  /** The arguments as JSON. */
+  input?: string;
+  /** Where some providers put them instead. */
+  args?: string;
 }
 
 interface GenerateResult {
@@ -117,13 +120,7 @@ export function createVetoMiddleware(
     argsJson: string,
     toolCallId: string,
   ): Promise<{ allowed: boolean; reason?: string; finalArgs?: Record<string, unknown> }> {
-    let args: Record<string, unknown>;
-    try {
-      args = JSON.parse(argsJson);
-    } catch {
-      args = {};
-    }
-
+    const args = readToolArguments(argsJson);
     const result = await veto.validateToolCall({
       id: toolCallId || generateToolCallId(),
       name: toolName,
@@ -153,8 +150,9 @@ export function createVetoMiddleware(
       for (const part of result.content) {
         if (part.type !== 'tool-call') continue;
         const tc = part as ToolCallGeneratePart;
+        const argsKey = tc.input === undefined ? 'args' : 'input';
 
-        const validation = await validateToolCall(tc.toolName, tc.args, tc.toolCallId);
+        const validation = await validateToolCall(tc.toolName, tc[argsKey] ?? '', tc.toolCallId);
         if (!validation.allowed) {
           throw new ToolCallDeniedError(
             tc.toolName,
@@ -164,7 +162,7 @@ export function createVetoMiddleware(
         }
 
         if (validation.finalArgs) {
-          tc.args = JSON.stringify(validation.finalArgs);
+          tc[argsKey] = JSON.stringify(validation.finalArgs);
         }
       }
 

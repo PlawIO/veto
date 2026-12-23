@@ -1,8 +1,8 @@
 import type { Veto } from '../../core/veto.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
   executeGuardedRuntimeToolCall,
   guardRuntimeToolCall,
-  parseJsonObject,
   type GuardedRuntimeExecutionOptions,
   type RuntimeGuardDecision,
   type RuntimeGuardOptions,
@@ -44,7 +44,7 @@ export type {
 const CREW_AI_FUNCTION_KEYS = ['func', 'run', 'execute'] as const;
 
 function resolveCrewAIArgs(call: CrewAIToolCall): Record<string, unknown> {
-  return parseJsonObject(call.input ?? call.args ?? call.arguments);
+  return readToolArguments(call.input ?? call.args ?? call.arguments);
 }
 
 export async function guardCrewAIToolCall(
@@ -67,7 +67,7 @@ export function wrapCrewAIFunction<TResult, TContext = unknown>(
 ): CrewAIToolFunction<TResult, TContext> {
   return async (args, context) => await executeGuardedRuntimeToolCall(
     veto,
-    { name, arguments: parseJsonObject(args) },
+    { name, arguments: readToolArguments(args) },
     async (guardedArgs) => await fn(guardedArgs, context),
     options,
   );

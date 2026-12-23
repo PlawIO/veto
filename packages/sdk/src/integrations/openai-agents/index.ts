@@ -1,4 +1,5 @@
 import type { Veto } from '../../core/veto.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
   guardRuntimeToolCall,
   type RuntimeGuardDecision,
@@ -37,7 +38,9 @@ export interface OutputGuardrail<TContext = unknown, TAgent = unknown, TOutput =
   execute: (args: {
     context: TContext;
     agent: TAgent;
-    output: TOutput;
+    /** What the OpenAI Agents SDK for JavaScript calls the output. */
+    agentOutput?: TOutput;
+    output?: TOutput;
   }) => Promise<GuardrailFunctionOutput>;
 }
 
@@ -64,14 +67,34 @@ export interface ToolGuardrailFunctionOutput {
   behavior: ToolGuardrailBehavior;
 }
 
+/** What the OpenAI Agents SDK for JavaScript passes to a tool guardrail. */
+export interface OpenAIAgentsToolCallData {
+  toolCall: { name: string; arguments: string };
+}
+
+export interface OpenAIAgentsToolOutputData extends OpenAIAgentsToolCallData {
+  output: unknown;
+}
+
+/** What the OpenAI Agents SDK for JavaScript expects back. */
+export interface OpenAIAgentsToolGuardrailOutput {
+  behavior: { type: 'allow' } | { type: 'rejectContent'; message: string };
+}
+
 export interface ToolInputGuardrail {
+  type: 'tool_input';
   name: string;
+  /** The function the OpenAI Agents SDK for JavaScript calls. */
+  run: (data: OpenAIAgentsToolCallData) => Promise<OpenAIAgentsToolGuardrailOutput>;
   guardrailFunction: (data: ToolInputGuardrailData) => Promise<ToolGuardrailFunctionOutput>;
   execute: (data: ToolInputGuardrailData) => Promise<ToolGuardrailFunctionOutput>;
 }
 
 export interface ToolOutputGuardrail {
+  type: 'tool_output';
   name: string;
+  /** The function the OpenAI Agents SDK for JavaScript calls. */
+  run: (data: OpenAIAgentsToolOutputData) => Promise<OpenAIAgentsToolGuardrailOutput>;
   guardrailFunction: (data: ToolOutputGuardrailData) => Promise<ToolGuardrailFunctionOutput>;
   execute: (data: ToolOutputGuardrailData) => Promise<ToolGuardrailFunctionOutput>;
 }
@@ -88,32 +111,32 @@ function rejectToolGuardrail(reason: string): ToolGuardrailFunctionOutput {
   };
 }
 
-function parseToolArguments(rawArguments: unknown): Record<string, unknown> {
-  if (typeof rawArguments !== 'string' || rawArguments.length === 0) {
-    return {};
-  }
-
-  try {
-    const parsed = JSON.parse(rawArguments) as unknown;
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-    return { value: parsed };
-  } catch {
-    return {};
-  }
+function toOpenAIAgentsOutput({ behavior }: ToolGuardrailFunctionOutput): OpenAIAgentsToolGuardrailOutput {
+  return {
+    behavior: behavior.type === 'allow' ? behavior : { type: 'rejectContent', message: behavior.message },
+  };
 }
 
-function resolveToolName(context: ToolGuardrailContext | undefined): string {
-  const value = context?.tool_name ?? context?.toolName;
-  if (typeof value === 'string' && value.length > 0) {
-    return value;
-  }
-  return 'unknown_tool';
+interface OpenAIAgentsToolCall {
+  toolName: string;
+  args: Record<string, unknown>;
 }
 
-function resolveToolArguments(context: ToolGuardrailContext | undefined): unknown {
-  return context?.tool_arguments ?? context?.toolArguments;
+function readToolCall(input: OpenAIAgentsToolGuardInput): OpenAIAgentsToolCall {
+  const { toolCall } = input as Partial<OpenAIAgentsToolCallData>;
+  const context = 'context' in input ? input.context : input as ToolGuardrailContext;
+  const toolName = toolCall?.name ?? context?.tool_name ?? context?.toolName;
+  if (typeof toolName !== 'string' || toolName.length === 0) {
+    throw new Error(
+      'Veto can\'t tell which tool this call is for, so it can\'t check it. '
+      + 'Pass what the OpenAI Agents SDK gives your guardrail, or { toolName, toolArguments }.'
+    );
+  }
+
+  return {
+    toolName,
+    args: readToolArguments(toolCall?.arguments ?? context?.tool_arguments ?? context?.toolArguments),
+  };
 }
 
 /**
@@ -134,7 +157,7 @@ export function createVetoInputGuardrail<
   const guardrailFunction: InputGuardrail<TContext, TAgent, TResponseInputItem>['guardrailFunction'] =
     async (_ctx, _agent, input) => {
       const result = await veto.guard('agent_input', { input });
-      if (result.decision === 'deny' && result.shadow !== true) {
+      if (result.decision !== 'allow' && result.shadow !== true) {
         return {
           tripwireTriggered: true,
           outputInfo: {
@@ -157,6 +180,9 @@ export function createVetoInputGuardrail<
 
 /**
  * Create an OpenAI Agents-compatible output guardrail backed by `veto.validateOutput()`.
+ *
+ * An output guardrail can stop an answer but can't change it, so an answer that a
+ * rule would redact is stopped too.
  */
 export function createVetoOutputGuardrail<
   TContext = unknown,
@@ -168,12 +194,12 @@ export function createVetoOutputGuardrail<
 ): OutputGuardrail<TContext, TAgent, TOutput> {
   const guardrailFunction: OutputGuardrail<TContext, TAgent, TOutput>['guardrailFunction'] =
     async (_ctx, _agent, output) => {
-      const result = veto.validateOutput('agent_output', String(output));
-      if (result.decision === 'block') {
+      const result = veto.validateOutput('agent_output', output);
+      if (result.decision === 'block' || result.redactions > 0) {
         return {
           tripwireTriggered: true,
           outputInfo: {
-            reason: result.reason,
+            reason: result.reason ?? 'The answer contains text that a rule redacts.',
             matched_rules: result.matchedRuleIds,
           },
         };
@@ -187,12 +213,28 @@ export function createVetoOutputGuardrail<
   return {
     name: name ?? 'VetoOutputGuardrail',
     guardrailFunction,
-    execute: async ({ context, agent, output }) => guardrailFunction(context, agent, output),
+    execute: async ({ context, agent, agentOutput, output }) => (
+      guardrailFunction(context, agent, (agentOutput ?? output) as TOutput)
+    ),
   };
 }
 
 /**
  * Create OpenAI Agents-compatible tool input/output guardrails backed by Veto.
+ *
+ * @example
+ * ```ts
+ * const [inputGuardrail, outputGuardrail] = createVetoToolGuardrails(veto);
+ *
+ * const transfer = tool({
+ *   name: 'transfer_funds',
+ *   description: 'Send money',
+ *   parameters: z.object({ amount: z.number() }),
+ *   execute: sendMoney,
+ *   inputGuardrails: [inputGuardrail],
+ *   outputGuardrails: [outputGuardrail],
+ * });
+ * ```
  */
 export function createVetoToolGuardrails(
   veto: Veto,
@@ -201,9 +243,8 @@ export function createVetoToolGuardrails(
   const inputName = name ? `${name}Input` : 'VetoToolInputGuardrail';
   const outputName = name ? `${name}Output` : 'VetoToolOutputGuardrail';
 
-  const inputGuardrailFunction: ToolInputGuardrail['guardrailFunction'] = async (data) => {
-    const toolName = resolveToolName(data.context);
-    const args = parseToolArguments(resolveToolArguments(data.context));
+  const checkInput = async (data: OpenAIAgentsToolGuardInput): Promise<ToolGuardrailFunctionOutput> => {
+    const { toolName, args } = readToolCall(data);
     const result = await veto.guard(toolName, args);
 
     if (result.decision !== 'allow' && result.shadow !== true) {
@@ -213,12 +254,21 @@ export function createVetoToolGuardrails(
     return allowToolGuardrail();
   };
 
-  const outputGuardrailFunction: ToolOutputGuardrail['guardrailFunction'] = async (data) => {
-    const toolName = resolveToolName(data.context);
-    const result = veto.validateOutput(toolName, String(data.output));
+  const checkOutput = async (
+    data: ToolOutputGuardrailData | OpenAIAgentsToolOutputData,
+  ): Promise<ToolGuardrailFunctionOutput> => {
+    const { toolName } = readToolCall(data);
+    const result = veto.validateOutput(toolName, data.output);
 
     if (result.decision === 'block') {
       return rejectToolGuardrail(result.reason ?? 'Policy violation');
+    }
+
+    // A guardrail can't edit an output, but the message of a rejection replaces it.
+    if (result.redactions > 0) {
+      return rejectToolGuardrail(
+        typeof result.output === 'string' ? result.output : JSON.stringify(result.output)
+      );
     }
 
     return allowToolGuardrail();
@@ -226,19 +276,26 @@ export function createVetoToolGuardrails(
 
   return [
     {
+      type: 'tool_input',
       name: inputName,
-      guardrailFunction: inputGuardrailFunction,
-      execute: inputGuardrailFunction,
+      run: async (data) => toOpenAIAgentsOutput(await checkInput(data)),
+      guardrailFunction: checkInput,
+      execute: checkInput,
     },
     {
+      type: 'tool_output',
       name: outputName,
-      guardrailFunction: outputGuardrailFunction,
-      execute: outputGuardrailFunction,
+      run: async (data) => toOpenAIAgentsOutput(await checkOutput(data)),
+      guardrailFunction: checkOutput,
+      execute: checkOutput,
     },
   ];
 }
 
-export type OpenAIAgentsToolGuardInput = ToolGuardrailContext | ToolInputGuardrailData;
+export type OpenAIAgentsToolGuardInput =
+  | ToolGuardrailContext
+  | ToolInputGuardrailData
+  | OpenAIAgentsToolCallData;
 export type { RuntimeGuardDecision, RuntimeGuardOptions } from '../shared.js';
 
 export async function guardOpenAIAgentsToolCall(
@@ -246,9 +303,7 @@ export async function guardOpenAIAgentsToolCall(
   input: OpenAIAgentsToolGuardInput,
   options?: RuntimeGuardOptions,
 ): Promise<RuntimeGuardDecision> {
-  const context = 'context' in input ? input.context : input;
-  const toolName = resolveToolName(context);
-  const args = parseToolArguments(resolveToolArguments(context));
+  const { toolName, args } = readToolCall(input);
   return await guardRuntimeToolCall(veto, {
     name: toolName,
     arguments: args,

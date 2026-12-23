@@ -172,26 +172,38 @@ importers:
   packages/sdk:
     dependencies:
       '@anthropic-ai/sdk':
-        specifier: ^0.20.0
-        version: 0.20.9
+        specifier: '>=0.20.0'
+        version: 0.87.0(zod@3.25.76)
       '@google/genai':
-        specifier: ^1.34.0
+        specifier: '>=1.34.0'
         version: 1.49.0(@modelcontextprotocol/sdk@1.29.0(@cfworker/json-schema@4.1.1)(zod@3.25.76))
       '@langchain/core':
         specifier: 0.3.80
         version: 0.3.80(@opentelemetry/api@1.9.1)(openai@4.104.0(ws@8.20.0)(zod@3.25.76))
       '@opentui/core':
-        specifier: ^0.1.0
+        specifier: '>=0.1.0'
         version: 0.1.97(stage-js@1.0.2)(typescript@5.9.3)(web-tree-sitter@0.25.10)
       ai:
         specifier: '>=3.0.0'
         version: 6.0.156(zod@3.25.76)
+      ajv:
+        specifier: ^8.18.0
+        version: 8.18.0
+      picocolors:
+        specifier: ^1.1.1
+        version: 1.1.1
       react:
-        specifier: ^18.0.0
+        specifier: '>=18.0.0'
         version: 18.3.1
       redis:
-        specifier: ^4.0.0
+        specifier: '>=4.0.0'
         version: 4.7.1
+      veto-receipt-protocol:
+        specifier: workspace:*
+        version: link:../receipt-protocol
+      yaml:
+        specifier: 2.8.3
+        version: 2.8.3
     devDependencies:
       '@opentelemetry/api':
         specifier: ^1.9.1
@@ -205,33 +217,21 @@ importers:
       '@vitest/coverage-v8':
         specifier: ^4.0.16
         version: 4.1.4(vitest@4.1.4)
-      ajv:
-        specifier: ^8.18.0
-        version: 8.18.0
       ink:
         specifier: ^5.0.0
         version: 5.2.1(@types/react@18.3.28)(react@18.3.1)
       openai:
         specifier: ^4.77.0
         version: 4.104.0(ws@8.20.0)(zod@3.25.76)
-      picocolors:
-        specifier: ^1.1.1
-        version: 1.1.1
       tsx:
         specifier: ^4.7.0
         version: 4.21.0
       typescript:
         specifier: ^5.3.0
         version: 5.9.3
-      veto-receipt-protocol:
-        specifier: workspace:*
-        version: link:../receipt-protocol
       vitest:
         specifier: ^4.0.16
         version: 4.1.4(@opentelemetry/api@1.9.1)(@types/node@20.19.39)(@vitest/coverage-v8@4.1.4)(vite@7.3.2(@types/node@20.19.39)(jiti@2.6.1)(tsx@4.21.0)(yaml@2.8.3))
-      yaml:
-        specifier: 2.8.3
-        version: 2.8.3
       zod:
         specifier: ^3.22.0
         version: 3.25.76
@@ -309,9 +309,6 @@ packages:
   '@alcalzone/ansi-tokenize@0.1.3':
     resolution: {integrity: sha512-3yWxPTq3UQ/FY9p1ErPxIyfT64elWaMvM9lIHnaqpyft63tkxodF5aUElYHrdisWve5cETkh1+KBw1yJuW0aRw==}
     engines: {node: '>=14.13.1'}
-
-  '@anthropic-ai/sdk@0.20.9':
-    resolution: {integrity: sha512-Lq74+DhiEQO6F9/gdVOLmHx57pX45ebK2Q/zH14xYe1157a7QeUVknRqIp0Jz5gQI01o7NKbuv9Dag2uQsLjDg==}
 
   '@anthropic-ai/sdk@0.73.0':
     resolution: {integrity: sha512-URURVzhxXGJDGUGFunIOtBlSl7KWvZiAAKY/ttTkZAkXT9bTPqdk2eK0b8qqSxXpikh3QKPnPYpiyX98zf5ebw==}
@@ -5196,24 +5193,17 @@ snapshots:
       ansi-styles: 6.2.3
       is-fullwidth-code-point: 4.0.0
 
-  '@anthropic-ai/sdk@0.20.9':
-    dependencies:
-      '@types/node': 18.19.130
-      '@types/node-fetch': 2.6.13
-      abort-controller: 3.0.0
-      agentkeepalive: 4.6.0
-      form-data-encoder: 1.7.2
-      formdata-node: 4.4.1
-      node-fetch: 2.7.0
-      web-streams-polyfill: 3.3.3
-    transitivePeerDependencies:
-      - encoding
-
   '@anthropic-ai/sdk@0.73.0(zod@4.3.6)':
     dependencies:
       json-schema-to-ts: 3.1.1
     optionalDependencies:
       zod: 4.3.6
+
+  '@anthropic-ai/sdk@0.87.0(zod@3.25.76)':
+    dependencies:
+      json-schema-to-ts: 3.1.1
+    optionalDependencies:
+      zod: 3.25.76
 
   '@anthropic-ai/sdk@0.87.0(zod@4.3.6)':
     dependencies:

@@ -252,7 +252,8 @@ describe('ExpressionValidator', () => {
       validator.addRules([rule]);
 
       const result = await validator.validate(createContext({ arguments: { to: 'aaaaaa' } }));
-      expect(result.decision).toBe('allow');
+      expect(result.decision).toBe('deny');
+      expect(result.reason).toMatch(/"redos".*could take too long/);
     });
 
     it('should reject regex patterns exceeding 256 chars in matches', async () => {
@@ -276,7 +277,8 @@ describe('ExpressionValidator', () => {
       validator.addRules([rule]);
 
       const result = await validator.validate(createContext({ arguments: { to: 'a'.repeat(257) } }));
-      expect(result.decision).toBe('allow');
+      expect(result.decision).toBe('deny');
+      expect(result.reason).toMatch(/"long-regex".*could take too long/);
     });
 
     it('should evaluate in condition', async () => {

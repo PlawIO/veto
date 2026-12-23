@@ -13,8 +13,18 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from veto import Veto
+
 MODULE_PATH = "veto.integrations.openai_agents.integration"
 PACKAGE_PATH = "veto.integrations.openai_agents"
+
+APPROVAL_RULE = {
+    "id": "approve-transfers",
+    "name": "Approve transfers",
+    "action": "require_approval",
+    "tools": ["transfer_funds"],
+    "conditions": [{"field": "arguments.amount", "operator": "greater_than", "value": 1000}],
+}
 
 
 def _reset_openai_agents_integration_modules() -> None:
@@ -280,6 +290,84 @@ class TestOpenAIAgentsIntegration:
             "message": "Tool output contains PII",
         }
         veto.validate_output.assert_called_once_with("search_records", "john@example.com")
+
+    @pytest.mark.parametrize(
+        ("mode", "behavior"),
+        [("strict", "reject_content"), ("log", "allow"), ("shadow", "allow")],
+    )
+    async def test_tool_input_guardrail_stops_a_call_that_needs_approval(
+        self, monkeypatch: pytest.MonkeyPatch, mode: str, behavior: str
+    ) -> None:
+        _install_fake_openai_agents(monkeypatch)
+        integration = _load_openai_agents_integration()
+        veto = Veto.from_rules(rules=[APPROVAL_RULE], mode=mode, log_level="silent")
+
+        tool_input_guardrail, _ = integration.create_veto_tool_guardrails(veto)
+        result = await tool_input_guardrail.guardrail_function(
+            SimpleNamespace(
+                context=SimpleNamespace(tool_name="transfer_funds", tool_arguments='{"amount": 12000}')
+            )
+        )
+
+        assert result.behavior["type"] == behavior
+
+    async def test_tool_guardrail_refuses_a_call_without_a_tool_name(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_openai_agents(monkeypatch)
+        integration = _load_openai_agents_integration()
+
+        tool_input_guardrail, _ = integration.create_veto_tool_guardrails(_make_mock_veto())
+
+        with pytest.raises(ValueError, match="can't tell which tool"):
+            await tool_input_guardrail.guardrail_function(SimpleNamespace(context=None))
+
+    async def test_input_guardrail_trips_on_input_that_needs_approval(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_openai_agents(monkeypatch)
+        integration = _load_openai_agents_integration()
+        veto = _make_mock_veto(guard_decision="require_approval", guard_reason="Names a customer")
+
+        guardrail = integration.create_veto_input_guardrail(veto)
+        result = await guardrail.guardrail_function(None, None, "Pay Ada")
+
+        assert result.tripwire_triggered is True
+        assert result.output_info == {"reason": "Approval required: Names a customer"}
+
+    async def test_guardrails_apply_a_rule_that_redacts(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_openai_agents(monkeypatch)
+        integration = _load_openai_agents_integration()
+        veto = Veto.from_rules(
+            rules=[],
+            output_rules=[
+                {
+                    "id": "hide-email",
+                    "name": "Hide email",
+                    "action": "redact",
+                    "tools": ["search_records", "agent_output"],
+                    "output_conditions": [
+                        {"field": "output", "operator": "matches", "value": r"\S+@example\.com"}
+                    ],
+                }
+            ],
+            log_level="silent",
+        )
+
+        _, tool_output_guardrail = integration.create_veto_tool_guardrails(veto)
+        of_tool = await tool_output_guardrail.guardrail_function(
+            SimpleNamespace(context=SimpleNamespace(tool_name="search_records"), output="Ada: ada@example.com")
+        )
+        of_agent = await integration.create_veto_output_guardrail(veto).guardrail_function(
+            None, None, "Write to ada@example.com"
+        )
+
+        assert of_tool.behavior["type"] == "reject_content"
+        assert of_tool.behavior["message"].startswith("Ada: ")
+        assert "ada@example.com" not in of_tool.behavior["message"]
+        assert of_agent.tripwire_triggered is True
 
     def test_graceful_import_error_when_openai_agents_missing(
         self, monkeypatch: pytest.MonkeyPatch

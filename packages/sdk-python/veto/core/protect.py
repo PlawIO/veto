@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Literal, Optional, Protocol, TypeVar, Union, cast, overload, runtime_checkable
 
-from veto.core.veto import Veto, VetoOptions
+from veto.core.tool_functions import get_tool_name
+from veto.core.veto import EMPTY_API_KEY_PROBLEM, Veto, VetoOptions
+from veto.rules.policy_packs import load_policy_pack
+from veto.rules.rule_files import parse_rule_yaml
 from veto.types.config import LogLevel, StreamLogMode
 
 ProtectMode = Literal["strict", "log", "shadow"]
@@ -18,7 +22,7 @@ class ToolLike(Protocol):
     name: str
 
 
-T = TypeVar("T", bound=ToolLike)
+T = TypeVar("T")
 
 
 TOOL_PACK_HEURISTICS: list[dict[str, Any]] = [
@@ -134,6 +138,7 @@ TOOL_PACK_HEURISTICS: list[dict[str, Any]] = [
 ProtectInitSource = Literal[
     "rules",
     "api_key",
+    "empty_api_key",
     "endpoint",
     "config_dir",
     "local",
@@ -146,19 +151,6 @@ ProtectInitSource = Literal[
 
 _default_instance: Optional[tuple[Veto, ProtectInitSource, Path]] = None
 _instance_cache: dict[str, Veto] = {}
-
-
-def _load_pyyaml() -> Any:
-    try:
-        import yaml
-    except ModuleNotFoundError as exc:
-        raise ModuleNotFoundError(
-            "PyYAML is required for protect() policy packs and YAML projects. "
-            "Install it with `pip install 'veto[rules]'`, or use "
-            "`Veto.local(rules=[...])` for dependency-free local enforcement."
-        ) from exc
-
-    return yaml
 
 
 def _to_serializable(value: Any) -> Any:
@@ -186,8 +178,8 @@ def _stable_serialize(value: Any) -> str:
 
 
 def _to_tools_list(tools: Union[T, list[T]]) -> list[T]:
-    if isinstance(tools, list):
-        return tools
+    if isinstance(tools, (list, tuple)):
+        return list(tools)
     return [tools]
 
 
@@ -195,7 +187,7 @@ def _collect_heuristic_packs(tools: list[T]) -> list[str]:
     packs: set[str] = set()
 
     for tool in tools:
-        name = tool.name.lower()
+        name = (get_tool_name(tool) or "").lower()
 
         for heuristic in TOOL_PACK_HEURISTICS:
             patterns = heuristic["patterns"]
@@ -205,49 +197,9 @@ def _collect_heuristic_packs(tools: list[T]) -> list[str]:
     return sorted(packs)
 
 
-def _has_yaml_rule_file(path: Path) -> bool:
-    if not path.exists():
-        return False
-
-    return any(
-        child.is_file() and child.suffix.lower() in {".yaml", ".yml"}
-        or child.is_dir() and _has_yaml_rule_file(child)
-        for child in path.iterdir()
-    )
-
-
 def _has_local_policy_project() -> bool:
     veto_dir = Path.cwd() / "veto"
-    return (veto_dir / "veto.config.yaml").exists() or _has_yaml_rule_file(veto_dir / "rules")
-
-
-def _load_policy_pack(pack_name: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
-    normalized_pack = Veto._normalize_policy_pack_name(pack_name)
-    pack_path = Veto._resolve_policy_pack_path(normalized_pack)
-
-    yaml = _load_pyyaml()
-    with open(pack_path, "r", encoding="utf-8") as f:
-        parsed = yaml.safe_load(f)
-
-    if not isinstance(parsed, dict):
-        raise ValueError(f'Policy pack "{normalized_pack}" is not a YAML object')
-
-    rules_raw = parsed.get("rules")
-    output_rules_raw = parsed.get("output_rules")
-
-    rules = (
-        [dict(rule) for rule in rules_raw if isinstance(rule, dict)]
-        if isinstance(rules_raw, list)
-        else []
-    )
-
-    output_rules = (
-        [dict(rule) for rule in output_rules_raw if isinstance(rule, dict)]
-        if isinstance(output_rules_raw, list)
-        else []
-    )
-
-    return rules, output_rules, normalized_pack
+    return any(os.path.lexists(veto_dir / name) for name in ("veto.config.yaml", "rules"))
 
 
 def _load_inline_rules_from_packs(
@@ -258,10 +210,10 @@ def _load_inline_rules_from_packs(
     normalized_packs: list[str] = []
 
     for pack_name in pack_names:
-        rules, output_rules, normalized = _load_policy_pack(pack_name)
-        all_rules.extend(rules)
-        all_output_rules.extend(output_rules)
-        normalized_packs.append(normalized)
+        pack = load_policy_pack(pack_name, parse_rule_yaml)
+        all_rules.extend(pack.get("rules") or [])
+        all_output_rules.extend(pack.get("output_rules") or [])
+        normalized_packs.append(pack["extends"])
 
     return all_rules, all_output_rules, sorted(set(normalized_packs))
 
@@ -271,15 +223,15 @@ def _build_init_decision(
     options: dict[str, Any],
 ) -> tuple[ProtectInitSource, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     rules = options.get("rules")
-    if isinstance(rules, list):
-        inline_rules = [dict(rule) for rule in rules if isinstance(rule, dict)]
-        return "rules", inline_rules, [], []
-
-    if options.get("api_key"):
-        return "api_key", [], [], []
+    if rules is not None:
+        return "rules", rules, [], []
 
     if options.get("endpoint"):
         return "endpoint", [], [], []
+
+    if "api_key" in options:
+        is_empty = not str(options["api_key"] or "").strip()
+        return "empty_api_key" if is_empty else "api_key", [], [], []
 
     if options.get("config_dir"):
         return "config_dir", [], [], []
@@ -425,7 +377,8 @@ def _emit_auto_applied_pack_message(
 
     print(f"[veto] Auto-applied policy packs: {', '.join(packs)}", file=sys.stderr)
     print(
-        f"[veto] {len(rules)} rules active for {len(tools)} tools. Run 'npx veto test' for details.",
+        f"[veto] {len(rules)} rules active for {len(tools)} tools. "
+        "Run 'npx --package veto-cli@latest veto test' for details.",
         file=sys.stderr,
     )
 
@@ -448,7 +401,21 @@ async def _initialize_veto(
         return cached, source, inline_rules, packs, True
 
     try:
-        if source in ("rules", "pack", "heuristic", "safe_defaults", "allow_all"):
+        if source == "empty_api_key":
+            instance = Veto._without_rules(
+                EMPTY_API_KEY_PROBLEM,
+                VetoOptions(
+                    mode=options.get("mode"),
+                    log_level=_resolve_protect_log_level(options),
+                    stream_mode=_resolve_protect_stream_mode(options),
+                    session_id=options.get("session_id"),
+                    agent_id=options.get("agent_id"),
+                    user_id=options.get("user_id"),
+                    role=options.get("role"),
+                    receipt_store=options.get("receipt_store"),
+                ),
+            )
+        elif source in ("rules", "pack", "heuristic", "safe_defaults", "allow_all"):
             instance = Veto.from_rules(
                 rules=inline_rules,
                 output_rules=inline_output_rules,
@@ -481,6 +448,8 @@ async def _initialize_veto(
                     receipt_store=options.get("receipt_store"),
                 )
             )
+        if options.get("safe_fallback") and instance.rules_load_error is not None:
+            raise RuntimeError(instance.rules_load_error)
     except Exception as init_error:
         # By default, fail LOUD — silently degrading a security tool to
         # allow-all on a config typo or transient network blip is the
@@ -514,7 +483,7 @@ async def protect(tools: T, **kwargs: Any) -> T:
     ...
 
 
-async def protect(tools: Union[T, list[T]], **kwargs: Any) -> Union[T, list[T]]:
+async def protect(tools: Any, **kwargs: Any) -> Any:
     """Wrap tools with Veto in one call.
 
     Supported kwargs mirror TypeScript ProtectOptions. `budget` and `costs`
@@ -526,8 +495,8 @@ async def protect(tools: Union[T, list[T]], **kwargs: Any) -> Union[T, list[T]]:
     if not kwargs and _default_instance is not None:
         default_instance, default_source, default_cwd = _default_instance
         if default_source == "local" and default_cwd == Path.cwd():
-            if isinstance(tools, list):
-                return default_instance.wrap(tools)
+            if isinstance(tools, (list, tuple)):
+                return default_instance.wrap(list(tools))
             return default_instance.wrap_tool(tools)
 
     normalized_options = dict(kwargs)
@@ -547,8 +516,8 @@ async def protect(tools: Union[T, list[T]], **kwargs: Any) -> Union[T, list[T]]:
     if not kwargs:
         _default_instance = (instance, source, Path.cwd())
 
-    if isinstance(tools, list):
-        return instance.wrap(tools)
+    if isinstance(tools, (list, tuple)):
+        return instance.wrap(tool_list)
 
     return instance.wrap_tool(tools)
 

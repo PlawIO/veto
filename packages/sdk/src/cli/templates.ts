@@ -7,7 +7,7 @@
 import { Document, Scalar, isMap, stringify as stringifyYaml } from 'yaml';
 
 export interface DefaultConfigTemplateOptions {
-  validationMode?: 'local' | 'api' | 'kernel' | 'custom';
+  validationMode?: 'local' | 'cloud' | 'api' | 'kernel' | 'custom';
   apiKey?: string;
 }
 
@@ -120,11 +120,12 @@ ${baseConfigYaml}
 
 # Validation mode notes:
 #   "local"  - Evaluate YAML rules locally (default, zero network calls)
-#   "api"    - Use Veto Cloud API or an external HTTP validation API
+#   "cloud"  - Use Veto Cloud
+#   "api"    - Use an external HTTP validation API
 #   "kernel" - Use local Ollama model
 #   "custom" - Use specified LLM provider
 
-# Cloud configuration defaults (for mode: "api")
+# Veto Cloud settings (for mode: "cloud")
 ${cloudConfigYaml}
 
 # Kernel configuration (for mode: "kernel")

@@ -116,7 +116,8 @@ extends: "@veto/does-not-exist"
     veto = await Veto.init(VetoOptions(config_dir=str(veto_dir), log_level="silent"))
     result = await veto.guard("run_shell", {"command": "rm -rf /tmp"})
 
-    assert result.decision == "allow"
+    assert result.decision == "deny"
+    assert "@veto/does-not-exist" in (result.reason or "")
 
 
 async def test_extends_crypto_trading_pack_matches_typescript_bundle(tmp_path: Path) -> None:

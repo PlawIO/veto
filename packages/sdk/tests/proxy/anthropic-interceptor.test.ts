@@ -175,16 +175,16 @@ describe('finalizeAnthropicToolUse', () => {
     expect(result.id).toBe('toolu_1');
   });
 
-  it('returns empty args for malformed JSON', () => {
+  it('returns malformed JSON as it is, for guard() to refuse', () => {
     const tc: AnthropicPendingToolUse = { index: 0, id: 'toolu_1', name: 'search_web', inputRaw: '{"unclosed' };
     const result = finalizeAnthropicToolUse(tc);
-    expect(result.arguments).toEqual({});
+    expect(result.arguments).toBe('{"unclosed');
   });
 
-  it('returns empty args for array JSON', () => {
+  it('returns array JSON as it is, for guard() to refuse', () => {
     const tc: AnthropicPendingToolUse = { index: 0, id: 'toolu_1', name: 'search_web', inputRaw: '[1,2,3]' };
     const result = finalizeAnthropicToolUse(tc);
-    expect(result.arguments).toEqual({});
+    expect(result.arguments).toEqual([1, 2, 3]);
   });
 
   it('returns empty args for empty string', () => {
@@ -206,13 +206,14 @@ describe('synthAnthropicBlockedEvent', () => {
     expect(output).toContain('event: content_block_start');
     expect(output).toContain('event: content_block_delta');
     expect(output).toContain('event: content_block_stop');
+    expect(output).toContain('event: message_delta');
     expect(output).toContain('event: message_stop');
   });
 
   it('emits valid JSON in each data line', () => {
     const output = synthAnthropicBlockedEvent('test');
     const dataLines = output.split('\n').filter((l) => l.startsWith('data: '));
-    expect(dataLines.length).toBe(4);
+    expect(dataLines.length).toBe(5);
     for (const line of dataLines) {
       const json = JSON.parse(line.slice(6)) as Record<string, unknown>;
       expect(json).toBeDefined();

@@ -8,14 +8,24 @@ import importlib
 import sys
 import types
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
 
+from veto import Veto
 from veto.core.interceptor import ToolCallDeniedError
 
 MODULE_PATH = "veto.integrations.pydanticai.integration"
 PACKAGE_PATH = "veto.integrations.pydanticai"
+
+APPROVAL_RULE = {
+    "id": "approve-transfers",
+    "name": "Approve transfers",
+    "action": "require_approval",
+    "tools": ["transfer_funds"],
+    "conditions": [{"field": "arguments.amount", "operator": "greater_than", "value": 1000}],
+}
 
 
 def _reset_pydanticai_integration_modules() -> None:
@@ -117,6 +127,26 @@ class TestPydanticAIIntegration:
             "transfer_funds",
             {"amount": 5000.0, "to_account": "ACC-001"},
         )
+
+    async def test_stops_a_call_that_needs_approval(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_pydanticai(monkeypatch)
+        integration = _load_pydanticai_integration()
+        sent: list[int] = []
+
+        async def transfer_funds(ctx: object, amount: int) -> None:
+            sent.append(amount)
+
+        def wrap(mode: str) -> Any:
+            veto = Veto.from_rules(rules=[APPROVAL_RULE], mode=mode, log_level="silent")
+            return integration.wrap_pydanticai_tool(veto, "transfer_funds", transfer_funds)
+
+        with pytest.raises(ToolCallDeniedError, match="Approval required"):
+            await wrap("strict")(object(), amount=12000)
+        assert sent == []
+
+        await wrap("log")(object(), amount=12000)
+        await wrap("shadow")(object(), amount=12000)
+        assert sent == [12000, 12000]
 
     async def test_shadow_denied_pydanticai_tool_call_does_not_raise(
         self, monkeypatch: pytest.MonkeyPatch

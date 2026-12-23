@@ -20,7 +20,7 @@ pnpm test
 veto/
 ├── packages/
 │   ├── sdk/           # TypeScript SDK (npm: veto-sdk)
-│   ├── sdk-python/    # Python SDK (pip: veto-sdk)
+│   ├── sdk-python/    # Python SDK (pip: veto)
 │   └── cli/           # CLI + TUI (npm: veto-cli)
 └── .changeset/        # Version management
 ```

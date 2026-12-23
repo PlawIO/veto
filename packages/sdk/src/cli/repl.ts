@@ -10,6 +10,7 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { describeLoadError } from '../rules/rule-problems.js';
 import type { Rule, RuleCondition } from '../rules/types.js';
 import type { ArgumentConstraint, LocalValidationResult } from '../deterministic/types.js';
 import type { DiscoveredTool } from './scan.js';
@@ -415,11 +416,26 @@ function describeRuleMatch(rule: Rule, args: Record<string, unknown>): string {
   return `${fieldPath} matched ${firstCondition.operator} ${JSON.stringify(firstCondition.value)}`;
 }
 
+function describeLoadProblems({ loadProblems }: ReplSessionContext): string[] {
+  return loadProblems.length === 0
+    ? []
+    : [
+      "Veto can't use these rules, so it refuses every tool call until this is fixed:",
+      ...loadProblems,
+      'After fixing it, run /clear to read the rule files again.',
+    ];
+}
+
 export async function evaluateToolCallHybrid(
   context: ReplSessionContext,
   toolName: string,
   args: Record<string, unknown>,
 ): Promise<HybridTestResult> {
+  const loadError = describeLoadError(context.loadProblems);
+  if (loadError) {
+    return { decision: 'deny', reason: loadError };
+  }
+
   const rules = getRulesForTool(context, toolName);
 
   if (rules.length === 0) {
@@ -536,6 +552,7 @@ function formatScanSummary(context: ReplSessionContext): string[] {
   lines.push(
     `Loaded ${context.allRules.length} rules from ${report.policy.rulesDirectory}. Found ${report.summary.total} tools in project.`
   );
+  lines.push(...describeLoadProblems(context));
 
   if (report.summary.total > 0) {
     lines.push(
@@ -645,6 +662,7 @@ function formatStartupBanner(version: string, context: ReplSessionContext): stri
   lines.push(...formatToolList(context));
   lines.push('');
   lines.push(`Rules loaded: ${context.allRules.length}`);
+  lines.push(...describeLoadProblems(context));
 
   const coverage = context.scanReport.summary;
   if (coverage.total > 0) {
@@ -808,6 +826,10 @@ function buildScenarioArgsForRule(rule: Rule): Record<string, unknown> {
 }
 
 async function runScenarioSuite(context: ReplSessionContext): Promise<ReplCommandResult> {
+  if (context.loadProblems.length > 0) {
+    return { ok: false, lines: describeLoadProblems(context) };
+  }
+
   const lines: string[] = [];
   const candidateRules = context.allRules.filter((rule) => rule.enabled !== false);
   const scenarios = candidateRules.slice(0, 20);

@@ -182,6 +182,8 @@ ANTHROPIC_BASE_URL=http://localhost:8080 python your_agent.py
 | `--config`     | `./veto`                 | Veto config directory                        |
 | `--max-buffer` | `1048576`                | Buffer limit per response in bytes           |
 
+In strict mode the proxy blocks what it can't check: an answer over `--max-buffer`, one that's cut off before its end, and a tool call whose arguments aren't valid JSON. It reads OpenAI's Chat Completions and Anthropic's Messages. A request with tools for any other endpoint, such as OpenAI's Responses API, gets a 400 that says so. In `log` and `shadow` mode all of these pass through with a warning.
+
 ## MCP commands
 
 Start an MCP gateway that enforces Veto policies on tool calls passing through MCP servers.

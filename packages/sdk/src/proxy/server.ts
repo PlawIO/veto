@@ -8,7 +8,7 @@
  *   1. Non-tool-call responses → passthrough chunks as they arrive
  *   2. Tool-call responses → buffer all chunks until stream signals completion
  *   3. Validate assembled tool call → allow (flush buffer) or block (synthetic error)
- *   4. Buffer overflow (> maxBufferBytes) → flush + passthrough, skip validation
+ *   4. Anything it can't check → block in strict mode, passthrough in log and shadow modes
  *
  * @module proxy/server
  */
@@ -19,9 +19,11 @@ import { URL } from 'node:url';
 import type { ProxyConfig } from './types.js';
 import {
   finalizeToolCall,
+  listToolCalls,
   mergeToolCallDeltas,
   parseSSELine,
   synthBlockedEvent,
+  type OpenAIMessage,
   type PendingToolCall,
 } from './interceptor.js';
 import {
@@ -32,6 +34,7 @@ import {
   type AnthropicPendingToolUse,
 } from './anthropic-interceptor.js';
 import { Veto } from '../core/veto.js';
+import { readToolArguments } from '../utils/tool-arguments.js';
 
 const MAX_REQUEST_BODY_BYTES = 10 * 1024 * 1024; // 10 MB
 
@@ -39,6 +42,65 @@ function resolveFormat(config: ProxyConfig): 'openai' | 'anthropic' {
   const fmt = config.format ?? 'auto';
   if (fmt === 'openai' || fmt === 'anthropic') return fmt;
   return config.target.includes('anthropic') ? 'anthropic' : 'openai';
+}
+
+interface ProxiedToolCall {
+  name: unknown;
+  arguments: Record<string, unknown>;
+}
+
+type StreamMode = 'passthrough' | 'buffer' | 'overflow' | 'blocked';
+
+/** Log and shadow modes pass on what the proxy can't check. */
+function onlyRecords(veto: Veto): boolean {
+  const { mode } = veto.getRuntimeInfo();
+  return mode === 'log' || mode === 'shadow';
+}
+
+/** Asks Veto about each call, and says why the first one it refuses can't run. */
+async function findRefusal(veto: Veto, calls: ProxiedToolCall[]): Promise<string | undefined> {
+  for (const { name, arguments: args } of calls) {
+    try {
+      const result = await veto.guard(name as string, args);
+      if (result.decision !== 'allow') {
+        return result.reason ?? `Tool call '${String(name)}' blocked`;
+      }
+    } catch (err) {
+      console.error('[veto intercept] Unexpected guard error:', err instanceof Error ? err.message : String(err));
+      return 'Tool call validation failed';
+    }
+  }
+  return undefined;
+}
+
+/** Says whether a request can get tool calls back. A stored prompt can bring its own tools. */
+function asksForTools(body: Record<string, unknown> | null): boolean {
+  if (!body) return false;
+  const { tools, functions, prompt } = body;
+  return [tools, functions].some((list) => Array.isArray(list) && list.length > 0)
+    || (typeof prompt === 'object' && prompt !== null && !Array.isArray(prompt));
+}
+
+/** Answers in the error format that both the OpenAI and the Anthropic packages show. */
+function refuseRequest(clientRes: http.ServerResponse, reason: string): void {
+  const body = JSON.stringify({
+    type: 'error',
+    error: { type: 'invalid_request_error', message: `[BLOCKED by veto] ${reason}` },
+  });
+  clientRes.writeHead(400, {
+    'content-type': 'application/json',
+    'content-length': Buffer.byteLength(body),
+  });
+  clientRes.end(body);
+}
+
+/** Returns the provider's headers for a body that may not have its original length. */
+function headersFor(upstream: http.IncomingMessage, bodyLength?: number): http.OutgoingHttpHeaders {
+  const headers: http.OutgoingHttpHeaders = { ...upstream.headers };
+  delete headers['transfer-encoding'];
+  delete headers['content-length'];
+  if (bodyLength !== undefined) headers['content-length'] = bodyLength;
+  return headers;
 }
 
 /**
@@ -66,6 +128,7 @@ async function handleRequest(
   };
   // Remove transfer-encoding since we may buffer the body
   delete headers['content-length'];
+  if (isInterceptTarget) headers['accept-encoding'] = 'identity';
 
   // Collect request body with size limit
   const bodyChunks: Buffer[] = [];
@@ -89,15 +152,22 @@ async function handleRequest(
   const body = Buffer.concat(bodyChunks);
 
   let parsedBody: Record<string, unknown> | null = null;
-  if (isInterceptTarget) {
-    try {
-      parsedBody = JSON.parse(body.toString('utf-8')) as Record<string, unknown>;
-    } catch {
-      // Not valid JSON — treat as non-streaming passthrough
-    }
+  try {
+    parsedBody = JSON.parse(body.toString('utf-8')) as Record<string, unknown>;
+  } catch {
+    // Not valid JSON — treat as non-streaming passthrough
   }
 
-  const isStream = parsedBody?.['stream'] === true;
+  if (!isInterceptTarget && asksForTools(parsedBody)) {
+    const path = reqUrl.split('?')[0];
+    const checked = format === 'anthropic' ? '/v1/messages' : '/chat/completions';
+    const problem = `veto intercept can't check tool calls from ${path}, only from ${checked}.`;
+    if (!onlyRecords(veto)) {
+      refuseRequest(clientRes, problem);
+      return;
+    }
+    console.warn(`[veto intercept] ${problem}`);
+  }
 
   const upstreamOptions: https.RequestOptions = {
     hostname: target.hostname,
@@ -114,7 +184,20 @@ async function handleRequest(
 
   await new Promise<void>((resolve, reject) => {
     const upstreamReq = upstreamLib.request(upstreamOptions, (upstreamRes) => {
-      if (!isInterceptTarget) {
+      const encoding = upstreamRes.headers['content-encoding'] ?? 'identity';
+      const isReadable = encoding === 'identity';
+      if (isInterceptTarget && !isReadable) {
+        const problem = `veto intercept can't check this answer, because the provider compressed it (${encoding}).`;
+        if (!onlyRecords(veto)) {
+          upstreamRes.resume();
+          refuseRequest(clientRes, problem);
+          resolve();
+          return;
+        }
+        console.warn(`[veto intercept] ${problem}`);
+      }
+
+      if (!isInterceptTarget || !isReadable) {
         clientRes.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
         upstreamRes.pipe(clientRes);
         upstreamRes.on('end', resolve);
@@ -122,20 +205,15 @@ async function handleRequest(
         return;
       }
 
-      if (format === 'anthropic') {
-        if (isStream) {
-          clientRes.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
-          interceptAnthropicSSEStream(upstreamRes, clientRes, config, veto).then(resolve).catch(reject);
-        } else {
-          interceptAnthropicNonStreamResponse(upstreamRes, clientRes, veto).then(resolve).catch(reject);
-        }
+      const isStream = parsedBody?.['stream'] === true
+        || (upstreamRes.headers['content-type'] ?? '').includes('text/event-stream');
+      if (isStream) {
+        clientRes.writeHead(upstreamRes.statusCode ?? 200, headersFor(upstreamRes));
+        const intercept = format === 'anthropic' ? interceptAnthropicSSEStream : interceptSSEStream;
+        intercept(upstreamRes, clientRes, config, veto).then(resolve).catch(reject);
       } else {
-        if (isStream) {
-          clientRes.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
-          interceptSSEStream(upstreamRes, clientRes, config, veto).then(resolve).catch(reject);
-        } else {
-          interceptNonStreamResponse(upstreamRes, clientRes, veto).then(resolve).catch(reject);
-        }
+        const intercept = format === 'anthropic' ? interceptAnthropicNonStreamResponse : interceptNonStreamResponse;
+        intercept(upstreamRes, clientRes, veto).then(resolve).catch(reject);
       }
     });
 
@@ -153,6 +231,34 @@ async function handleRequest(
   });
 }
 
+/** Reads a whole answer, and passes it on when it isn't JSON and so holds no tool calls. */
+async function readJsonResponse(
+  upstream: http.IncomingMessage,
+  clientRes: http.ServerResponse,
+): Promise<{ raw: Buffer; parsed: Record<string, unknown> } | undefined> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of upstream) {
+    chunks.push(chunk as Buffer);
+  }
+  const raw = Buffer.concat(chunks);
+  try {
+    return { raw, parsed: JSON.parse(raw.toString('utf-8')) as Record<string, unknown> };
+  } catch {
+    sendResponse(upstream, clientRes, raw);
+    return undefined;
+  }
+}
+
+function sendResponse(
+  upstream: http.IncomingMessage,
+  clientRes: http.ServerResponse,
+  body: Buffer,
+  statusCode = upstream.statusCode ?? 200,
+): void {
+  clientRes.writeHead(statusCode, headersFor(upstream, body.length));
+  clientRes.end(body);
+}
+
 /**
  * Intercept a non-streaming chat completion response.
  * Buffer the full response, extract tool calls, validate, then forward or block.
@@ -162,83 +268,111 @@ async function interceptNonStreamResponse(
   clientRes: http.ServerResponse,
   veto: Veto,
 ): Promise<void> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of upstream) {
-    chunks.push(chunk as Buffer);
-  }
-  const responseBody = Buffer.concat(chunks).toString('utf-8');
+  const response = await readJsonResponse(upstream, clientRes);
+  if (!response) return;
 
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(responseBody) as Record<string, unknown>;
-  } catch {
-    // Not JSON — forward as-is
-    clientRes.writeHead(upstream.statusCode ?? 200, upstream.headers);
-    clientRes.end(responseBody);
+  const { raw, parsed } = response;
+  const choices = Array.isArray(parsed['choices']) ? parsed['choices'] : [];
+  const calls = choices.flatMap((choice: { message?: OpenAIMessage } | null) => (
+    listToolCalls(choice?.message).map(({ name, input, isCustom }) => ({
+      name,
+      arguments: isCustom ? { input } : readToolArguments(input),
+    }))
+  ));
+
+  const refusal = await findRefusal(veto, calls);
+  if (refusal === undefined) {
+    sendResponse(upstream, clientRes, raw);
     return;
   }
 
-  const choices = Array.isArray(parsed['choices']) ? parsed['choices'] : [];
-  let blocked = false;
-  let blockReason = 'Tool call blocked by veto policy';
+  const blockedResponse = {
+    ...parsed,
+    choices: [
+      {
+        index: 0,
+        message: { role: 'assistant', content: `[BLOCKED by veto] ${refusal}` },
+        finish_reason: 'stop',
+      },
+    ],
+  };
+  sendResponse(upstream, clientRes, Buffer.from(JSON.stringify(blockedResponse)), 200);
+}
 
-  for (const choice of choices) {
-    if (typeof choice !== 'object' || choice === null) continue;
-    const c = choice as Record<string, unknown>;
-    const message = c['message'] as Record<string, unknown> | undefined;
-    if (!message || !Array.isArray(message['tool_calls'])) continue;
-
-    for (const tc of message['tool_calls'] as Record<string, unknown>[]) {
-      const fn = tc['function'] as Record<string, unknown> | undefined;
-      if (!fn || typeof fn['name'] !== 'string') continue;
-
-      let args: Record<string, unknown> = {};
-      if (typeof fn['arguments'] === 'string') {
-        try {
-          const p = JSON.parse(fn['arguments'] as string);
-          if (p && typeof p === 'object' && !Array.isArray(p)) args = p as Record<string, unknown>;
-        } catch {
-           
-          console.warn(`[veto intercept] Malformed tool arguments for '${fn['name']}', validating with empty args`);
-        }
-      }
-
-      try {
-        const result = await veto.guard(fn['name'] as string, args);
-        if (result.decision !== 'allow') {
-          blocked = true;
-          blockReason = result.reason ?? `Tool call '${fn['name']}' blocked`;
-          break;
-        }
-      } catch (err) {
-        console.error('[veto intercept] Unexpected guard error:', err instanceof Error ? err.message : String(err));
-        blocked = true;
-        blockReason = 'Tool call validation failed';
-        break;
-      }
+/** Calls `onLine` with each line of an SSE stream, in order. */
+async function readLines(
+  upstream: http.IncomingMessage,
+  onLine: (line: string) => Promise<void>,
+): Promise<void> {
+  upstream.setEncoding('utf-8');
+  let partial = '';
+  for await (const chunk of upstream) {
+    const lines = (partial + String(chunk)).split('\n');
+    partial = lines.pop() ?? '';
+    for (const line of lines) {
+      await onLine(line.replace(/\r$/, ''));
     }
-    if (blocked) break;
+  }
+  if (partial !== '') await onLine(partial.replace(/\r$/, ''));
+}
+
+/** Holds back the part of a stream that has tool calls until Veto has checked them. */
+class HeldStream {
+  mode = 'passthrough' as StreamMode;
+  private held: string[] = [];
+  private heldBytes = 0;
+
+  constructor(
+    private readonly clientRes: http.ServerResponse,
+    private readonly config: ProxyConfig,
+    private readonly veto: Veto,
+    private readonly describeBlock: (reason: string) => string,
+  ) {}
+
+  send(text: string): void {
+    this.clientRes.write(text);
   }
 
-  if (blocked) {
-    const blockedResponse = {
-      ...parsed,
-      choices: [
-        {
-          index: 0,
-          message: { role: 'assistant', content: `[BLOCKED by veto] ${blockReason}` },
-          finish_reason: 'stop',
-        },
-      ],
-    };
-    const body = JSON.stringify(blockedResponse);
-    const headers = { ...upstream.headers };
-    headers['content-length'] = Buffer.byteLength(body).toString();
-    clientRes.writeHead(200, headers);
-    clientRes.end(body);
-  } else {
-    clientRes.writeHead(upstream.statusCode ?? 200, upstream.headers);
-    clientRes.end(responseBody);
+  /** Keeps text back, or returns false when the limit is reached and nothing more is held. */
+  hold(text: string): boolean {
+    this.mode = 'buffer';
+    this.held.push(text);
+    this.heldBytes += Buffer.byteLength(text, 'utf-8');
+    if (this.heldBytes <= this.config.maxBufferBytes) return true;
+
+    const problem = `veto intercept can't check this answer, because it's over the limit of ${this.config.maxBufferBytes} bytes.`;
+    console.warn(`[veto intercept] ${problem}`);
+    if (onlyRecords(this.veto)) {
+      this.release();
+      this.mode = 'overflow';
+    } else {
+      this.block(`${problem} Raise it with --max-buffer.`);
+    }
+    return false;
+  }
+
+  /** Checks the calls that are held back, and returns whether they were let through. */
+  async settle(calls: ProxiedToolCall[]): Promise<boolean> {
+    const refusal = await findRefusal(this.veto, calls);
+    if (refusal === undefined) {
+      this.release();
+      this.mode = 'passthrough';
+      return true;
+    }
+    this.block(refusal);
+    return false;
+  }
+
+  private release(): void {
+    for (const text of this.held) this.send(text);
+    this.held = [];
+    this.heldBytes = 0;
+  }
+
+  private block(reason: string): void {
+    this.held = [];
+    this.send(this.describeBlock(reason));
+    this.mode = 'blocked';
   }
 }
 
@@ -252,131 +386,35 @@ async function interceptSSEStream(
   config: ProxyConfig,
   veto: Veto,
 ): Promise<void> {
-  const maxBufferBytes = config.maxBufferBytes;
-
-  // Decoder for SSE text
-  let partial = '';
   const pendingToolCalls = new Map<number, PendingToolCall>();
-  let bufferedLines: string[] = [];
-  let bufferedBytes = 0;
-  let mode: 'passthrough' | 'buffer' | 'overflow' | 'blocked' = 'passthrough';
-  let bufferOverflowed = false;
+  const stream = new HeldStream(clientRes, config, veto, (reason) => synthBlockedEvent(reason));
 
-  const flushBuffer = () => {
-    for (const line of bufferedLines) {
-      clientRes.write(line + '\n');
-    }
-    bufferedLines = [];
-    bufferedBytes = 0;
+  const settle = async (): Promise<boolean> => {
+    const calls = [...pendingToolCalls.values()].map(finalizeToolCall);
+    pendingToolCalls.clear();
+    return stream.settle(calls);
   };
 
-  for await (const rawChunk of upstream) {
-    const chunk = (rawChunk as Buffer).toString('utf-8');
-    partial += chunk;
+  await readLines(upstream, async (line) => {
+    if (stream.mode === 'blocked') return;
 
-    // SSE lines are separated by \n (or \r\n)
-    const lines = partial.split('\n');
-    partial = lines.pop() ?? '';
-
-    for (const rawLine of lines) {
-      const line = rawLine.replace(/\r$/, '');
-      const parsed = parseSSELine(line);
-
-      if (mode === 'blocked') {
-        continue;
-      }
-
-      if (parsed.done) {
-        if (mode === 'buffer') {
-          // Stream ended during buffering without finishing tool calls — flush
-          flushBuffer();
-        }
-        clientRes.write('data: [DONE]\n\n');
-        continue;
-      }
-
-      if (mode === 'overflow') {
-        // Buffer overflowed — just passthrough
-        clientRes.write(line + '\n');
-        continue;
-      }
-
-      if (mode === 'passthrough') {
-        if (parsed.hasToolCalls) {
-          // Switch to buffer mode
-          mode = 'buffer';
-        } else {
-          clientRes.write(line + '\n');
-          continue;
-        }
-      }
-
-      // Buffer mode: accumulate
-      if (parsed.data) {
-        mergeToolCallDeltas(pendingToolCalls, parsed.data);
-      }
-
-      const lineBytes = Buffer.byteLength(line, 'utf-8');
-      bufferedBytes += lineBytes;
-      bufferedLines.push(line);
-
-      if (bufferedBytes > maxBufferBytes) {
-        // Overflow: flush everything and passthrough rest
-        bufferOverflowed = true;
-        mode = 'overflow';
-        flushBuffer();
-         
-        console.warn('[veto intercept] Buffer limit exceeded — flushing without validation');
-        continue;
-      }
-
-      if (parsed.finishReasonToolCalls) {
-        // Validate assembled tool calls
-        let blocked = false;
-        let blockReason = 'Tool call blocked by veto policy';
-
-        for (const [, tc] of pendingToolCalls) {
-          const finalized = finalizeToolCall(tc);
-          try {
-            const result = await veto.guard(finalized.name, finalized.arguments);
-            if (result.decision !== 'allow') {
-              blocked = true;
-              blockReason = result.reason ?? `Tool call '${finalized.name}' blocked`;
-              break;
-            }
-          } catch (err) {
-            console.error('[veto intercept] Unexpected guard error:', err instanceof Error ? err.message : String(err));
-            blocked = true;
-            blockReason = 'Tool call validation failed';
-            break;
-          }
-        }
-
-        if (blocked) {
-          // Clear buffered chunks — send synthetic block event
-          bufferedLines = [];
-          clientRes.write(synthBlockedEvent(blockReason));
-          mode = 'blocked';
-        } else {
-          flushBuffer();
-          mode = 'passthrough';
-        }
-
-        pendingToolCalls.clear();
-      }
+    const parsed = parseSSELine(line);
+    if (parsed.done) {
+      // Some providers end a tool call without finish_reason "tool_calls"
+      if (stream.mode !== 'buffer' || await settle()) stream.send('data: [DONE]\n\n');
+      return;
     }
-  }
 
-  // Flush any remaining partial line (shouldn't happen with well-formed SSE)
-  if (partial.trim() && mode !== 'blocked') {
-    clientRes.write(partial + '\n');
-  }
+    if (stream.mode === 'overflow' || (stream.mode === 'passthrough' && !parsed.hasToolCalls)) {
+      stream.send(line + '\n');
+      return;
+    }
 
-  if (mode === 'buffer' && !bufferOverflowed) {
-    // Stream ended mid-buffer (connection closed?) — flush what we have
-    flushBuffer();
-  }
+    if (parsed.data) mergeToolCallDeltas(pendingToolCalls, parsed.data);
+    if (stream.hold(line + '\n') && parsed.finishReasonToolCalls) await settle();
+  });
 
+  if (stream.mode === 'buffer') await settle();
   clientRes.end();
 }
 
@@ -389,66 +427,27 @@ async function interceptAnthropicNonStreamResponse(
   clientRes: http.ServerResponse,
   veto: Veto,
 ): Promise<void> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of upstream) {
-    chunks.push(chunk as Buffer);
-  }
-  const responseBody = Buffer.concat(chunks).toString('utf-8');
+  const response = await readJsonResponse(upstream, clientRes);
+  if (!response) return;
 
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(responseBody) as Record<string, unknown>;
-  } catch {
-    clientRes.writeHead(upstream.statusCode ?? 200, upstream.headers);
-    clientRes.end(responseBody);
+  const { raw, parsed } = response;
+  const content = Array.isArray(parsed['content']) ? parsed['content'] as Array<Record<string, unknown> | null> : [];
+  const calls = content
+    .filter((block) => block?.['type'] === 'tool_use')
+    .map((block) => ({ name: block?.['name'], arguments: readToolArguments(block?.['input']) }));
+
+  const refusal = await findRefusal(veto, calls);
+  if (refusal === undefined) {
+    sendResponse(upstream, clientRes, raw);
     return;
   }
 
-  const content = Array.isArray(parsed['content']) ? parsed['content'] : [];
-  let blocked = false;
-  let blockReason = 'Tool call blocked by veto policy';
-
-  for (const block of content) {
-    if (typeof block !== 'object' || block === null) continue;
-    const b = block as Record<string, unknown>;
-    if (b['type'] !== 'tool_use') continue;
-
-    const name = typeof b['name'] === 'string' ? b['name'] : '';
-    let args: Record<string, unknown> = {};
-    if (b['input'] && typeof b['input'] === 'object' && !Array.isArray(b['input'])) {
-      args = b['input'] as Record<string, unknown>;
-    }
-
-    try {
-      const result = await veto.guard(name, args);
-      if (result.decision !== 'allow') {
-        blocked = true;
-        blockReason = result.reason ?? `Tool call '${name}' blocked`;
-        break;
-      }
-    } catch (err) {
-      console.error('[veto intercept] Unexpected guard error:', err instanceof Error ? err.message : String(err));
-      blocked = true;
-      blockReason = 'Tool call validation failed';
-      break;
-    }
-  }
-
-  if (blocked) {
-    const blockedResponse = {
-      ...parsed,
-      content: [{ type: 'text', text: `[BLOCKED by veto] ${blockReason}` }],
-      stop_reason: 'end_turn',
-    };
-    const body = JSON.stringify(blockedResponse);
-    const headers = { ...upstream.headers };
-    headers['content-length'] = Buffer.byteLength(body).toString();
-    clientRes.writeHead(200, headers);
-    clientRes.end(body);
-  } else {
-    clientRes.writeHead(upstream.statusCode ?? 200, upstream.headers);
-    clientRes.end(responseBody);
-  }
+  const blockedResponse = {
+    ...parsed,
+    content: [{ type: 'text', text: `[BLOCKED by veto] ${refusal}` }],
+    stop_reason: 'end_turn',
+  };
+  sendResponse(upstream, clientRes, Buffer.from(JSON.stringify(blockedResponse)), 200);
 }
 
 /**
@@ -464,148 +463,53 @@ async function interceptAnthropicSSEStream(
   config: ProxyConfig,
   veto: Veto,
 ): Promise<void> {
-  const maxBufferBytes = config.maxBufferBytes;
-
-  let partial = '';
   const pendingToolUses = new Map<number, AnthropicPendingToolUse>();
-  let bufferedChunks: string[] = [];
-  let bufferedBytes = 0;
-  let mode: 'passthrough' | 'buffer' | 'overflow' = 'passthrough';
-  let bufferOverflowed = false;
-  // Track which content block indexes are tool_use blocks
-  const toolUseIndexes = new Set<number>();
+  let firstIndex = 0;
+  const stream = new HeldStream(clientRes, config, veto, (reason) => synthAnthropicBlockedEvent(reason, firstIndex));
 
-  // Accumulate event: + data: line pairs
-  let eventLineBuf: string[] = [];
-
-  const flushBuffer = () => {
-    for (const chunk of bufferedChunks) {
-      clientRes.write(chunk);
-    }
-    bufferedChunks = [];
-    bufferedBytes = 0;
+  const settle = async (): Promise<void> => {
+    const calls = [...pendingToolUses.values()].map(finalizeAnthropicToolUse);
+    pendingToolUses.clear();
+    await stream.settle(calls);
   };
 
-  for await (const rawChunk of upstream) {
-    const chunk = (rawChunk as Buffer).toString('utf-8');
-    partial += chunk;
+  const processEvent = async (eventLines: string[]): Promise<void> => {
+    if (stream.mode === 'blocked') return;
 
-    const lines = partial.split('\n');
-    partial = lines.pop() ?? '';
-
-    for (const rawLine of lines) {
-      const line = rawLine.replace(/\r$/, '');
-
-      // Accumulate event: + data: pairs; empty line signals end of an SSE event
-      if (line !== '') {
-        eventLineBuf.push(line);
-        continue;
-      }
-
-      // Empty line = end of SSE event
-      if (eventLineBuf.length === 0) {
-        if (mode === 'passthrough') clientRes.write('\n');
-        continue;
-      }
-
-      const sseBlock = eventLineBuf.join('\n') + '\n\n';
-      const parsed = parseAnthropicSSELines(eventLineBuf);
-      eventLineBuf = [];
-
-      // Track tool_use block indexes
-      if (parsed.eventType === 'content_block_start' && parsed.data) {
-        const block = parsed.data['content_block'] as Record<string, unknown> | undefined;
-        if (block && block['type'] === 'tool_use') {
-          const idx = typeof parsed.data['index'] === 'number' ? parsed.data['index'] : 0;
-          toolUseIndexes.add(idx);
-        }
-      }
-
-      // Determine if this event relates to a tool_use block
-      const isToolUseEvent = parsed.hasToolUse
-        || (parsed.toolUseStop && parsed.data && toolUseIndexes.has(
-          typeof parsed.data['index'] === 'number' ? parsed.data['index'] : -1,
-        ));
-
-      if (mode === 'overflow') {
-        clientRes.write(sseBlock);
-        continue;
-      }
-
-      if (mode === 'passthrough') {
-        if (isToolUseEvent) {
-          mode = 'buffer';
-        } else if (parsed.messageStop) {
-          clientRes.write(sseBlock);
-          continue;
-        } else {
-          clientRes.write(sseBlock);
-          continue;
-        }
-      }
-
-      // Buffer mode
-      if (parsed.data && parsed.eventType) {
-        mergeAnthropicToolUseDelta(pendingToolUses, parsed.data, parsed.eventType);
-      }
-
-      const blockBytes = Buffer.byteLength(sseBlock, 'utf-8');
-      bufferedBytes += blockBytes;
-      bufferedChunks.push(sseBlock);
-
-      if (bufferedBytes > maxBufferBytes) {
-        bufferOverflowed = true;
-        mode = 'overflow';
-        flushBuffer();
-        console.warn('[veto intercept] Buffer limit exceeded — flushing without validation');
-        continue;
-      }
-
-      if (parsed.messageStop) {
-        // Validate all assembled tool uses
-        let blocked = false;
-        let blockReason = 'Tool call blocked by veto policy';
-
-        for (const [, tc] of pendingToolUses) {
-          const finalized = finalizeAnthropicToolUse(tc);
-          try {
-            const result = await veto.guard(finalized.name, finalized.arguments);
-            if (result.decision !== 'allow') {
-              blocked = true;
-              blockReason = result.reason ?? `Tool call '${finalized.name}' blocked`;
-              break;
-            }
-          } catch (err) {
-            console.error('[veto intercept] Unexpected guard error:', err instanceof Error ? err.message : String(err));
-            blocked = true;
-            blockReason = 'Tool call validation failed';
-            break;
-          }
-        }
-
-        if (blocked) {
-          bufferedChunks = [];
-          clientRes.write(synthAnthropicBlockedEvent(blockReason));
-        } else {
-          flushBuffer();
-        }
-
-        mode = 'passthrough';
-        pendingToolUses.clear();
-        toolUseIndexes.clear();
-      }
+    const sseBlock = eventLines.join('\n') + '\n\n';
+    const parsed = parseAnthropicSSELines(eventLines);
+    if (stream.mode === 'overflow' || (stream.mode === 'passthrough' && !parsed.hasToolUse)) {
+      stream.send(sseBlock);
+      return;
     }
-  }
 
-  // Flush remaining partial event lines
-  if (partial.trim()) {
-    clientRes.write(partial + '\n');
-  }
+    if (stream.mode === 'passthrough' && typeof parsed.data?.['index'] === 'number') {
+      firstIndex = parsed.data['index'];
+    }
+    if (parsed.data && parsed.eventType) {
+      mergeAnthropicToolUseDelta(pendingToolUses, parsed.data, parsed.eventType);
+    }
+    if (stream.hold(sseBlock) && parsed.messageStop) await settle();
+  };
 
-  if (mode === 'buffer' && !bufferOverflowed) {
-    flushBuffer();
-  }
+  // Accumulate event: + data: line pairs; an empty line signals the end of an SSE event
+  let eventLines: string[] = [];
+  await readLines(upstream, async (line) => {
+    if (line !== '') {
+      eventLines.push(line);
+      return;
+    }
+    if (eventLines.length === 0) {
+      if (stream.mode === 'passthrough') stream.send('\n');
+      return;
+    }
+    const finished = eventLines;
+    eventLines = [];
+    await processEvent(finished);
+  });
 
+  if (eventLines.length > 0) await processEvent(eventLines);
+  if (stream.mode === 'buffer') await settle();
   clientRes.end();
 }
 
