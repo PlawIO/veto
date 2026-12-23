@@ -186,7 +186,7 @@ Decision-cache key fields are:
 - script path
 - discovered local Veto directory
 
-Raw API keys are never written to cache files. `cloud-fallback-local` decisions are not reusable from the decision cache.
+Raw API keys are never written to cache files. Decisions from your local rules aren't cached, so a changed rule applies to the next command.
 
 ## Approval flow
 

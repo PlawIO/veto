@@ -2413,7 +2413,9 @@ fn exec_capture(
 }
 
 fn should_cache_decision(ttl_seconds: u64, decision: &TerminalDecision) -> bool {
-    ttl_seconds > 0 && decision.source != "cloud-fallback-local" && !decision.from_approval_flow
+    ttl_seconds > 0
+        && !matches!(decision.source.as_str(), "local" | "cloud-fallback-local")
+        && !decision.from_approval_flow
 }
 
 fn load_cached_decision(key: &CacheKeyInput) -> Result<Option<TerminalDecision>> {

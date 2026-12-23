@@ -481,6 +481,28 @@ fn unusable_rules_folders_refuse_every_command_and_say_why() {
 }
 
 #[test]
+fn a_changed_rule_applies_to_the_next_command() {
+    let root = unique_temp_dir("changed-rules");
+    let workspace = root.join("workspace");
+    let rules = workspace.join("veto").join("rules");
+    let rule = |text| rule_that_blocks_denied_txt("action: block", "[bash]", "contains", text);
+    write_local_project(&workspace, &rule("other.txt"));
+
+    let runs = || {
+        let _ = fs::remove_file(workspace.join("denied.txt"));
+        try_denied_write(&root, &workspace).0
+    };
+
+    assert!(runs(), "the first rule allows this command");
+    fs::write(rules.join("bash.yaml"), rule("denied.txt")).unwrap();
+    assert!(!runs(), "the new rule blocks it");
+    fs::write(rules.join("bash.yaml"), rule("other.txt")).unwrap();
+    assert!(runs(), "the first rule is back");
+    fs::remove_dir_all(&rules).unwrap();
+    assert!(!runs(), "there are no rules left");
+}
+
+#[test]
 fn local_rules_match_the_way_the_sdks_do() {
     let cases = [
         ("pattern", "operator: matches", "value: 'ECHO blocked'"),
