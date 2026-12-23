@@ -49,7 +49,7 @@ safe = await protect(tools)
 ## Add local policy
 
 ```bash
-npx veto init
+npx --package veto-cli@latest veto init
 ```
 
 Creates `./veto/veto.config.yaml` and `./veto/rules/defaults.yaml` with strict local deny rules.
