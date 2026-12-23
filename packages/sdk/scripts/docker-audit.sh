@@ -41,7 +41,7 @@ fi
 
 docker run --rm \
   -v "${REPO_ROOT}:/repo:ro" \
-  -w /work/packages/sdk \
+  -w /work \
   "${DOCKER_RUN_ARGS[@]}" \
   "${IMAGE}" \
   "${CONTAINER_SHELL_ARGS[@]}" "set -euo pipefail \
@@ -57,9 +57,9 @@ docker run --rm \
         exit 1; \
       fi; \
     fi \
-    && mkdir -p /work/packages/sdk \
-    && cp -a /repo/packages/sdk/. /work/packages/sdk \
-    && if [ -d /repo/conformance ]; then cp -a /repo/conformance /work/conformance; fi \
-    && npm ci --include=dev --fetch-retries=5 --fetch-retry-mintimeout=2000 --fetch-retry-maxtimeout=10000 \
-    && npm run build \
-    && npm test -- ${TEST_ARGS}"
+    && tar -C /repo --exclude=.git --exclude=node_modules --exclude=target --exclude=dist -cf - . | tar -C /work -xf - \
+    && npm install -g \"\$(node -p 'require(\"/work/package.json\").packageManager')\" \
+    && pnpm install --frozen-lockfile --ignore-scripts --filter veto-sdk... \
+    && pnpm --filter veto-sdk... build \
+    && cd packages/sdk \
+    && pnpm exec vitest run ${TEST_ARGS}"

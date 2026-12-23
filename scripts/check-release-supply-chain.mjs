@@ -1,13 +1,21 @@
 #!/usr/bin/env node
 
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 
 const ROOT = process.cwd();
 const RELEASE_WORKFLOW = ".github/workflows/release.yml";
 const PACKAGE_DIR = "packages";
 const BANNED_INSTALL_HOOKS = new Set(["preinstall", "install", "postinstall"]);
 const EXPECTED_REPOSITORY = "https://github.com/PlawIO/veto";
+const OTHER_LOCKFILES = [
+  "package-lock.json",
+  "npm-shrinkwrap.json",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "deno.lock",
+];
 
 const failures = [];
 
@@ -87,6 +95,15 @@ function checkPackageManifest(path) {
 
   if (manifest.private === true) {
     return;
+  }
+
+  for (const name of OTHER_LOCKFILES) {
+    const lockfile = join(dirname(path), name);
+    if (existsSync(join(ROOT, lockfile))) {
+      fail(
+        `${lockfile}: remove it. With it, changesets doesn't publish this package with pnpm, and its workspace: dependencies can't be installed from npm.`
+      );
+    }
   }
 
   // npm 11 publish removes bin entries with a leading ./ instead of normalizing them.
