@@ -67,7 +67,12 @@ from veto.core.events import (
     WebhookEventType,
     parse_event_webhook_config,
 )
-from veto.cloud.client import VetoCloudClient, VetoCloudConfig, ApprovalTimeoutError
+from veto.cloud.client import (
+    DEFAULT_BASE_URL,
+    VetoCloudClient,
+    VetoCloudConfig,
+    ApprovalTimeoutError,
+)
 from veto.cloud.types import ToolRegistration, ToolParameter, ApprovalPollOptions
 from veto.cloud.policy_cache import PolicyCache
 from veto.deterministic.validator import validate_deterministic
@@ -150,7 +155,8 @@ class VetoOptions:
     role: Optional[str] = None
     # Path to veto directory (contains veto.config.yaml and rules/)
     config_dir: Optional[str] = None
-    # Validation mode: "cloud" (default) or "local" for YAML-only local evaluation
+    # Validation mode: "local" for YAML-only local evaluation, or "cloud". Without
+    # one, an API key or a base URL selects "cloud"; with neither, calls are refused.
     validation_mode: Optional[ValidationMode] = None
     # Additional validators to run (in addition to cloud validation)
     validators: Optional[list[Union[Validator, NamedValidator]]] = None
@@ -221,8 +227,10 @@ class Veto:
         output_rules: LoadedOutputRulesState,
         validation_mode: ValidationMode,
         event_webhook_config: Optional[EventWebhookConfig],
+        refusal_reason: Optional[str] = None,
     ):
         self._logger = logger
+        self._refusal_reason = refusal_reason
         self._mode: VetoMode = options.mode or "strict"
         self._resolved_log_level: LogLevel = options.log_level or "info"
         self._validation_mode: ValidationMode = validation_mode
@@ -255,7 +263,9 @@ class Veto:
             {
                 "mode": self._mode,
                 "validation_mode": self._validation_mode,
-                "base_url": cloud_client._base_url,
+                "base_url": (
+                    cloud_client._base_url if validation_mode == "cloud" else None
+                ),
                 "rules_loaded": len(rules.all_rules),
                 "output_rules_loaded": len(output_rules.all_output_rules),
             },
@@ -385,31 +395,18 @@ class Veto:
 
         logger = create_logger(log_level, stream_mode)
 
-        # Create cloud client
-        cloud_config = VetoCloudConfig(
-            api_key=options.api_key,
-            base_url=options.base_url
-            or os.environ.get("VETO_API_URL", "https://api.runveto.com"),
-            timeout=options.timeout or 30000,
-            retries=options.retries or 2,
-        )
-        cloud_client = VetoCloudClient(cloud_config, logger)
-
-        # Check for API key
-        if not cloud_client._api_key:
-            logger.warn(
-                "No API key provided. Set VETO_API_KEY environment variable or pass api_key in options."
-            )
-
         resolved_config_dir = Path(options.config_dir or "./veto").resolve()
         rules_dir = resolved_config_dir / "rules"
         recursive_rules = True
         config_mode: Optional[VetoMode] = None
-        config_validation_mode: Optional[ValidationMode] = None
+        config_validation_mode: Any = None
+        config_api_key: Any = None
+        config_base_url: Any = None
+        config_error: Optional[str] = None
         event_webhook_config: Optional[EventWebhookConfig] = None
 
         config_path = resolved_config_dir / "veto.config.yaml"
-        if config_path.exists():
+        if os.path.lexists(config_path):
             try:
                 with open(config_path, "r", encoding="utf-8") as f:
                     config_data = yaml.safe_load(f)
@@ -418,11 +415,14 @@ class Veto:
                     if raw_mode in ("strict", "log", "shadow"):
                         config_mode = cast(VetoMode, raw_mode)
 
-                    validation_config = config_data.get("validation")
-                    if isinstance(validation_config, dict):
-                        raw_mode = validation_config.get("mode")
-                        if raw_mode in ("cloud", "local"):
-                            config_validation_mode = raw_mode
+                    config_validation_mode = config_data.get("validation")
+                    if isinstance(config_validation_mode, dict):
+                        config_validation_mode = config_validation_mode.get("mode")
+
+                    cloud_settings = config_data.get("cloud")
+                    if isinstance(cloud_settings, dict):
+                        config_api_key = cloud_settings.get("apiKey")
+                        config_base_url = cloud_settings.get("baseUrl")
 
                     rules_config = config_data.get("rules")
                     if isinstance(rules_config, dict):
@@ -439,17 +439,42 @@ class Veto:
                             events_config.get("webhook"),
                             logger,
                         )
+                elif config_data is not None:
+                    raise ValueError("expected settings such as mode: strict")
             except Exception as exc:
+                config_error = " ".join(str(exc).split())
                 logger.warn(
                     "Failed to parse veto.config.yaml for rules configuration",
                     {"error": str(exc), "path": str(config_path)},
                 )
 
-        validation_mode = (
-            options.validation_mode
-            or config_validation_mode
-            or "cloud"
+        api_key = options.api_key or os.environ.get("VETO_API_KEY") or config_api_key
+        base_url = options.base_url or os.environ.get("VETO_API_URL") or config_base_url
+        validation_mode, refusal_reason = cls._choose_validation_mode(
+            requested=options.validation_mode or config_validation_mode,
+            api_key=api_key,
+            base_url=base_url,
+            config_path=config_path,
+            config_error=config_error,
+            rules_dir=rules_dir,
         )
+        if refusal_reason is not None:
+            logger.error("Veto can't check tool calls", {"reason": refusal_reason})
+
+        cloud_client = VetoCloudClient(
+            VetoCloudConfig(
+                api_key=api_key,
+                base_url=str(base_url or DEFAULT_BASE_URL),
+                timeout=options.timeout or 30000,
+                retries=options.retries or 2,
+            ),
+            logger,
+        )
+        if validation_mode == "cloud" and not cloud_client._api_key:
+            logger.warn(
+                "No API key provided. Set VETO_API_KEY environment variable or pass api_key in options."
+            )
+
         env_mode = cls._parse_mode(os.environ.get("VETO_MODE"))
         options.mode = options.mode or config_mode or env_mode or "strict"
         options.log_level = log_level
@@ -473,6 +498,44 @@ class Veto:
             output_rules,
             validation_mode,
             event_webhook_config,
+            refusal_reason,
+        )
+
+    @staticmethod
+    def _choose_validation_mode(
+        *,
+        requested: Any,
+        api_key: Any,
+        base_url: Any,
+        config_path: Path,
+        config_error: Optional[str],
+        rules_dir: Path,
+    ) -> tuple[ValidationMode, Optional[str]]:
+        """Decide where calls are checked, or why every call has to be refused.
+
+        Tool arguments go to a server only if the user chose it. A config that
+        can't be read may have said "local" or named another server, so an API
+        key doesn't override it.
+        """
+        if requested == "local":
+            return "local", None
+
+        if requested not in (None, "cloud"):
+            return "local", (
+                f"Validation mode {requested!r} isn't supported. "
+                f'Use "local" or "cloud" in VetoOptions or in {config_path}.'
+            )
+
+        if config_error is not None and not (requested and base_url):
+            return "local", f"Veto couldn't read {config_path}: {config_error}"
+
+        if requested or api_key or base_url:
+            return "cloud", None
+
+        return "local", (
+            "Veto wasn't told where to check calls. "
+            f'Add "validation: {{mode: local}}" to {config_path} to use the rules '
+            f"in {rules_dir}, or set VETO_API_KEY to use Veto Cloud."
         )
 
     @classmethod
@@ -515,7 +578,7 @@ class Veto:
 
         cloud_config = VetoCloudConfig(
             api_key=api_key,
-            base_url=endpoint or os.environ.get("VETO_API_URL", "https://api.runveto.com"),
+            base_url=endpoint or os.environ.get("VETO_API_URL") or DEFAULT_BASE_URL,
             timeout=timeout or 30000,
             retries=retries or 2,
         )
@@ -1305,10 +1368,33 @@ class Veto:
             now=context.timestamp,
         )
 
+    def _refuse_unchecked_call(
+        self, context: ValidationContext, reason: str
+    ) -> ValidationResult:
+        """Deny a call Veto can't check, or report it in log and shadow mode."""
+        details = {"tool": context.tool_name, "reason": reason}
+
+        if self._should_apply_log_mode_override(context):
+            if self._mode == "shadow":
+                return self._apply_shadow_mode_override(context, "deny", reason)
+
+            self._logger.warn("Tool call would be blocked (log mode)", details)
+            return ValidationResult(
+                decision="allow",
+                reason=f"[LOG MODE] Would block: {reason}",
+                metadata={"blocked_in_strict_mode": True},
+            )
+
+        self._logger.warn("Tool call blocked", details)
+        return ValidationResult(decision="deny", reason=reason)
+
     async def _validate_with_local(
         self, context: ValidationContext
     ) -> ValidationResult:
         """Validate a tool call locally against YAML rules."""
+        if self._refusal_reason is not None:
+            return self._refuse_unchecked_call(context, self._refusal_reason)
+
         rules = self._get_rules_for_tool(context.tool_name)
         if not rules:
             self._logger.debug(

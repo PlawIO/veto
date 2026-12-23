@@ -100,7 +100,7 @@ tools = await wrap_browser_use(
 
 ## Managing Policies
 
-Policies can be created, updated, activated, and deactivated directly from the [Veto Dashboard](https://app.veto.dev) — no code changes or redeployment required. This means you can:
+Policies can be created, updated, activated, and deactivated directly from the [Veto Dashboard](https://veto.so/dashboard) — no code changes or redeployment required. This means you can:
 
 - **Activate/deactivate policies on the fly** — toggle a policy off during debugging, re-enable it in production.
 - **Update constraints in real time** — change a URL allowlist regex or adjust a max length limit without restarting your agent.

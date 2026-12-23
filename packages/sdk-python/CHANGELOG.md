@@ -1,5 +1,14 @@
 # veto (Python SDK)
 
+## 0.15.3
+
+### Patch Changes
+
+- Tool calls are sent to a server only if you chose one: with an API key, a server URL, or `validation.mode: cloud`. Otherwise strict mode refuses the call and the error says how to choose. An API key without a URL uses `https://api.veto.so`.
+- If `veto.config.yaml` can't be read, or its `validation.mode` isn't `local` or `cloud`, strict mode refuses every call and says why, even if an API key is set.
+- `cloud.baseUrl` and `cloud.apiKey` in `veto.config.yaml` are now used. `VETO_API_URL` and `VETO_API_KEY` override them.
+- The browser-use integration shares tool definitions with a server only if calls are checked there.
+
 ## 0.15.2
 
 ### Patch Changes

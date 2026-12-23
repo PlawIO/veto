@@ -29,7 +29,7 @@ safe = await protect(tools)
 agent = create_agent(tools=safe)
 ```
 
-`protect(tools)` is the public entrypoint. It loads `./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present. Without local policy or explicit options, it uses the built-in `@veto/safe-defaults` pack in observe mode: suspicious destructive shell, file, database, or money-movement network patterns are warned/logged, not blocked.
+`protect(tools)` is the public entrypoint. It loads `./veto/veto.config.yaml` and `./veto/rules/*.yaml` when present; the config says [where calls are checked](#where-calls-are-checked). Without local policy or explicit options, it uses the built-in `@veto/safe-defaults` pack in observe mode: suspicious destructive shell, file, database, or money-movement network patterns are warned/logged, not blocked.
 
 ## TypeScript parity
 
@@ -42,11 +42,19 @@ const agent = createAgent({ tools: safeTools });
 
 ## Local policy
 
-```bash
-veto init
-```
+`veto/veto.config.yaml`:
 
 ```yaml
+version: "1.0"
+mode: strict
+validation:
+  mode: local
+```
+
+`veto/rules/transfers.yaml`:
+
+```yaml
+version: "1.0"
 rules:
   - id: limit-transfers
     name: Limit large transfers
@@ -61,6 +69,17 @@ rules:
 ```
 
 Actions are `block`, `allow`, `warn`, `log`, and `require_approval`.
+
+## Where calls are checked
+
+With `validation.mode: local`, calls are checked on your machine, even if an API key is set.
+
+Calls are checked by a server only if you choose one:
+
+- **Veto Cloud:** set `VETO_API_KEY`, pass `api_key`, or use `validation.mode: cloud`. Calls go to `https://api.veto.so`.
+- **Your own server:** set `VETO_API_URL`, pass `base_url` in `VetoOptions` or `endpoint` to `protect()`, or set `cloud.baseUrl` in the config.
+
+`Veto.init()`, and `protect()` when it loads a `veto/` folder, need one of these settings. Without one, strict mode refuses every call and the error says how to choose. The same happens if the config can't be read.
 
 ## API
 

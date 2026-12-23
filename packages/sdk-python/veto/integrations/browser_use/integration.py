@@ -63,9 +63,9 @@ async def wrap_browser_use(
     Veto Cloud before execution. Actions not in the set pass through
     unvalidated.
 
-    Tool schemas are automatically extracted from the browser-use action
-    registry and synced to Veto Cloud, so policies can be configured
-    immediately via the Veto dashboard.
+    When calls are checked by Veto Cloud, tool schemas are automatically
+    extracted from the browser-use action registry and synced to it, so
+    policies can be configured immediately via the Veto dashboard.
 
     Args:
         veto:
@@ -179,6 +179,9 @@ async def wrap_browser_use(
 
     # Instantiate the wrapped Tools
     tools = VetoTools()
+
+    if veto._validation_mode != "cloud":
+        return tools
 
     # Sync tool schemas to Veto Cloud.
     # browser-use's RegisteredAction has (name, description, param_model).
