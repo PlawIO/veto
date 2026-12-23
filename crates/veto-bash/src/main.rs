@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use scrypt::{scrypt, Params as ScryptParams};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,6 +16,8 @@ use walkdir::WalkDir;
 
 const DEFAULT_API_URL: &str = "https://api.veto.so";
 const TOOL_NAME: &str = "bash";
+const HOW_TO_HAVE_NO_RULES: &str =
+    "If you want none, add a .yaml file there with version: \"1.0\" and rules: [].";
 const POLICY_FRESH_MS: u64 = 60_000;
 const POLICY_MAX_MS: u64 = 300_000;
 const APPROVAL_POLL_INTERVAL_MS: u64 = 2_000;
@@ -388,12 +390,20 @@ struct LocalProject {
     recursive: bool,
 }
 
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+/// Any other field is refused, so a misspelled `rules` can't turn the rules off.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct LocalRuleFile {
-    #[serde(default)]
-    rules: Vec<LocalRule>,
-    #[serde(default)]
-    extends: Option<String>,
+    #[serde(rename = "version")]
+    _version: Option<Value>,
+    #[serde(rename = "name")]
+    _name: Option<Value>,
+    #[serde(rename = "description")]
+    _description: Option<Value>,
+    extends: Option<Value>,
+    rules: Option<Vec<LocalRule>>,
+    output_rules: Option<Value>,
+    settings: Option<Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -464,6 +474,64 @@ struct CaptureExecutionResult {
 
 fn default_true() -> bool {
     true
+}
+
+impl LocalRule {
+    fn applies_to_bash(&self) -> bool {
+        self.enabled && (self.tools.is_empty() || self.tools.iter().any(|tool| tool == TOOL_NAME))
+    }
+
+    /// Says what would keep this rule from stopping a command it's meant to stop.
+    fn find_problem(&self) -> Option<String> {
+        if !self.enabled {
+            return None;
+        }
+        if let Some(name) = self.tools.iter().find(|name| name.contains('*')) {
+            return Some(format!(
+                "has the tool \"{name}\", and Veto matches tool names exactly. Leave tools out to cover every tool."
+            ));
+        }
+        if !self.applies_to_bash() {
+            return None;
+        }
+        match self.action.as_str() {
+            "allow" | "log" | "warn" => None,
+            "block" | "require_approval" => self
+                .conditions
+                .iter()
+                .chain(self.condition_groups.iter().flatten())
+                .find_map(LocalCondition::find_problem),
+            "" => Some("has no action. Use allow, block or require_approval.".to_string()),
+            other => Some(format!(
+                "has the action \"{other}\", which veto-bash can't apply. Use allow, block or require_approval."
+            )),
+        }
+    }
+}
+
+impl LocalCondition {
+    fn find_problem(&self) -> Option<String> {
+        let LocalCondition {
+            operator, value, ..
+        } = self;
+        match (operator.as_str(), value) {
+            ("equals" | "not_equals", _)
+            | ("contains" | "not_contains" | "starts_with" | "ends_with", Value::String(_))
+            | ("in" | "not_in", Value::Array(_)) => None,
+            ("matches", Value::String(pattern)) => compile_pattern(pattern)
+                .err()
+                .map(|error| format!("has a pattern that veto-bash can't use: {error}")),
+            ("contains" | "not_contains" | "starts_with" | "ends_with" | "matches", _) => Some(
+                format!("compares {operator} with {value}. It needs text, in quotes."),
+            ),
+            ("in" | "not_in", _) => Some(format!(
+                "compares {operator} with {value}. It needs a list."
+            )),
+            _ => Some(format!(
+                "uses the operator \"{operator}\", which veto-bash can't check."
+            )),
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -1639,13 +1707,7 @@ fn evaluate_local_project(
     let mut first_approval: Option<&LocalRule> = None;
     let mut first_allow: Option<&LocalRule> = None;
 
-    for rule in &rules {
-        if !rule.enabled {
-            continue;
-        }
-        if !rule.tools.is_empty() && !rule.tools.iter().any(|tool| tool == TOOL_NAME) {
-            continue;
-        }
+    for rule in rules.iter().filter(|rule| rule.applies_to_bash()) {
         let matched = if !rule.conditions.is_empty() {
             rule.conditions
                 .iter()
@@ -1747,18 +1809,10 @@ fn evaluate_local_condition(condition: &LocalCondition, context: &Value) -> bool
         return false;
     };
     match condition.operator.as_str() {
-        "equals" => value == &condition.value,
+        "equals" => is_same(value, &condition.value),
         "not_equals" => value != &condition.value,
-        "contains" => value
-            .as_str()
-            .zip(condition.value.as_str())
-            .map(|(lhs, rhs)| lhs.to_lowercase().contains(&rhs.to_lowercase()))
-            .unwrap_or(false),
-        "not_contains" => value
-            .as_str()
-            .zip(condition.value.as_str())
-            .map(|(lhs, rhs)| !lhs.to_lowercase().contains(&rhs.to_lowercase()))
-            .unwrap_or(false),
+        "contains" => contains(value, &condition.value).unwrap_or(false),
+        "not_contains" => contains(value, &condition.value).is_some_and(|found| !found),
         "starts_with" => value
             .as_str()
             .zip(condition.value.as_str())
@@ -1773,7 +1827,7 @@ fn evaluate_local_condition(condition: &LocalCondition, context: &Value) -> bool
             .as_str()
             .zip(condition.value.as_str())
             .map(|(lhs, rhs)| {
-                Regex::new(rhs)
+                compile_pattern(rhs)
                     .map(|regex| regex.is_match(lhs))
                     .unwrap_or(false)
             })
@@ -1781,7 +1835,7 @@ fn evaluate_local_condition(condition: &LocalCondition, context: &Value) -> bool
         "in" => condition
             .value
             .as_array()
-            .map(|items| items.iter().any(|item| item == value))
+            .map(|items| items.iter().any(|item| is_same(value, item)))
             .unwrap_or(false),
         "not_in" => condition
             .value
@@ -1792,6 +1846,28 @@ fn evaluate_local_condition(condition: &LocalCondition, context: &Value) -> bool
     }
 }
 
+/// Text matches whatever its case, as in the SDKs.
+fn is_same(value: &Value, expected: &Value) -> bool {
+    match (value.as_str(), expected.as_str()) {
+        (Some(value), Some(expected)) => value.to_lowercase() == expected.to_lowercase(),
+        _ => value == expected,
+    }
+}
+
+fn contains(value: &Value, expected: &Value) -> Option<bool> {
+    match value {
+        Value::String(text) => expected
+            .as_str()
+            .map(|part| text.to_lowercase().contains(&part.to_lowercase())),
+        Value::Array(items) => Some(items.iter().any(|item| is_same(item, expected))),
+        _ => None,
+    }
+}
+
+fn compile_pattern(pattern: &str) -> std::result::Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern).case_insensitive(true).build()
+}
+
 fn resolve_local_field<'a>(path: &str, context: &'a Value) -> Option<&'a Value> {
     let mut current = context;
     for part in path.split('.') {
@@ -1800,41 +1876,91 @@ fn resolve_local_field<'a>(path: &str, context: &'a Value) -> Option<&'a Value> 
     Some(current)
 }
 
+/// Fails when rules are missing or can't be applied, because skipping them would let commands through.
 fn load_local_rules(project: &LocalProject) -> Result<Vec<LocalRule>> {
-    let mut rules = Vec::new();
-    let walker = if project.recursive {
-        WalkDir::new(&project.rules_dir).into_iter()
-    } else {
-        WalkDir::new(&project.rules_dir).max_depth(1).into_iter()
-    };
+    read_local_rules(project).map_err(|problem| anyhow!("Veto couldn't load its rules. {problem}"))
+}
 
-    for entry in walker
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_type().is_file())
+fn read_local_rules(project: &LocalProject) -> std::result::Result<Vec<LocalRule>, String> {
+    let rules_dir = &project.rules_dir;
+    if !rules_dir.exists() {
+        return Err(format!(
+            "{} doesn't exist. {HOW_TO_HAVE_NO_RULES}",
+            rules_dir.display()
+        ));
+    }
+
+    let max_depth = if project.recursive { usize::MAX } else { 1 };
+    let mut rules = Vec::new();
+    let mut file_count = 0;
+    for entry in WalkDir::new(rules_dir)
+        .follow_links(true)
+        .max_depth(max_depth)
     {
-        let path = entry.path();
-        let extension = path
+        let entry = entry.map_err(|error| {
+            let path = error.path().unwrap_or(rules_dir).display().to_string();
+            let reason = error
+                .io_error()
+                .map_or_else(|| error.to_string(), ToString::to_string);
+            format!("{path} can't be read: {reason}")
+        })?;
+        let extension = entry
+            .path()
             .extension()
             .and_then(|value| value.to_str())
             .unwrap_or_default()
             .to_ascii_lowercase();
-        if extension != "yaml" && extension != "yml" {
+        if !entry.file_type().is_file() || (extension != "yaml" && extension != "yml") {
             continue;
         }
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("Failed to read {}", path.display()))?;
-        let file: LocalRuleFile = serde_yaml::from_str(&raw)
-            .with_context(|| format!("Failed to parse {}", path.display()))?;
-        if file.extends.is_some() {
-            return Err(anyhow!(
-                "Local policy extends is not yet supported by the Rust runtime: {}",
-                path.display()
-            ));
-        }
-        rules.extend(file.rules);
+        file_count += 1;
+        rules.extend(read_rule_file(entry.path())?);
     }
 
+    if file_count == 0 {
+        return Err(format!(
+            "{} has no rule files. {HOW_TO_HAVE_NO_RULES}",
+            rules_dir.display()
+        ));
+    }
     Ok(rules)
+}
+
+fn read_rule_file(path: &Path) -> std::result::Result<Vec<LocalRule>, String> {
+    let name = path.display();
+    let text =
+        fs::read_to_string(path).map_err(|error| format!("{name} can't be read: {error}"))?;
+    let file: LocalRuleFile =
+        serde_yaml::from_str(&text).map_err(|error| format!("{name}: {error}"))?;
+    if file.extends.is_some() {
+        return Err(format!(
+            "{name}: veto-bash can't use extends. Copy the rules into the file."
+        ));
+    }
+    let default_action = file
+        .settings
+        .as_ref()
+        .and_then(|settings| settings.get("default_action"))
+        .and_then(Value::as_str);
+    if let Some(action @ ("block" | "require_approval" | "require_payment")) = default_action {
+        return Err(format!(
+            "{name}: settings.default_action: {action} does nothing in a rule file, so remove it."
+        ));
+    }
+    if file.rules.is_none() && file.output_rules.is_none() {
+        return Err(format!(
+            "{name} has no rules. Add one, or write rules: [] if you want none."
+        ));
+    }
+
+    let rules = file.rules.unwrap_or_default();
+    match rules
+        .iter()
+        .find_map(|rule| Some((&rule.id, rule.find_problem()?)))
+    {
+        Some((id, problem)) => Err(format!("{name}: rule \"{id}\" {problem}")),
+        None => Ok(rules),
+    }
 }
 
 fn find_local_project(start_dir: &Path) -> Result<Option<LocalProject>> {
@@ -1847,13 +1973,16 @@ fn find_local_project(start_dir: &Path) -> Result<Option<LocalProject>> {
                 .with_context(|| format!("Failed to read {}", config_path.display()))?;
             let parsed: LocalConfigFile = serde_yaml::from_str(&raw)
                 .with_context(|| format!("Failed to parse {}", config_path.display()))?;
-            let rules_dir = veto_dir.join(
-                parsed
-                    .rules
-                    .as_ref()
-                    .and_then(|rules| rules.directory.clone())
-                    .unwrap_or_else(|| "./rules".to_string()),
-            );
+            let rules_dir = veto_dir
+                .join(
+                    parsed
+                        .rules
+                        .as_ref()
+                        .and_then(|rules| rules.directory.clone())
+                        .unwrap_or_else(|| "./rules".to_string()),
+                )
+                .components()
+                .collect();
             let recursive = parsed
                 .rules
                 .as_ref()

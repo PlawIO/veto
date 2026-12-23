@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional, Union
@@ -344,6 +344,24 @@ def _check_conditions(owner: Mapping[str, Any], path: FieldPath) -> list[_Proble
     return problems
 
 
+def _check_names(rule: Mapping[str, Any], path: FieldPath) -> list[_Problem]:
+    """A pattern in place of a name looks like it covers many tools or agents, and covers none."""
+    if rule.get("enabled") is False:
+        return []
+
+    return [
+        _Problem(
+            (*path, field, index),
+            f"is {_show(name)}. Veto matches {kind} names exactly,"
+            f" so leave {field} out to cover every {kind}.",
+        )
+        for field, kind in (("tools", "tool"), ("agents", "agent"))
+        if isinstance(rule.get(field), list)
+        for index, name in enumerate(rule[field])
+        if "*" in str(name)
+    ]
+
+
 def _check_meaning(rule: Mapping[str, Any], path: FieldPath) -> list[_Problem]:
     """Checks what the schema can't: that an enabled rule is able to match and to act."""
     if rule.get("enabled") is False:
@@ -424,7 +442,9 @@ def _with_meaning(policy: Mapping[str, Any], found: list[_Problem]) -> RuleProbl
     """Adds what the schema can't check. Output rules always run on this machine."""
     malformed = {problem.path[:2] for problem in found}
 
-    def check_list(name: str) -> list[_Problem]:
+    def check_list(
+        name: str, check_rule: Callable[[Mapping[str, Any], FieldPath], list[_Problem]]
+    ) -> list[_Problem]:
         rules = policy.get(name)
         if not isinstance(rules, list) or (name,) in malformed:
             return []
@@ -432,12 +452,18 @@ def _with_meaning(policy: Mapping[str, Any], found: list[_Problem]) -> RuleProbl
             problem
             for index, rule in enumerate(rules)
             if (name, index) not in malformed
-            for problem in _check_meaning(rule, (name, index))
+            for problem in check_rule(rule, (name, index))
         ]
 
+    problems = [
+        *found,
+        *check_list("rules", _check_names),
+        *check_list("output_rules", _check_names),
+        *check_list("output_rules", _check_meaning),
+    ]
     return RuleProblems(
-        problems=[_describe(problem, policy) for problem in [*found, *check_list("output_rules")]],
-        local_problems=[_describe(problem, policy) for problem in check_list("rules")],
+        problems=[_describe(problem, policy) for problem in problems],
+        local_problems=[_describe(problem, policy) for problem in check_list("rules", _check_meaning)],
     )
 
 

@@ -324,6 +324,21 @@ function checkConditions(owner: JsonObject, path: Path): Problem[] {
   ];
 }
 
+/** A pattern in place of a name looks like it covers many tools or agents, and covers none. */
+function checkNames(rule: JsonObject, path: Path): Problem[] {
+  if (rule.enabled === false) return [];
+
+  return [['tools', 'tool'], ['agents', 'agent']].flatMap(([field, kind]) => {
+    const names = rule[field];
+    return !Array.isArray(names) ? [] : names.flatMap((name, index) => String(name).includes('*')
+      ? [{
+          path: [...path, field, index],
+          text: `is ${show(name)}. Veto matches ${kind} names exactly, so leave ${field} out to cover every ${kind}.`,
+        }]
+      : []);
+  });
+}
+
 /** Checks what the schema can't: that an enabled rule is able to match and to act. */
 function checkMeaning(rule: JsonObject, path: Path): Problem[] {
   if (rule.enabled === false) return [];
@@ -382,16 +397,21 @@ export function reportLoadError(problems: readonly string[], mode: 'strict' | 'l
 /** Adds what the schema can't check to what it found. Output rules always run on this machine. */
 function withMeaning(policy: JsonObject, found: Problem[]): RuleProblems {
   const malformed = new Set(found.map(({ path }) => path.slice(0, 2).join('/')));
-  const checkList = (list: string): Problem[] => {
+  const checkList = (list: string, checkRule: (rule: JsonObject, path: Path) => Problem[]): Problem[] => {
     const rules = policy[list];
     return Array.isArray(rules)
-      ? rules.flatMap((rule, index) => malformed.has(`${list}/${index}`) ? [] : checkMeaning(rule, [list, index]))
+      ? rules.flatMap((rule, index) => malformed.has(`${list}/${index}`) ? [] : checkRule(rule, [list, index]))
       : [];
   };
 
   return {
-    problems: [...found, ...checkList('output_rules')].map((problem) => describe(problem, policy)),
-    localProblems: checkList('rules').map((problem) => describe(problem, policy)),
+    problems: [
+      ...found,
+      ...checkList('rules', checkNames),
+      ...checkList('output_rules', checkNames),
+      ...checkList('output_rules', checkMeaning),
+    ].map((problem) => describe(problem, policy)),
+    localProblems: checkList('rules', checkMeaning).map((problem) => describe(problem, policy)),
   };
 }
 

@@ -162,8 +162,11 @@ If a cached cloud policy uses unsupported features such as session constraints, 
 For nearby local project rules, keep the current Rust subset in mind:
 
 - the runtime discovers plain rule files from `veto/veto.config.yaml` and `veto/rules/**`
-- local rule evaluation currently understands `allow`, `block`, and `require_approval`
+- local rule evaluation currently understands `allow`, `block`, and `require_approval`, with the operators `equals`, `not_equals`, `contains`, `not_contains`, `starts_with`, `ends_with`, `matches`, `in`, and `not_in`
 - rule-file `extends` is not supported in the native local path yet; use flattened local rules or cloud validation instead
+- output rules are not applied
+
+If the runtime can't use your rules, it refuses every command and says which file to fix. This covers a missing or empty rules folder, a file it can't read, and a rule for `bash` with an action, operator, or pattern it doesn't support. If you want no local rules, add a file with `version: "1.0"` and `rules: []`.
 
 ## Cache layout
 

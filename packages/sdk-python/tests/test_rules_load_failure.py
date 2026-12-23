@@ -175,6 +175,14 @@ UNUSABLE_FILES: dict[str, tuple[str, list[str]]] = {
     "a pattern Veto rejects as unsafe": (with_condition("matches", "'(a+)+$'"), [RULE_ID, "(a+)+$"]),
     "a pattern with a syntax error": (with_condition("matches", "'(aaa'"), [RULE_ID, "(aaa"]),
     "a limit in quotes": (with_condition("greater_than", '"1000"', "arguments.amount"), [RULE_ID, "number", '"1000"']),
+    "a star in place of a tool name": (
+        VALID.replace("tools: [transfer_funds]", 'tools: ["*"]'),
+        [RULE_ID, '"tools[0]" is "*"', "leave tools out"],
+    ),
+    "a pattern in place of an agent name": (
+        VALID.replace("tools: [transfer_funds]", 'tools: [transfer_funds]\n    agents: ["billing-*"]'),
+        [RULE_ID, '"billing-*"', "leave agents out"],
+    ),
     "text where in needs a list": (with_condition("in", "aaaa"), [RULE_ID, "list"]),
     "a misspelled time zone": (
         with_condition("within_hours", '{ start: "00:00", end: "00:00", timezone: "Europe/Istambul" }', "context.time"),

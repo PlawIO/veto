@@ -214,6 +214,18 @@ const UNUSABLE_SETUPS: Setup[] = [
     says: [/veto\/rules\/transfers\.yaml/, /block-large-transfers/, /number/],
   },
   {
+    title: 'a star in place of a tool name',
+    arrange: () => writeRules({ 'transfers.yaml': VALID.replace('tools: [transfer_funds]', 'tools: ["*"]') }),
+    says: [/veto\/rules\/transfers\.yaml/, /block-large-transfers/, /"tools\[0\]" is "\*"/, /leave tools out/],
+  },
+  {
+    title: 'a pattern in place of an agent name',
+    arrange: () => writeRules({
+      'transfers.yaml': VALID.replace('tools: [transfer_funds]', 'tools: [transfer_funds]\n    agents: ["billing-*"]'),
+    }),
+    says: [/veto\/rules\/transfers\.yaml/, /block-large-transfers/, /"billing-\*"/, /leave agents out/],
+  },
+  {
     title: 'text where "in" needs a list',
     arrange: () => writeRules({ 'transfers.yaml': withCondition('in', 'aaaa') }),
     says: [/veto\/rules\/transfers\.yaml/, /block-large-transfers/, /list/],

@@ -19,7 +19,10 @@
   },
   "publishConfig": {
     "access": "public",
-    "provenance": true
+    "provenance": true,
+    "executableFiles": [
+      "./dist/native/veto-bash-native"
+    ]
   },
   "scripts": {
     "build": "node ./scripts/build.mjs",

@@ -58,6 +58,7 @@ function smokeNpm(tmpRoot) {
   run("pnpm", ["--dir", "packages/spend-capsule-protocol", "pack", "--pack-destination", packDir]);
   run("pnpm", ["--dir", "packages/sdk", "pack", "--pack-destination", packDir]);
   run("pnpm", ["--dir", "packages/cli", "pack", "--pack-destination", packDir]);
+  run("pnpm", ["--dir", "packages/bash", "pack", "--pack-destination", packDir]);
 
   const receiptTarball = findOne(packDir, /^veto-receipt-protocol-.*\.tgz$/, "veto-receipt-protocol tarball");
   const capsuleTarball = findOne(
@@ -67,6 +68,7 @@ function smokeNpm(tmpRoot) {
   );
   const sdkTarball = findOne(packDir, /^veto-sdk-.*\.tgz$/, "veto-sdk tarball");
   const cliTarball = findOne(packDir, /^veto-cli-.*\.tgz$/, "veto-cli tarball");
+  const bashTarball = findOne(packDir, /^veto-bash-.*\.tgz$/, "veto-bash tarball");
 
   writeFileSync(join(installDir, "package.json"), '{"type":"module","private":true}\n');
   run(
@@ -118,6 +120,19 @@ function smokeNpm(tmpRoot) {
     assert.equal(PipelineStepSchema.safeParse({ kind: "search", resolver: "test", query: "test" }).success, true);
     assert.equal(PipelineStepSchema.safeParse({ kind: "search", resolver: "test", query: "" }).success, false);
   `], { cwd: zodDir });
+
+  // The native binary has to stay executable through packing and installing.
+  const bashDir = join(tmpRoot, "npm-bash");
+  mkdirSync(join(bashDir, "veto/rules"), { recursive: true });
+  writeFileSync(join(bashDir, "package.json"), '{"private":true}\n');
+  writeFileSync(join(bashDir, "veto/veto.config.yaml"), 'version: "1.0"\n');
+  writeFileSync(join(bashDir, "veto/rules/none.yaml"), 'version: "1.0"\nrules: []\n');
+  run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", bashTarball], { cwd: bashDir });
+  const printed = output(join(bashDir, "node_modules/.bin/veto-bash"), ["--offline", "-c", "echo works"], {
+    cwd: bashDir,
+    env: { HOME: tmpRoot },
+  });
+  if (printed !== "works") throw new Error(`veto-bash printed "${printed}" instead of running the command`);
 
   run("node", [join(installDir, "node_modules/veto-cli/dist/bin.js"), "--help"]);
   run("node", [join(installDir, "node_modules/veto-cli/dist/bin.js"), "version"]);

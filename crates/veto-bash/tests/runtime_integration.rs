@@ -1,6 +1,7 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -273,6 +274,302 @@ fn offline_local_block_denies_without_running_command() {
         events[0]["arguments"]["command"],
         "echo blocked > denied.txt"
     );
+}
+
+fn rule_that_blocks_denied_txt(action: &str, tools: &str, operator: &str, value: &str) -> String {
+    format!(
+        "version: \"1.0\"\nrules:\n  - id: block-denied-write\n    {action}\n    tools: {tools}\n    \
+         conditions:\n      - field: arguments.command\n        operator: {operator}\n        value: {value}\n"
+    )
+}
+
+/// Runs a command that the rules in `workspace` are meant to block. Returns whether it ran, and stderr.
+fn try_denied_write(root: &Path, workspace: &Path) -> (bool, String) {
+    let output = run_native(
+        &["--offline", "-c", "echo blocked > denied.txt"],
+        workspace,
+        &root.join("home"),
+    );
+    (
+        workspace.join("denied.txt").exists(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn unusable_rule_files_refuse_every_command_and_say_why() {
+    let valid = rule_that_blocks_denied_txt("action: block", "[bash]", "contains", "denied.txt");
+    let rule = |action, tools, operator, value| {
+        rule_that_blocks_denied_txt(action, tools, operator, value)
+    };
+    let block = "action: block";
+    let cases: [(&str, String, &str); 19] = [
+        ("empty", String::new(), "has no rules"),
+        (
+            "commented",
+            valid
+                .replace('\n', "\n# ")
+                .replacen("version", "# version", 1),
+            "has no rules",
+        ),
+        (
+            "null-rules",
+            "version: \"1.0\"\nrules:\n".into(),
+            "has no rules",
+        ),
+        ("broken-yaml", format!("{valid}: : [\n"), "line"),
+        (
+            "rule-typo",
+            valid.replace("rules:", "rule:"),
+            "unknown field `rule`",
+        ),
+        (
+            "extends",
+            format!("extends: \"@veto/coding-agent\"\n{valid}"),
+            "can't use extends",
+        ),
+        (
+            "default-action",
+            format!("settings: {{ default_action: block }}\n{valid}"),
+            "default_action",
+        ),
+        (
+            "economic",
+            format!("economic: {{ budgets: [] }}\n{valid}"),
+            "unknown field `economic`",
+        ),
+        (
+            "no-action",
+            rule("name: Block", "[bash]", "contains", "denied.txt"),
+            "has no action",
+        ),
+        (
+            "wrong-action",
+            rule("action: deny", "[bash]", "contains", "denied.txt"),
+            "\"deny\"",
+        ),
+        (
+            "payment",
+            rule(
+                "action: require_payment",
+                "[bash]",
+                "contains",
+                "denied.txt",
+            ),
+            "\"require_payment\"",
+        ),
+        (
+            "star",
+            rule(block, "[\"*\"]", "contains", "denied.txt"),
+            "Leave tools out",
+        ),
+        (
+            "wrong-operator",
+            rule(block, "[bash]", "includes", "denied.txt"),
+            "\"includes\"",
+        ),
+        (
+            "sdk-operator",
+            rule(block, "[bash]", "length_greater_than", "5"),
+            "\"length_greater_than\"",
+        ),
+        (
+            "broken-pattern",
+            rule(block, "[bash]", "matches", "'(denied'"),
+            "unclosed group",
+        ),
+        (
+            "lookahead",
+            rule(block, "[bash]", "matches", "'denied(?!x)'"),
+            "look-around",
+        ),
+        (
+            "in-text",
+            rule(block, "[bash]", "in", "denied.txt"),
+            "needs a list",
+        ),
+        (
+            "number",
+            rule(block, "[bash]", "contains", "7"),
+            "needs text",
+        ),
+        (
+            "groups",
+            valid
+                .replace(
+                    "conditions:\n      - field",
+                    "condition_groups:\n      - - field",
+                )
+                .replace("\n        operator", "\n          operator")
+                .replace("\n        value", "\n          value")
+                .replace("contains", "has"),
+            "\"has\"",
+        ),
+    ];
+
+    for (name, rules, says) in cases {
+        let root = unique_temp_dir(&format!("unusable-{name}"));
+        let workspace = root.join("workspace");
+        write_local_project(&workspace, &rules);
+
+        let (ran, stderr) = try_denied_write(&root, &workspace);
+
+        assert!(!ran, "{name}: the command ran");
+        assert!(
+            stderr.contains("Veto couldn't load its rules."),
+            "{name}: {stderr}"
+        );
+        assert!(
+            stderr.contains("workspace/veto/rules/bash.yaml"),
+            "{name}: {stderr}"
+        );
+        assert!(stderr.contains(says), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn unusable_rules_folders_refuse_every_command_and_say_why() {
+    let valid = rule_that_blocks_denied_txt("action: block", "[bash]", "contains", "denied.txt");
+    let other = rule_that_blocks_denied_txt("action: block", "[bash]", "contains", "other.txt");
+    type Arrange<'a> = &'a dyn Fn(&Path);
+    let cases: [(&str, Arrange, &str); 5] = [
+        (
+            "missing",
+            &|rules| fs::remove_dir_all(rules).unwrap(),
+            "doesn't exist",
+        ),
+        (
+            "no-files",
+            &|rules| fs::remove_file(rules.join("bash.yaml")).unwrap(),
+            "has no rule files",
+        ),
+        (
+            "other-extension",
+            &|rules| fs::rename(rules.join("bash.yaml"), rules.join("bash.yaml.txt")).unwrap(),
+            "has no rule files",
+        ),
+        (
+            "broken-link",
+            &|rules| symlink(rules.join("gone.yaml"), rules.join("shared.yaml")).unwrap(),
+            "shared.yaml can't be read",
+        ),
+        (
+            "one-broken-file",
+            &|rules| {
+                fs::write(rules.join("a.yaml"), &other).unwrap();
+                fs::write(rules.join("bash.yaml"), valid.replace("contains", "has")).unwrap();
+            },
+            "bash.yaml",
+        ),
+    ];
+
+    for (name, arrange, says) in cases {
+        let root = unique_temp_dir(&format!("folder-{name}"));
+        let workspace = root.join("workspace");
+        write_local_project(&workspace, &valid);
+        arrange(&workspace.join("veto").join("rules"));
+
+        let (ran, stderr) = try_denied_write(&root, &workspace);
+
+        assert!(!ran, "{name}: the command ran");
+        assert!(
+            stderr.contains("Veto couldn't load its rules."),
+            "{name}: {stderr}"
+        );
+        assert!(stderr.contains(says), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn local_rules_match_the_way_the_sdks_do() {
+    let cases = [
+        ("pattern", "operator: matches", "value: 'ECHO blocked'"),
+        (
+            "equals",
+            "operator: equals",
+            "value: 'ECHO blocked > denied.txt'",
+        ),
+        (
+            "in",
+            "operator: in",
+            "value: [ls, 'ECHO blocked > denied.txt']",
+        ),
+        (
+            "argv",
+            "operator: contains",
+            "value: 'echo blocked > denied.txt'",
+        ),
+    ];
+    for (name, operator, value) in cases {
+        let root = unique_temp_dir(&format!("same-{name}"));
+        let workspace = root.join("workspace");
+        let field = if name == "argv" { "argv" } else { "command" };
+        write_local_project(
+            &workspace,
+            &format!(
+                "rules:\n  - id: a\n    name: Blocked\n    action: block\n    conditions:\n      \
+                 - field: arguments.{field}\n        {operator}\n        {value}\n"
+            ),
+        );
+
+        let (ran, stderr) = try_denied_write(&root, &workspace);
+
+        assert!(!ran, "{name}: the command ran");
+        assert!(stderr.contains("[veto-bash] Blocked"), "{name}: {stderr}");
+    }
+}
+
+#[test]
+fn a_linked_rule_file_is_enforced() {
+    let root = unique_temp_dir("linked");
+    let workspace = root.join("workspace");
+    write_local_project(&workspace, "rules: []\n");
+    let shared = root.join("shared.yaml");
+    fs::write(
+        &shared,
+        rule_that_blocks_denied_txt("action: block", "[bash]", "contains", "denied.txt"),
+    )
+    .unwrap();
+    symlink(&shared, workspace.join("veto/rules/shared.yaml")).unwrap();
+
+    let (ran, stderr) = try_denied_write(&root, &workspace);
+
+    assert!(!ran, "stderr: {stderr}");
+    assert!(stderr.contains("block-denied-write"), "stderr: {stderr}");
+}
+
+#[test]
+fn rules_that_do_not_concern_bash_let_commands_run() {
+    let cases = [
+        ("none", "rules: []\n".to_string()),
+        ("only-output-rules", "output_rules: []\n".to_string()),
+        (
+            "other-tool",
+            rule_that_blocks_denied_txt(
+                "action: block",
+                "[transfer_funds]",
+                "greater_than",
+                "1000",
+            ),
+        ),
+        (
+            "warn",
+            rule_that_blocks_denied_txt("action: warn", "[bash]", "contains", "denied.txt"),
+        ),
+        (
+            "disabled",
+            rule_that_blocks_denied_txt("enabled: false", "[bash]", "has", "denied.txt"),
+        ),
+    ];
+    for (name, rules) in cases {
+        let root = unique_temp_dir(&format!("usable-{name}"));
+        let workspace = root.join("workspace");
+        write_local_project(&workspace, &rules);
+
+        let (ran, stderr) = try_denied_write(&root, &workspace);
+
+        assert!(ran, "{name}: {stderr}");
+    }
 }
 
 #[test]
