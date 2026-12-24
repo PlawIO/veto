@@ -1,5 +1,21 @@
 # veto-bash
 
+## 0.2.3
+
+### Patch Changes
+
+- `veto-bash` applies a changed local rule to the next command. Before, a command it had just allowed or blocked kept that answer for up to a minute.
+
+- `veto-bash` checks the command that bash really runs, in whatever order its options come, and a startup file passed with `--rcfile` or `--init-file`. Before, `bash -c -e "COMMAND"` got a blocked command past it. A rule that blocks the scripts in a folder now also matches one started as `./jobs/run.sh`. With an API key it now asks Veto Cloud about every command, so limits on repeated calls and an emergency stop take effect right away. To reuse cloud's answers as before, pass `--cache-ttl 60`.
+
+- `veto-bash` runs after `npm install`. Before, its native program was packed without permission to run, so every command failed with `EACCES`.
+
+- `veto-bash` now refuses every command when it can't use your local rules, and says which file to fix. This covers a missing or empty rules folder, a file it can't read, and a rule for `bash` with an action, operator, pattern or field it doesn't support. Before, it often ran the command. If you want no local rules, add a file with `version: "1.0"` and `rules: []`.
+
+  With `mode: log` or `mode: shadow` it prints the problem and runs the command. A file it couldn't read used to stop every command there. Rules it can use still stop commands in every mode, as before, and now catch more: it reads rule files behind a link, ignores capitals like the SDKs do, and applies `not_equals` and `not_in` when the field is missing.
+
+- [#256](https://github.com/PlawIO/veto/pull/256) [`6c1565f`](https://github.com/PlawIO/veto/commit/6c1565fb9d0a7747a19f3d7db06532858a019192) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Preserve CLI command entries when publishing with npm 11.
+
 ## 0.2.2
 
 ### Patch Changes

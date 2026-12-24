@@ -1,5 +1,20 @@
 # veto-cli
 
+## 1.17.4
+
+### Patch Changes
+
+- [#263](https://github.com/PlawIO/veto/pull/263) [`77e958a`](https://github.com/PlawIO/veto/commit/77e958a2f748a93bffe0af85a91368ccc5dadc0e) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Correct the `npx` commands in the readme.
+
+- `veto init --cloud` writes a config that connects to Veto Cloud. Before, it pointed at `localhost:8080`.
+
+- In strict mode `veto intercept` now blocks answers it can't check: one over the buffer limit, one cut off before its end, or one whose tool arguments aren't valid JSON. A request with tools for an endpoint it can't check, such as OpenAI's Responses API, gets a 400 that says so. It also reads custom tools and the older `function_call` format.
+
+- [#256](https://github.com/PlawIO/veto/pull/256) [`6c1565f`](https://github.com/PlawIO/veto/commit/6c1565fb9d0a7747a19f3d7db06532858a019192) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Preserve CLI command entries when publishing with npm 11.
+
+- Updated dependencies [[`c69c7e9`](https://github.com/PlawIO/veto/commit/c69c7e959468968a081a69bb830ecc7ba769718e), [`3f34e79`](https://github.com/PlawIO/veto/commit/3f34e79473a6ba5eaa436a60d3dd8f81eb8b41f4), [`6c1565f`](https://github.com/PlawIO/veto/commit/6c1565fb9d0a7747a19f3d7db06532858a019192)]:
+  - veto-sdk@2.15.0
+
 ## 1.17.3
 
 ### Patch Changes

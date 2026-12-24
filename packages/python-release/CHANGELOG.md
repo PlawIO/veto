@@ -1,5 +1,53 @@
 # @veto/python-release
 
+## 0.10.0
+
+### Minor Changes
+
+- The Browser Use helpers check every action, including custom ones, unless you list the ones to check. The Python helper needs `browser-use` 0.7 or later and below 1.0.
+
+- `wrap()`, `protect()` and the framework helpers now check every tool that runs in your program with LangChain, LangGraph, OpenAI Agents, Claude Agent SDK or Google ADK in both languages, with Vercel AI SDK or Mastra in TypeScript, and with CrewAI, Pydantic AI or AutoGen in Python. Before, some of these could run a tool without asking Veto. In strict mode, wrapping a tool that Veto can't check raises an error.
+
+- Rules now check the arguments your tool will get, including changes made by a custom validator, and a call that needs approval no longer runs without one. One case is left: in Python, with the LangChain middleware or tool node, rules see the value your validator sets, but not what the tool's schema then makes of it. In strict mode, a decision from a validator that Veto doesn't know, such as `block` instead of `deny`, refuses the call. Before, the tool ran.
+
+- A rule with a limit, such as `greater_than`, now also checks a number sent as text, such as `"12000"`. When Veto can't read the value as a number, as with `"12,000"`, the rule applies and the reason says so. Before, both got through. This also counts in `log` and `shadow` mode, for budgets in TypeScript, and for number limits set in Veto Cloud.
+
+- In strict mode `guard()` refuses a tool name that isn't text and arguments that aren't an object, such as JSON text, and says what to pass instead.
+
+- In strict mode `veto intercept` now blocks answers it can't check: one over the buffer limit, one cut off before its end, or one whose tool arguments aren't valid JSON. A request with tools for an endpoint it can't check, such as OpenAI's Responses API, gets a 400 that says so. It also reads custom tools and the older `function_call` format.
+
+- When LangChain middleware changes a call after Veto checked it, Veto now checks the call again. That includes a reviewer's edit in LangChain's human-in-the-loop middleware. Before, a reviewer could raise an amount past your limit without Veto noticing, if Veto came first in the list of middleware.
+
+- In LangChain and LangGraph, rules now see the values a tool gets after its schema fills in defaults and converts what the model wrote, and they still see what the model wrote. Before, a rule that blocks `production` missed it when the model left out an argument with that default. When a schema turns `prod` into `env-123`, a rule that allows only some values now has to allow both, and a limit applies to both. In Python, Veto Cloud is asked about both too, so someone may have to approve one call twice, and it counts twice toward a limit there. When the model writes one argument under two names, such as a Pydantic field and its alias, rules see the value the tool gets. Dates, paths, durations and similar values are compared as the model wrote them. In TypeScript, Veto Cloud, your own validators, output rules and the earlier calls in `blocked_by` and `requires` still get only what the model wrote. Veto reads a call with the tool's schema before LangChain does, so a check in the schema that passes only once, such as using up a code, now fails.
+
+- With Veto Cloud, every allowed call now asks the server, and is refused when it's down. 0.15.3 answered later calls to a tool from a copy of its policy, which left out some limits.
+
+- When one rule asks for approval and another blocks the same call, `guard()` now answers `deny` instead of `require_approval`. A `requires` rule no longer counts a call that `guard()` sent for approval, until your program records that it ran with `log_tool_execution()`.
+
+- `pip install veto` brings `aiohttp`, `jsonschema`, `pydantic`, `pyyaml` and `sse-starlette` again, so rule files, built-in packs, Veto Cloud and the proxy work without extras.
+
+- In strict mode `protect()` raises a `TypeError` for an option it doesn't know, such as `rule` instead of `rules`. Before, it ignored the option and the rules in it.
+
+- `protect()` now refuses when you pass an API key that is empty. Before, it let calls through.
+
+- Veto only sends tool calls to a server you chose, with an API key, a server address or `validation.mode: cloud`. Without one, it checks calls on your machine.
+
+- A tool runs only with the arguments Veto checked. If your program changes them while a call waits for approval, Veto refuses the call, because nobody approved what would run. If they change while Veto Cloud or a validator of your own is deciding, Veto checks the call again. Before, a transfer approved for $900 could run as $5,000. `log` and `shadow` mode still run these calls.
+
+- [#252](https://github.com/PlawIO/veto/pull/252) [`3f34e79`](https://github.com/PlawIO/veto/commit/3f34e79473a6ba5eaa436a60d3dd8f81eb8b41f4) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Add cloud client helpers for creating and waiting on iOS runtime authorization actions.
+
+- Strict mode now refuses every tool call when Veto can't use your rules, and names the file and what to fix. This covers a missing or empty rules folder, a file that can't be read or has no `version`, a rule with a mistake in it, such as an unknown action or `"*"` as a tool name, and rules or packs written in `veto.config.yaml`, where Veto never read them. Before, Veto skipped the file and let the calls through. If you want no rules, add a file with `version: "1.0"` and `rules: []`. In `log` and `shadow` mode tools keep running and the startup log shows the problem.
+
+### Patch Changes
+
+- `wrap_mcp_tools()` now works with the clients of the `mcp` package. Before, every call it allowed failed with an error.
+
+- `not_equals` and `not_in` apply again when the call leaves out an argument that has no default, and `length_greater_than` counts the addresses in a string such as `"a@example.com, b@example.com"` again instead of its letters. Both work as in 0.15.3. When the argument has a default, the rule now checks that default.
+
+- In a Pydantic AI tool that takes one Pydantic model, a rule can now name the model's fields directly, such as `arguments.amount`. That is how the model writes them, and such a rule used to miss them.
+
+- In a tool with a Pydantic `HttpUrl` parameter, a rule about a web address now matches with or without the slash at the end. Pydantic adds that slash, so a rule that blocks `https://bank.example` used to miss that address.
+
 ## 0.9.1
 
 ### Patch Changes
