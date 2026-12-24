@@ -16,7 +16,7 @@ After Trusted Publishing succeeds, disallow traditional npm publish tokens for t
 
 ## PyPI
 
-The workflow builds the Python distribution locally, then publishes it through `pypa/gh-action-pypi-publish@release/v1` with the API token in the `PYPI_TOKEN` secret. PyPI gets no attestations this way.
+The workflow builds the Python distribution locally, then publishes it through `pypa/gh-action-pypi-publish` with the API token in the `PYPI_TOKEN` secret. PyPI gets no attestations this way.
 
 To replace the token, configure PyPI Trusted Publishing for the `veto` project against:
 
@@ -41,4 +41,6 @@ pnpm smoke:release-artifacts
 
 The smoke test packs the public npm packages, installs the resulting tarballs into a clean project with lifecycle scripts disabled, imports the expected runtime surfaces, builds the Python wheel, installs it into a clean virtual environment, and imports the expected Python SDK surfaces.
 
-The hardening check fails if npm publish tokens, `twine upload`, non-GitHub-hosted release runners, missing package provenance metadata, missing package smoke tests, or install-time npm lifecycle hooks are introduced.
+Every GitHub Action in `.github/workflows` is pinned to a full commit SHA, with its version in a comment. To update one, change both.
+
+The hardening check fails if actions that aren't pinned, npm publish tokens, `twine upload`, non-GitHub-hosted release runners, missing package provenance metadata, missing package smoke tests, or install-time npm lifecycle hooks are introduced.
