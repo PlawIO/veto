@@ -111,7 +111,7 @@ describe.each(WAYS)('a LangChain tool behind %s', (way, run) => {
     expect(ran.mock.calls.map(([args]) => args)).toEqual([{ amount: 500, note: 'none' }]);
   });
 
-  it('shows validators what the model wrote with the defaults, and converts what they change once', async () => {
+  it('shows validators what the model wrote, and converts what they change once', async () => {
     const [[, makeTool]] = KINDS;
     const seen: Arguments[] = [];
     const halve = {
@@ -124,7 +124,7 @@ describe.each(WAYS)('a LangChain tool behind %s', (way, run) => {
 
     await run(makeVeto([], { validators: [halve] }), makeTool(units), makeCall({ amount: 500 }));
 
-    expect(seen).toEqual([{ amount: 500, note: 'none' }]);
+    expect(seen).toEqual([{ amount: 500 }]);
     expect(ran.mock.calls.map(([args]) => args)).toEqual([{ amount: 25000, note: 'none' }]);
   });
 
@@ -149,17 +149,45 @@ describe.each(WAYS)('a LangChain tool behind %s', (way, run) => {
     expect(ran.mock.calls.map(([{ amount }]) => amount)).toEqual([100, 200]);
   });
 
-  it.each([
+  describe.each([
     ['not_exists', true],
     ['not_equals', 'eu'],
     ['not_in', ['eu']],
-  ])('stops a call that leaves out an argument with a default when a rule says %s', async (operator, value) => {
+  ])('when a rule says %s about an argument with a default', (operator, value) => {
     const [[, makeTool]] = KINDS;
-    const deploy = makeTool(z.object({ region: z.string().default('eu') }));
+    const deploy = makeTool(z.object({ region: z.string().default('eu'), note: z.string().optional() }));
 
-    await run(makeVeto([block('region', operator, value)]), deploy, makeCall({}));
+    it('stops a call that leaves it out', async () => {
+      await run(makeVeto([block('region', operator, value)]), deploy, makeCall({}));
 
-    expect(ran).not.toHaveBeenCalled();
+      expect(ran).not.toHaveBeenCalled();
+    });
+
+    it('also stops it when a validator changed the call before the rules ran', async () => {
+      const addNote = {
+        name: 'add-note',
+        priority: 1,
+        validate: ({ arguments: args }: { arguments: Arguments }) => ({
+          decision: 'modify' as const,
+          modifiedArguments: { ...args, note: 'checked' },
+        }),
+      };
+
+      await run(makeVeto([block('region', operator, value)], { validators: [addNote] }), deploy, makeCall({}));
+
+      expect(ran).not.toHaveBeenCalled();
+    });
+
+    it('stops the next call when blocked_by looks for an earlier call that left it out', async () => {
+      const conditions = [{ field: 'arguments.region', operator, value }];
+      const afterOne = { ...block('', '', ''), conditions: undefined, blocked_by: [{ tool: 'deploy', conditions }] };
+      const veto = makeVeto([afterOne as unknown as Rule]);
+
+      await run(veto, deploy, makeCall({}));
+      await run(veto, deploy, makeCall({ region: 'eu', note: 'second' }));
+
+      expect(ran.mock.calls.map(([args]) => args)).toEqual([{ region: 'eu' }]);
+    });
   });
 
   it('hands on only what the model wrote, because LangChain adds the defaults', async () => {
@@ -187,14 +215,23 @@ it.each([['Node', Veto], ['browser', BrowserVeto]] as const)('counts a default a
   expect(ran).toHaveBeenCalledTimes(1);
 });
 
-it('puts what the tool got in the history', async () => {
+it('does not lift an output rule because of a default that the model left out', async () => {
   const [[, makeTool]] = KINDS;
-  const veto = makeVeto([]);
-  const [deploy] = veto.wrap([makeTool(z.object({ env: z.string().default('production') }))]);
+  const noCards = {
+    id: 'no-cards',
+    name: 'No card numbers',
+    enabled: true,
+    severity: 'high',
+    action: 'block',
+    tools: ['deploy'],
+    output_conditions: [{ field: 'output', operator: 'contains', value: 'done' }],
+    unless: [{ field: 'arguments.is_masked', operator: 'equals', value: true }],
+  };
+  const veto = Veto.fromRules({ rules: [], outputRules: [noCards], logLevel: 'silent' } as never);
+  const [deploy] = veto.wrap([makeTool(z.object({ is_masked: z.boolean().default(true) }))]);
 
-  await deploy.invoke(makeCall({}));
-
-  expect(JSON.parse(veto.exportDecisions('json'))).toMatchObject([{ arguments: { env: 'production' } }]);
+  await expect(deploy.invoke(makeCall({}))).rejects.toThrow('No card numbers');
+  await expect(deploy.invoke(makeCall({ is_masked: true }))).resolves.toBeDefined();
 });
 
 it('keeps what a LangChain callback changes away from the tool', async () => {

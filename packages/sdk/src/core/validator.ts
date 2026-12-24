@@ -44,7 +44,7 @@ export interface AggregatedValidationResult {
   finalResult: ValidationResult;
   /** The arguments that were checked last, with every change validators made. The tool has to run with these. */
   finalArguments: Record<string, unknown>;
-  /** finalArguments with the defaults that the tool's schema adds. Budgets and the history go by these. */
+  /** finalArguments with the defaults that the tool's schema adds. Budgets go by these. */
   filledArguments: Record<string, unknown>;
   /** Whether finalArguments still hold what was checked. The program that made the call can change them until the tool runs. */
   isCurrent: () => boolean;
@@ -76,23 +76,11 @@ function describeAnswer(answer: unknown): string {
  */
 class PassedArguments {
   private readonly text: string | undefined;
-  private copyText: string | undefined;
-  copy: Record<string, unknown>;
+  readonly copy: Record<string, unknown>;
 
   constructor(private readonly passed: Record<string, unknown>, makesCopy: boolean) {
     this.text = serializeArguments(passed);
-    this.copyText = this.text;
     this.copy = (makesCopy && this.text !== undefined ? copyArguments(passed) : undefined) ?? passed;
-  }
-
-  /** Lets validators see the defaults of the tool's schema, too. */
-  async fillIn(read: SchemaReader): Promise<void> {
-    if (this.copy === this.passed) return;
-    const call = await read(this.copy);
-    const filled = call && copyArguments(call.filled);
-    if (filled === undefined) return;
-    this.copy = filled;
-    this.copyText = serializeArguments(filled);
   }
 
   /** Whether the program changed them since. Without a copy that can't be told from what a validator wrote. */
@@ -102,18 +90,13 @@ class PassedArguments {
 
   /** The program's own object, unless a validator changed the arguments. Rules read this one, so an approval sees every change. */
   forRules(current: Record<string, unknown>): Record<string, unknown> {
-    return current === this.copy && serializeArguments(this.copy) === this.copyText ? this.passed : current;
+    return current === this.copy && serializeArguments(this.copy) === this.text ? this.passed : current;
   }
 
-  /** What the tool runs with: the program's own object, with what validators changed. The tool's schema adds the defaults. */
+  /** What the tool runs with: the program's own object, with what validators changed in their copy. */
   finish(current: Record<string, unknown>): Record<string, unknown> {
-    if (this.copy === this.passed || this.copyText === undefined) return current;
-    const given = JSON.parse(this.copyText) as Record<string, unknown>;
-    if (current !== this.copy) {
-      const isDefault = ([name, value]: [string, unknown]) => !(name in this.passed) && isSameData(given[name], value);
-      const entries = Object.entries(current);
-      return entries.some(isDefault) ? Object.fromEntries(entries.filter((entry) => !isDefault(entry))) : current;
-    }
+    if (current !== this.copy || this.copy === this.passed || this.text === undefined) return current;
+    const given = JSON.parse(this.text) as Record<string, unknown>;
     for (const name of Object.keys(this.passed)) if (!(name in this.copy)) delete this.passed[name];
     for (const [name, value] of Object.entries(this.copy)) {
       if (!isSameData(given[name], value)) this.passed[name] = value;
@@ -306,7 +289,6 @@ export class ValidationEngine {
       let outcome: CheckOutcome | undefined;
       for (let checks = 1; ; checks += 1) {
         const passed = new PassedArguments(context.arguments, !this.onlyRecords);
-        if (read) await passed.fillIn(read);
         outcome = await this.runAll(applicableValidators, context, passed, outcome?.checkedByRules, validatorResults, read);
         if (this.onlyRecords || outcome.finalResult.decision === 'deny') break;
         if (!outcome.isCutShort && !passed.haveChanged() && !outcome.checked.differFrom(outcome.finalArguments)) {

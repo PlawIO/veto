@@ -340,7 +340,7 @@ export class Interceptor {
     if (this.historyTracker) {
       this.historyTracker.record(
         call.name,
-        filledArguments,
+        finalArguments,
         validationResult,
         aggregatedResult.totalDurationMs,
         progress?.wrappedCallId

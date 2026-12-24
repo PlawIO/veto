@@ -2393,13 +2393,13 @@ export class Veto {
     context: ValidationContext
   ): Promise<string | null> {
     const counted = context.progress?.rateLimits;
-    if (counted?.has(rule.id)) return counted.get(rule.id) ?? null;
+    if (counted?.has(rule)) return counted.get(rule) ?? null;
 
     const wasCounted = context.previousArguments !== undefined && this.matchesPreviousArguments(rule, context);
-    if (wasCounted) return counted?.get(rule.id) ?? null;
+    if (wasCounted) return null;
 
     const denial = await evaluateRateLimits(rateLimits, context, context.toolName, this.logger, rule.id);
-    counted?.set(rule.id, denial);
+    counted?.set(rule, denial);
     return denial;
   }
 
@@ -4013,7 +4013,7 @@ export class Veto {
       callId: result.originalCall.id,
       arguments: finalArgs,
       isCurrent: result.aggregatedResult.isCurrent,
-      checkOutput: (output) => this.validateOutputOrThrow(call.name, result.aggregatedResult.filledArguments, output),
+      checkOutput: (output) => this.validateOutputOrThrow(call.name, finalArgs, output),
     };
   }
 

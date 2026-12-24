@@ -475,6 +475,18 @@ describe('rules about earlier calls, when one function of a tool calls another',
     expect(run).toHaveBeenCalledTimes(allowed);
   });
 
+  it('check both rate limits when two rules share an ID', async () => {
+    const limit = (calls: number): Rule => block({
+      ...TOOLS, id: 'same-id', rate_limits: [{ scope: 'global', max_calls: calls, window_seconds: 60 }],
+    });
+    const [safe] = wrap([limit(100), limit(2)], transfer);
+
+    for (const amount of [1, 2, 3, 4, 5]) await safe.run({ amount }).catch(() => undefined);
+
+    // The two rules share their count as well, so it can be fewer than two calls.
+    expect(run.mock.calls.length).toBeLessThanOrEqual(2);
+  });
+
   it('do not take a call as proof when the second function was refused', async () => {
     const verify = {
       name: 'verify',

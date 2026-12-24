@@ -92,8 +92,8 @@ export type SchemaReader = (written: Record<string, unknown>) => Promise<ReadCal
 export interface CallProgress {
   /** Set when `wrap()` checks the call. History entries with this ID are about the same call. */
   wrappedCallId?: string;
-  /** For each rule with a rate limit, why the call went over it, or null. A call counts once. */
-  rateLimits: Map<string, string | null>;
+  /** For each rule with a rate limit, why the call went over it, or null. A call counts once. Rules can share an ID. */
+  rateLimits: Map<object, string | null>;
 }
 
 /**

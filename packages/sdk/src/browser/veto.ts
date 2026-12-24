@@ -830,7 +830,7 @@ export class Veto {
     const result = isStopped || !rulesResult ? finalResult : rulesResult;
 
     const durationMs = Date.now() - start;
-    this.historyTracker.record(toolName, filledArguments, result, durationMs);
+    this.historyTracker.record(toolName, finalArguments, result, durationMs);
     this.reportDecision(validationContext, result, durationMs);
 
     const guardResult = this.toGuardResult(result);
@@ -966,7 +966,7 @@ export class Veto {
           arguments: finalArguments,
           isCurrent,
           checkOutput: (output) => {
-            const outputResult = this.validateOutput(toolName, output, { arguments: filledArguments });
+            const outputResult = this.validateOutput(toolName, output, { arguments: finalArguments });
             if (outputResult.decision === 'block') {
               throw new Error(outputResult.reason ?? `Tool output blocked for ${toolName}`);
             }
