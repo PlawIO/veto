@@ -1015,7 +1015,7 @@ fn resolve_invocation_internal(
         });
     }
     if let Some(index) = words.script {
-        let script_path = cwd.join(&bash_argv[index]);
+        let script_path = full_path(cwd, &bash_argv[index]);
         return Ok(Invocation::ScriptFile {
             command: read_script(&script_path)?,
             script_path: script_path.to_string_lossy().to_string(),
@@ -1032,6 +1032,11 @@ fn resolve_invocation_internal(
         },
         _ => Invocation::Interactive { bash_argv, startup },
     })
+}
+
+/// A rule on /srv/jobs/ has to match `bash ./jobs/job.sh` as well as `bash jobs/job.sh`.
+fn full_path(cwd: &Path, name: &str) -> PathBuf {
+    cwd.join(name).components().collect()
 }
 
 /// Bash skips these bytes, so a rule has to see the text without them.
@@ -1059,14 +1064,14 @@ fn read_startup_file(bash_argv: &[String], index: usize, cwd: &Path) -> Result<S
     let path = match name.strip_prefix('~') {
         Some(rest) if rest.is_empty() || rest.starts_with('/') => {
             let home = env::var("HOME").context("HOME environment variable is not set")?;
-            cwd.join(home + rest)
+            full_path(cwd, &(home + rest))
         }
         Some(_) => {
             return Err(anyhow!(
                 "Veto can't tell which file {option} {name} is. Write its full path."
             ))
         }
-        None => cwd.join(name),
+        None => full_path(cwd, name),
     };
     let is_pipe = is_pipe(&path);
     let text = match fs::read(&path) {

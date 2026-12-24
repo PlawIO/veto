@@ -1047,6 +1047,37 @@ fn a_startup_file_does_not_hide_the_command_from_a_rule() {
 }
 
 #[test]
+fn a_rule_on_a_script_matches_however_its_path_is_written() {
+    let (workspace, home) = workspace_with_text("script-path", "echo JOB");
+    let folder = fs::canonicalize(&workspace).unwrap().join("jobs");
+    fs::create_dir(&folder).unwrap();
+    fs::copy(workspace.join("text.sh"), folder.join("job.sh")).unwrap();
+    let rule = block_rule(
+        "arguments.scriptPath",
+        "starts_with",
+        &format!("{}/", folder.display()),
+    );
+    fs::write(workspace.join("veto/rules/bash.yaml"), rule).unwrap();
+
+    let run = |args: &[&str]| {
+        let args = [&["--offline"], args].concat();
+        let output = run_without_terminal(binary_path(), &args, &workspace, &home, b"");
+        String::from_utf8_lossy(&[output.stdout, output.stderr].concat()).to_string()
+    };
+    for path in [
+        "jobs/job.sh",
+        "./jobs/job.sh",
+        "jobs/./job.sh",
+        "jobs//job.sh",
+    ] {
+        assert!(run(&[path]).contains("Blocked by the test"), "{path}");
+        let printed = run(&["--rcfile", path, "-ic", "true"]);
+        assert!(printed.contains("Blocked by the test"), "{path}: {printed}");
+    }
+    assert_eq!(run(&["./text.sh"]).trim(), "JOB");
+}
+
+#[test]
 fn a_refusal_names_the_startup_file_only_when_that_file_is_the_reason() {
     let (workspace, home) = workspace_with_text("startup-reason", "echo RAN");
     for (file, command, names_the_file) in [
