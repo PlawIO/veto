@@ -134,6 +134,8 @@ jobs:
         if: steps.changesets.outputs.hasChangesets == 'false'
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          # PyPI doesn't trust this workflow yet.
+          password: ${{ secrets.PYPI_TOKEN }}
           packages-dir: packages/sdk-python/dist
           skip-existing: true
 
@@ -225,5 +227,7 @@ jobs:
       - name: Publish Python SDK to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
+          # PyPI doesn't trust this workflow yet.
+          password: ${{ secrets.PYPI_TOKEN }}
           packages-dir: packages/sdk-python/dist
           skip-existing: true

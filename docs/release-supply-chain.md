@@ -1,6 +1,6 @@
 # Release Supply Chain
 
-Veto releases publish from `.github/workflows/release.yml` using short-lived OIDC credentials.
+Veto releases publish from `.github/workflows/release.yml`. npm accepts the workflow's short-lived OIDC credentials. PyPI still takes an API token.
 
 ## npm
 
@@ -16,12 +16,14 @@ After Trusted Publishing succeeds, disallow traditional npm publish tokens for t
 
 ## PyPI
 
-Configure PyPI Trusted Publishing for the `veto` project against:
+The workflow builds the Python distribution locally, then publishes it through `pypa/gh-action-pypi-publish@release/v1` with the API token in the `PYPI_TOKEN` secret. PyPI gets no attestations this way.
+
+To replace the token, configure PyPI Trusted Publishing for the `veto` project against:
 
 - Repository: `PlawIO/veto`
 - Workflow filename: `release.yml`
 
-The workflow builds the Python distribution locally, then publishes through `pypa/gh-action-pypi-publish@release/v1` without a password or API token. PyPI project attestations are created by that trusted publisher path.
+Then remove `password` from both PyPI steps in the workflow, delete the secret, and forbid `PYPI_TOKEN` in `scripts/check-release-supply-chain.mjs` again.
 
 ## Local Gate
 
@@ -39,4 +41,4 @@ pnpm smoke:release-artifacts
 
 The smoke test packs the public npm packages, installs the resulting tarballs into a clean project with lifecycle scripts disabled, imports the expected runtime surfaces, builds the Python wheel, installs it into a clean virtual environment, and imports the expected Python SDK surfaces.
 
-The hardening check fails if release publish tokens, `twine upload`, non-GitHub-hosted release runners, missing package provenance metadata, missing package smoke tests, or install-time npm lifecycle hooks are introduced.
+The hardening check fails if npm publish tokens, `twine upload`, non-GitHub-hosted release runners, missing package provenance metadata, missing package smoke tests, or install-time npm lifecycle hooks are introduced.

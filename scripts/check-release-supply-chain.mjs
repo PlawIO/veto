@@ -45,7 +45,6 @@ function listWorkspacePackageJsons() {
 function checkReleaseWorkflow() {
   const workflow = readText(RELEASE_WORKFLOW);
   const forbiddenPatterns = [
-    [/\bPYPI_TOKEN\b/, "PyPI API token"],
     [/\bTWINE_[A-Z_]+\b/, "twine credential env"],
     [/\btwine\s+upload\b/, "twine token upload"],
     [/secrets\.VETO_PAT\b/, "long-lived GitHub PAT"],
@@ -63,7 +62,7 @@ function checkReleaseWorkflow() {
     [/node-version:\s*24/g, "Node 24 for npm trusted publishing"],
     [/id-token:\s*write/g, "OIDC id-token permission"],
     [/NPM_CONFIG_PROVENANCE:\s*"true"/g, "npm provenance config"],
-    [/pypa\/gh-action-pypi-publish@release\/v1/g, "PyPI trusted publishing action"],
+    [/pypa\/gh-action-pypi-publish@release\/v1/g, "PyPI publishing action"],
     [/github\.ref == 'refs\/heads\/master'/g, "protected master ref guard"],
     [/smoke:release-artifacts/g, "package smoke installs before release publish"],
   ];

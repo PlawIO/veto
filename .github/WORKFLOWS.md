@@ -6,6 +6,8 @@ The two publishing jobs in `release.yml` stay on GitHub-hosted `ubuntu-latest` b
 
 Each public npm package must trust GitHub owner `PlawIO`, repository `veto`, workflow `release.yml`, with direct `npm publish` allowed and no environment name. Both release paths use Changesets, which calls npm to authenticate with OIDC and skips versions already published. Do not add `NPM_TOKEN` or `NODE_AUTH_TOKEN`; a stale token can prevent OIDC authentication.
 
+The Python package is published with the `PYPI_TOKEN` secret until PyPI trusts `release.yml` too. [Release Supply Chain](../docs/release-supply-chain.md#pypi) says how to replace it.
+
 GitHub manages CodeQL through repository settings, outside these workflow files. Its default setup uses the same `depot-ubuntu-24.04-4` label; keep that label configured in both GitHub and `.github/actionlint.yaml`.
 
 ## Release approval
