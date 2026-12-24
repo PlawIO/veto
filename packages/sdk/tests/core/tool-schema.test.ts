@@ -149,6 +149,19 @@ describe.each(WAYS)('a LangChain tool behind %s', (way, run) => {
     expect(ran.mock.calls.map(([{ amount }]) => amount)).toEqual([100, 200]);
   });
 
+  it.each([
+    ['not_exists', true],
+    ['not_equals', 'eu'],
+    ['not_in', ['eu']],
+  ])('stops a call that leaves out an argument with a default when a rule says %s', async (operator, value) => {
+    const [[, makeTool]] = KINDS;
+    const deploy = makeTool(z.object({ region: z.string().default('eu') }));
+
+    await run(makeVeto([block('region', operator, value)]), deploy, makeCall({}));
+
+    expect(ran).not.toHaveBeenCalled();
+  });
+
   it('hands on only what the model wrote, because LangChain adds the defaults', async () => {
     const [[, makeTool]] = KINDS;
     const deploy = makeTool(z4.object({ size: z4.string().transform((text) => text.length).default(3) }));
@@ -196,17 +209,43 @@ it('keeps what a LangChain callback changes away from the tool', async () => {
   expect(ran.mock.calls[0][0]).toEqual({ payment: { amount: 900 } });
 });
 
-it('checks the defaults that OpenAI Agents fills in', async () => {
-  const schema = z4.object({ app: z4.string(), target: z4.object({ env: z4.string().default('production') }) });
-  const deploy = {
-    type: 'function',
-    name: 'deploy',
-    parameters: z4.toJSONSchema(schema),
-    invoke: async (_context: unknown, input: string) => await ran(schema.parse(JSON.parse(input))),
-  };
-  const [checked] = makeVeto([block('target.env', 'equals', 'production')]).wrap([deploy]);
+it('counts a call once when other LangChain middleware adds to it', async () => {
+  const [[, makeTool]] = KINDS;
+  const veto = makeVeto([block('amount', 'greater_than', 0, {
+    id: 'one-a-minute',
+    rate_limits: [{ scope: 'global', max_calls: 1, window_seconds: 60 }],
+  })]);
+  const pay = makeTool(z.object({ amount: z.number().default(500), note: z.string().optional() }));
 
-  await expect(checked.invoke({}, '{"app":"shop","target":{}}')).rejects.toThrow('Stop this');
-  await checked.invoke({}, '{"app":"shop","target":{"env":"staging"}}');
-  expect(ran.mock.calls.map(([args]) => args)).toEqual([{ app: 'shop', target: { env: 'staging' } }]);
+  await createVetoLangChainMiddleware(veto).wrapToolCall({ toolCall: makeCall({}), tool: pay }, (request) => (
+    request.tool.invoke({ ...request.toolCall, args: { ...request.toolCall.args, note: 'checked' }, type: 'tool_call' })
+  ));
+
+  expect(ran.mock.calls.map(([args]) => args)).toEqual([{ amount: 500, note: 'checked' }]);
+});
+
+describe('a default that the tool never gets', () => {
+  const rule = block('dry_run', 'not_equals', true);
+
+  it('does not count in a JSON schema for OpenAI Agents', async () => {
+    const deploy = {
+      type: 'function',
+      name: 'deploy',
+      parameters: { type: 'object', properties: { dry_run: { type: 'boolean', default: true } } },
+      invoke: async (_context: unknown, input: string) => await ran(JSON.parse(input)),
+    };
+    const [checked] = makeVeto([rule]).wrap([deploy]);
+
+    await expect(checked.invoke({}, '{"app":"shop"}')).rejects.toThrow('Stop this');
+    expect(ran).not.toHaveBeenCalled();
+  });
+
+  it('does not count in a LangChain schema that is not one of Zod', async () => {
+    const validate = (value: object) => ({ value: { dry_run: true, ...value } });
+    const schema = { '~standard': { version: 1, vendor: 'other', validate } };
+    const [deploy] = makeVeto([rule]).wrap([KINDS[0][1](schema)]);
+
+    await expect(deploy.invoke(makeCall({ app: 'shop' }))).rejects.toThrow('Stop this');
+    expect(ran).not.toHaveBeenCalled();
+  });
 });

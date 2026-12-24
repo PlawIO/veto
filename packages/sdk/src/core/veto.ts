@@ -849,6 +849,7 @@ export class Veto {
       logger: this.logger,
       defaultDecision,
       ruleValidator: RULE_VALIDATOR,
+      checksElsewhere: this.validationMode !== 'local',
       onlyRecords: this.onlyRecords,
       otelTracer: this.otelTracer,
     });
@@ -2392,6 +2393,8 @@ export class Veto {
     context: ValidationContext
   ): Promise<string | null> {
     const counted = context.progress?.rateLimits;
+    if (counted?.has(rule.id)) return counted.get(rule.id) ?? null;
+
     const wasCounted = context.previousArguments !== undefined && this.matchesPreviousArguments(rule, context);
     if (wasCounted) return counted?.get(rule.id) ?? null;
 

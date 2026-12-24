@@ -28,6 +28,8 @@ export interface ValidationEngineOptions {
   defaultDecision: 'allow' | 'deny' | 'modify';
   /** Name of the validator that checks the rules. It runs once more when the arguments changed after it. */
   ruleValidator?: string;
+  /** True when a server or a model checks the rules. It gets each call once, as the model wrote it. */
+  checksElsewhere?: boolean;
   /** True in the modes that never stop a tool. */
   onlyRecords?: boolean;
   /** Optional OpenTelemetry tracer — no-op when null */
@@ -173,6 +175,7 @@ export class ValidationEngine {
   private readonly logger: Logger;
   private readonly defaultDecision: 'allow' | 'deny' | 'modify';
   private readonly ruleValidator?: string;
+  private readonly checksElsewhere: boolean;
   private readonly onlyRecords: boolean;
   private readonly otelTracer: VetoTracer | null;
 
@@ -180,6 +183,7 @@ export class ValidationEngine {
     this.logger = options.logger;
     this.defaultDecision = options.defaultDecision;
     this.ruleValidator = options.ruleValidator;
+    this.checksElsewhere = options.checksElsewhere ?? false;
     this.onlyRecords = options.onlyRecords ?? false;
     this.otelTracer = options.otelTracer ?? null;
   }
@@ -254,8 +258,9 @@ export class ValidationEngine {
    * Validators run in priority order. If any validator returns 'deny',
    * validation stops immediately and returns the denial. When a validator
    * changes the arguments, the rules check them again. When the program that
-   * made the call changes them, everything runs again. Rules check what the tool
-   * gets, and when its schema converts values, also what the model wrote.
+   * made the call changes them, everything runs again. When the tool's schema
+   * adds or converts values, the rules check what the tool gets and what the
+   * model wrote.
    *
    * @param given - Validation context
    * @returns Aggregated validation result
@@ -368,17 +373,16 @@ export class ValidationEngine {
       const again = checkedByRules && { previousArguments: checkedByRules.original, hasOnlyKnownValues: false };
       const args = passed.forRules(currentContext.arguments);
       checkedByRules = new CheckedArguments(args);
-      const call = await read?.(args);
-      if (!call) return await this.runValidator(rules, { ...currentContext, arguments: args, ...again }, validatorResults);
+      const converted = this.checksElsewhere ? undefined : (await read?.(args))?.converted;
+      if (!converted) return await this.runValidator(rules, { ...currentContext, arguments: args, ...again }, validatorResults);
 
-      const { converted, filled } = call;
       checkedByRules.converted = converted;
       const readContext = { ...currentContext, passedArguments: args };
       const result = await this.runValidator(rules, { ...readContext, arguments: converted, ...again }, validatorResults);
-      if (converted === filled || !isAllowed(result)) return result;
+      if (!isAllowed(result)) return result;
       const second = await this.runValidator(rules, {
         ...readContext,
-        arguments: filled,
+        arguments: args,
         previousArguments: converted,
         hasOnlyKnownValues: true,
       }, validatorResults);

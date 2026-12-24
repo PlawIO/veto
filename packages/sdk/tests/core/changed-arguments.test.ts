@@ -105,6 +105,21 @@ describe('arguments that the program changes while a call waits', () => {
       expect(veto.getHistoryStats()).toMatchObject({ allowedCalls: 0, deniedCalls: 1 });
     });
 
+    it('asks once about a call whose schema adds and converts values', async () => {
+      const { ran, veto } = await setUp(approver);
+      const schema = z.object({
+        amount: z.number().transform((dollars) => dollars * 100),
+        currency: z.string().default('USD'),
+      });
+      const [pay] = veto.wrap([tool(ran, { name: 'pay', description: 'Pays', schema })]);
+
+      await pay.invoke({ amount: 9 });
+
+      // Veto Cloud gets the call as the model wrote it.
+      expect(asked).toEqual([approver === 'Veto Cloud' ? 9 : 900]);
+      expect(ran.mock.calls[0][0]).toEqual({ amount: 900, currency: 'USD' });
+    });
+
     it('refuses the call when it changes and the tool adds a default', async () => {
       const { ran, veto } = await setUp(approver);
       const schema = z.object({ amount: z.number(), currency: z.string().default('USD') });

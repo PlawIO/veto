@@ -51,7 +51,7 @@ export interface WrapToolOptions {
 
 const FUNCTION_NAMES = ['func', 'invoke', 'handler', 'run', 'execute', 'call', '_call', 'runAsync'];
 
-/** LangChain and OpenAI Agents read the model's call with the tool's schema inside these. */
+/** LangChain reads the model's call with the tool's schema inside these. */
 const READING_FUNCTIONS = ['invoke', 'call'];
 
 type ToolFunction = (...passed: unknown[]) => unknown;

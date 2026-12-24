@@ -131,7 +131,7 @@ Each record includes:
 
 Veto runs a tool only with the arguments that were approved. If your program changes them while the call waits, Veto refuses the call and says so. Give each call its own arguments object, and don't reuse it for the next one.
 
-A reviewer can be asked twice about one call: when a validator of yours changes the arguments, when a tool passes other arguments on to its own function, or when Veto Cloud asks about a LangChain tool whose schema converts a value.
+A reviewer can be asked twice about one call: when a validator of yours changes the arguments, when a tool passes other arguments on to its own function, or, in Python, when Veto Cloud asks about a LangChain tool whose schema converts a value.
 
 In a LangChain agent, a reviewer can also edit a call with `humanInTheLoopMiddleware` (`HumanInTheLoopMiddleware` in Python). Veto checks the edited call too. List that middleware before Veto's: when it asks about each call separately (`per_call`), LangChain starts the call over after each answer, and Veto would count it twice.
 
