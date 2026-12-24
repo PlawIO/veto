@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -29,6 +30,22 @@ const API_KEY_NAMESPACE_SALT: &str = "veto-bash-cache-namespace:v1";
 const DEFAULT_POLICY_REFRESH_COOLDOWN_MS: u64 = 5_000;
 const FILE_LOCK_TIMEOUT_MS: u64 = 5_000;
 const FILE_LOCK_STALE_MS: u64 = 30_000;
+/// Bash's options that don't change where it finds the text to run.
+const PLAIN_LONG_OPTIONS: [&str; 12] = [
+    "debug",
+    "debugger",
+    "dump-po-strings",
+    "dump-strings",
+    "login",
+    "noediting",
+    "noprofile",
+    "norc",
+    "posix",
+    "pretty-print",
+    "restricted",
+    "verbose",
+];
+const PLAIN_SHORT_OPTIONS: &str = "abefhiklmnprtuvxBCDEHPT";
 
 #[derive(Clone, Debug)]
 struct WrapperOptions {
@@ -48,21 +65,46 @@ struct ParsedWrapperArgs {
 enum Invocation {
     Interactive {
         bash_argv: Vec<String>,
+        startup: Option<StartupFile>,
     },
     Command {
         bash_argv: Vec<String>,
+        startup: Option<StartupFile>,
         command: String,
     },
     ScriptFile {
         bash_argv: Vec<String>,
+        startup: Option<StartupFile>,
         command: String,
         script_path: String,
     },
     Stdin {
         bash_argv: Vec<String>,
+        startup: Option<StartupFile>,
         command: String,
         stdin_text: String,
     },
+}
+
+/// The file after `--rcfile` or `--init-file`, which bash runs before anything else.
+#[derive(Clone, Debug)]
+struct StartupFile {
+    /// Where the file is in bash's arguments.
+    index: usize,
+    path: PathBuf,
+    text: String,
+    /// A pipe is empty once it's read, so bash gets a copy of the text.
+    is_pipe: bool,
+}
+
+/// Where bash finds the text it runs, as positions in its arguments.
+#[derive(Default)]
+struct BashWords {
+    startup_file: Option<usize>,
+    command: Option<usize>,
+    script: Option<usize>,
+    reads_stdin: bool,
+    only_prints: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -152,7 +194,7 @@ struct DecisionCacheStore {
     entries: HashMap<String, DecisionCacheEntry>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PolicyConstraint {
     #[serde(rename = "argumentName")]
     argument_name: String,
@@ -177,10 +219,8 @@ struct PolicyConstraint {
     max_length: Option<usize>,
     #[serde(default)]
     regex: Option<String>,
-    #[serde(default)]
+    #[serde(rename = "enum", default)]
     enum_values: Option<Vec<String>>,
-    #[serde(rename = "enum", skip_deserializing)]
-    _enum_alias: Option<Vec<String>>,
     #[serde(rename = "in", default)]
     in_values: Option<Vec<Value>>,
     #[serde(rename = "notIn", default)]
@@ -197,90 +237,17 @@ struct PolicyConstraint {
     dynamic_minimum: Option<String>,
     #[serde(rename = "dynamicMaximum", default)]
     dynamic_maximum: Option<String>,
-}
-
-impl<'de> Deserialize<'de> for PolicyConstraint {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(Deserialize)]
-        struct RawPolicyConstraint {
-            #[serde(rename = "argumentName")]
-            argument_name: String,
-            enabled: bool,
-            #[serde(default)]
-            action: Option<String>,
-            #[serde(rename = "greaterThan", default)]
-            greater_than: Option<f64>,
-            #[serde(rename = "lessThan", default)]
-            less_than: Option<f64>,
-            #[serde(rename = "greaterThanOrEqual", default)]
-            greater_than_or_equal: Option<f64>,
-            #[serde(rename = "lessThanOrEqual", default)]
-            less_than_or_equal: Option<f64>,
-            #[serde(default)]
-            minimum: Option<f64>,
-            #[serde(default)]
-            maximum: Option<f64>,
-            #[serde(rename = "minLength", default)]
-            min_length: Option<usize>,
-            #[serde(rename = "maxLength", default)]
-            max_length: Option<usize>,
-            #[serde(default)]
-            regex: Option<String>,
-            #[serde(rename = "enum", default)]
-            enum_values: Option<Vec<String>>,
-            #[serde(rename = "in", default)]
-            in_values: Option<Vec<Value>>,
-            #[serde(rename = "notIn", default)]
-            not_in_values: Option<Vec<Value>>,
-            #[serde(rename = "minItems", default)]
-            min_items: Option<usize>,
-            #[serde(rename = "maxItems", default)]
-            max_items: Option<usize>,
-            #[serde(default)]
-            required: Option<bool>,
-            #[serde(rename = "notNull", default)]
-            not_null: Option<bool>,
-            #[serde(rename = "dynamicMinimum", default)]
-            dynamic_minimum: Option<String>,
-            #[serde(rename = "dynamicMaximum", default)]
-            dynamic_maximum: Option<String>,
-        }
-
-        let raw = RawPolicyConstraint::deserialize(deserializer)?;
-        Ok(Self {
-            argument_name: raw.argument_name,
-            enabled: raw.enabled,
-            action: raw.action,
-            greater_than: raw.greater_than,
-            less_than: raw.less_than,
-            greater_than_or_equal: raw.greater_than_or_equal,
-            less_than_or_equal: raw.less_than_or_equal,
-            minimum: raw.minimum,
-            maximum: raw.maximum,
-            min_length: raw.min_length,
-            max_length: raw.max_length,
-            regex: raw.regex,
-            enum_values: raw.enum_values,
-            _enum_alias: None,
-            in_values: raw.in_values,
-            not_in_values: raw.not_in_values,
-            min_items: raw.min_items,
-            max_items: raw.max_items,
-            required: raw.required,
-            not_null: raw.not_null,
-            dynamic_minimum: raw.dynamic_minimum,
-            dynamic_maximum: raw.dynamic_maximum,
-        })
-    }
+    /// Limits that only the server checks, such as `notRegex`.
+    #[serde(flatten)]
+    other: HashMap<String, Value>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CloudPolicy {
     #[serde(rename = "toolName")]
     tool_name: String,
+    #[serde(rename = "isActive", default)]
+    is_active: Option<bool>,
     mode: String,
     #[serde(default)]
     constraints: Vec<PolicyConstraint>,
@@ -324,6 +291,13 @@ struct CacheKeyInput {
     script_path: Option<String>,
     #[serde(rename = "vetoDir", skip_serializing_if = "Option::is_none")]
     veto_dir: Option<String>,
+    #[serde(rename = "agentId")]
+    agent_id: Option<String>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(rename = "userId")]
+    user_id: Option<String>,
+    role: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -388,6 +362,7 @@ struct LocalProject {
     veto_dir: PathBuf,
     rules_dir: PathBuf,
     recursive: bool,
+    mode: Option<String>,
 }
 
 /// Any other field is refused, so a misspelled `rules` can't turn the rules off.
@@ -510,10 +485,33 @@ impl LocalRule {
 }
 
 impl LocalCondition {
+    /// Only the SDKs know the time and the day.
+    fn needs_time(&self) -> bool {
+        self.field == "context" || self.field.starts_with("context.")
+    }
+
+    /// Whether `not_equals` and `not_in` let a value pass. Names match whatever their case, as in the SDKs.
+    /// Arguments don't, because a rule that lets only `rm /tmp/a` pass has to stop `rm /tmp/A`.
+    fn accepts(&self, value: &Value, allowed: &Value) -> bool {
+        const NAMES: [&str; 5] = ["tool_name", "agent_id", "session_id", "user_id", "role"];
+        if NAMES.contains(&self.field.as_str()) {
+            is_same(value, allowed)
+        } else {
+            value == allowed
+        }
+    }
+
     fn find_problem(&self) -> Option<String> {
         let LocalCondition {
-            operator, value, ..
+            field,
+            operator,
+            value,
         } = self;
+        if self.needs_time() {
+            return Some(format!(
+                "uses the field \"{field}\", which veto-bash can't check. Only the SDKs know the time and the day."
+            ));
+        }
         match (operator.as_str(), value) {
             ("equals" | "not_equals", _)
             | ("contains" | "not_contains" | "starts_with" | "ends_with", Value::String(_))
@@ -548,8 +546,13 @@ fn run_wrapper_command(args: Vec<String>) -> Result<()> {
     let parsed = parse_wrapper_args(&args)?;
     let cwd = env::current_dir().context("Failed to determine current working directory")?;
     let invocation = resolve_invocation(&parsed.bash_argv, &cwd, true)?;
-    let result =
-        execute_guarded_bash(invocation, &parsed.options, cwd, ExecutionMode::Passthrough)?;
+    let result = execute_guarded_bash(
+        invocation,
+        &parsed.options,
+        &cwd,
+        &cwd,
+        ExecutionMode::Passthrough,
+    )?;
     exit_with_result(result)
 }
 
@@ -780,8 +783,14 @@ fn handle_mcp_tools_call(
         .unwrap_or_else(|| current_dir.to_path_buf());
     let invocation = resolve_invocation_with_supplied_stdin(&bash_argv, &cwd, stdin_text)
         .map_err(|error| McpCallError::InvalidRequest(error.to_string()))?;
-    let result = execute_guarded_bash(invocation, &parsed.options, cwd, ExecutionMode::Capture)
-        .map_err(|error| McpCallError::ToolFailure(error.to_string()))?;
+    let result = execute_guarded_bash(
+        invocation,
+        &parsed.options,
+        current_dir,
+        &cwd,
+        ExecutionMode::Capture,
+    )
+    .map_err(|error| McpCallError::ToolFailure(error.to_string()))?;
     Ok(mcp_tools_call_result_response(id.clone(), result))
 }
 
@@ -830,7 +839,8 @@ fn mcp_error_response(id: Value, code: i32, message: &str) -> Value {
 fn parse_wrapper_args(args: &[String]) -> Result<ParsedWrapperArgs> {
     let mut api_key = env::var("VETO_API_KEY").ok();
     let mut api_url = env::var("VETO_API_URL").unwrap_or_else(|_| DEFAULT_API_URL.to_string());
-    let mut cache_ttl_seconds = 60_u64;
+    // A remembered answer hides repeats from limits on calls and from an emergency stop.
+    let mut cache_ttl_seconds = 0_u64;
     let mut offline = false;
     let mut index = 0;
 
@@ -889,12 +899,71 @@ fn parse_wrapper_args(args: &[String]) -> Result<ParsedWrapperArgs> {
     })
 }
 
-fn has_short_option_bundle(arg: &str) -> bool {
-    arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1
+/// Reads the options in the order of parse_long_options and parse_shell_options in bash's shell.c.
+fn find_bash_words(bash_argv: &[String]) -> Result<BashWords> {
+    let mut words = BashWords::default();
+    let mut index = 0;
+
+    while let Some(word) = bash_argv.get(index).filter(|word| word.starts_with('-')) {
+        let name = word.strip_prefix("--").unwrap_or(&word[1..]);
+        match name {
+            "rcfile" | "init-file" => {
+                index += 1;
+                if index == bash_argv.len() {
+                    return Err(anyhow!("Missing file after {word}"));
+                }
+                words.startup_file = Some(index);
+            }
+            "help" | "version" => words.only_prints = true,
+            name if PLAIN_LONG_OPTIONS.contains(&name) => {}
+            _ if word.starts_with("--") && word != "--" => return Err(unreadable_option(word)),
+            _ => break,
+        }
+        index += 1;
+    }
+    if words.only_prints {
+        return Ok(words);
+    }
+
+    let mut has_command = false;
+    while let Some(group) = bash_argv
+        .get(index)
+        .filter(|word| word.starts_with(['-', '+']))
+    {
+        index += 1;
+        if group == "-" || group == "--" {
+            break;
+        }
+        if group.starts_with("--") {
+            return Err(unreadable_option(group));
+        }
+        for letter in group[1..].chars() {
+            match letter {
+                'c' => has_command = true,
+                's' => words.reads_stdin = true,
+                'o' | 'O' => index = bash_argv.len().min(index + 1),
+                letter if PLAIN_SHORT_OPTIONS.contains(letter) => {}
+                letter => return Err(unreadable_option(&format!("{}{letter}", &group[..1]))),
+            }
+        }
+    }
+
+    if has_command {
+        if index == bash_argv.len() {
+            return Err(anyhow!("Missing command after -c"));
+        }
+        words.command = Some(index);
+    } else if !words.reads_stdin && index < bash_argv.len() {
+        words.script = Some(index);
+    }
+    Ok(words)
 }
 
-fn bundle_includes(arg: &str, needle: char) -> bool {
-    has_short_option_bundle(arg) && arg[1..].chars().any(|value| value == needle)
+fn unreadable_option(option: &str) -> anyhow::Error {
+    anyhow!(
+        "Veto can't tell what bash would run, because it doesn't know the option {option} in this place. \
+         Leave it out, or put long options such as --norc before short ones such as -c."
+    )
 }
 
 fn resolve_invocation_with_supplied_stdin(
@@ -902,7 +971,7 @@ fn resolve_invocation_with_supplied_stdin(
     cwd: &Path,
     stdin_override: Option<String>,
 ) -> Result<Invocation> {
-    resolve_invocation_internal(bash_argv, cwd, stdin_override, false)
+    resolve_invocation_internal(bash_argv, cwd, stdin_override)
 }
 
 fn resolve_invocation(
@@ -917,145 +986,201 @@ fn resolve_invocation(
     } else {
         None
     };
-    resolve_invocation_internal(bash_argv, cwd, stdin_override, true)
+    resolve_invocation_internal(bash_argv, cwd, stdin_override)
 }
 
 fn resolve_invocation_internal(
     bash_argv: &[String],
     cwd: &Path,
     stdin_text: Option<String>,
-    stdin_tty_fallback: bool,
 ) -> Result<Invocation> {
-    let long_options_with_value = ["--rcfile", "--init-file"];
-    let standalone_long_options = ["--debugger", "--dump-po-strings", "--dump-strings"];
-    let short_options_with_value = ["-O", "+O", "-o", "+o"];
-    let standalone_short_options = ["-D"];
-    let mut options_ended = false;
-    let mut stdin_mode = false;
-    let mut index = 0;
-
-    while index < bash_argv.len() {
-        let arg = &bash_argv[index];
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            index += 1;
-            continue;
-        }
-
-        if !options_ended && (arg == "-c" || bundle_includes(arg, 'c')) {
-            let command = bash_argv
-                .get(index + 1)
-                .cloned()
-                .ok_or_else(|| anyhow!("Missing command after -c"))?;
-            return Ok(Invocation::Command {
-                bash_argv: bash_argv.to_vec(),
-                command,
-            });
-        }
-
-        if !options_ended && (arg == "-s" || bundle_includes(arg, 's')) {
-            stdin_mode = true;
-            index += 1;
-            continue;
-        }
-
-        if !options_ended && short_options_with_value.contains(&arg.as_str()) {
-            index += 2;
-            continue;
-        }
-
-        if !options_ended && long_options_with_value.contains(&arg.as_str()) {
-            index += 2;
-            continue;
-        }
-
-        if !options_ended && (arg.starts_with("--rcfile=") || arg.starts_with("--init-file=")) {
-            index += 1;
-            continue;
-        }
-
-        if !options_ended
-            && (standalone_long_options.contains(&arg.as_str())
-                || standalone_short_options.contains(&arg.as_str()))
-        {
-            index += 1;
-            continue;
-        }
-
-        if !options_ended && arg.starts_with('-') {
-            index += 1;
-            continue;
-        }
-
-        if stdin_mode {
-            index += 1;
-            continue;
-        }
-
-        let script_path = cwd.join(arg);
-        let command = fs::read_to_string(&script_path)
-            .with_context(|| format!("Failed to read bash script {}", script_path.display()))?;
-        return Ok(Invocation::ScriptFile {
-            bash_argv: bash_argv.to_vec(),
-            command,
-            script_path: script_path.to_string_lossy().to_string(),
+    let words = find_bash_words(bash_argv)?;
+    let bash_argv = bash_argv.to_vec();
+    if words.only_prints {
+        return Ok(Invocation::Interactive {
+            bash_argv,
+            startup: None,
         });
     }
 
-    if stdin_mode {
-        if let Some(stdin_text) = stdin_text {
-            return Ok(Invocation::Stdin {
-                bash_argv: bash_argv.to_vec(),
-                command: stdin_text.clone(),
-                stdin_text,
-            });
-        }
-        if stdin_tty_fallback {
-            return Ok(Invocation::Interactive {
-                bash_argv: bash_argv.to_vec(),
-            });
-        }
+    let startup = words
+        .startup_file
+        .map(|index| read_startup_file(&bash_argv, index, cwd))
+        .transpose()?;
+    if let Some(index) = words.command {
+        return Ok(Invocation::Command {
+            command: bash_argv[index].clone(),
+            bash_argv,
+            startup,
+        });
     }
-
-    Ok(Invocation::Interactive {
-        bash_argv: bash_argv.to_vec(),
+    if let Some(index) = words.script {
+        let script_path = cwd.join(&bash_argv[index]);
+        return Ok(Invocation::ScriptFile {
+            command: read_script(&script_path)?,
+            script_path: script_path.to_string_lossy().to_string(),
+            bash_argv,
+            startup,
+        });
+    }
+    Ok(match stdin_text {
+        Some(stdin_text) if words.reads_stdin || !stdin_text.is_empty() => Invocation::Stdin {
+            command: without_nul_bytes(&stdin_text),
+            stdin_text,
+            bash_argv,
+            startup,
+        },
+        _ => Invocation::Interactive { bash_argv, startup },
     })
 }
 
-fn validation_args_from_invocation(invocation: &Invocation, cwd: &Path) -> Option<ValidationArgs> {
-    match invocation {
-        Invocation::Interactive { .. } => None,
-        Invocation::Command { bash_argv, command } => Some(ValidationArgs {
-            command: command.clone(),
-            cwd: cwd.to_string_lossy().to_string(),
-            argv: bash_argv.clone(),
-            shell_mode: "command".to_string(),
-            script_path: None,
-            stdin: None,
-        }),
-        Invocation::ScriptFile {
-            bash_argv,
+/// Bash skips these bytes, so a rule has to see the text without them.
+fn without_nul_bytes(text: &str) -> String {
+    text.replace('\0', "")
+}
+
+fn read_script(script_path: &Path) -> Result<String> {
+    let name = script_path.display();
+    if is_pipe(script_path) {
+        return Err(anyhow!(
+            "{name} is a pipe, so bash would read other text from it than Veto checked. \
+             Save the script to a file, or send it to bash -s."
+        ));
+    }
+    fs::read_to_string(script_path)
+        .map(|text| without_nul_bytes(&text))
+        .with_context(|| format!("Failed to read bash script {name}"))
+}
+
+/// A file that isn't there has no text, because bash then has nothing to run from it.
+fn read_startup_file(bash_argv: &[String], index: usize, cwd: &Path) -> Result<StartupFile> {
+    let option = &bash_argv[index - 1];
+    let name = &bash_argv[index];
+    let path = match name.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => {
+            let home = env::var("HOME").context("HOME environment variable is not set")?;
+            cwd.join(home + rest)
+        }
+        Some(_) => {
+            return Err(anyhow!(
+                "Veto can't tell which file {option} {name} is. Write its full path."
+            ))
+        }
+        None => cwd.join(name),
+    };
+    let is_pipe = is_pipe(&path);
+    let text = match fs::read(&path) {
+        Ok(bytes) => without_nul_bytes(&String::from_utf8_lossy(&bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(error) => {
+            return Err(anyhow!(
+                "Veto can't read {}, which bash would run first: {error}. Fix the file, or leave out {option}.",
+                path.display()
+            ))
+        }
+    };
+    Ok(StartupFile {
+        index,
+        path,
+        text,
+        is_pipe,
+    })
+}
+
+fn is_pipe(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.file_type().is_fifo())
+}
+
+impl Invocation {
+    fn argv_and_startup(&self) -> (&[String], Option<&StartupFile>) {
+        match self {
+            Invocation::Interactive { bash_argv, startup }
+            | Invocation::Command {
+                bash_argv, startup, ..
+            }
+            | Invocation::ScriptFile {
+                bash_argv, startup, ..
+            }
+            | Invocation::Stdin {
+                bash_argv, startup, ..
+            } => (bash_argv, startup.as_ref()),
+        }
+    }
+
+    /// Bash reads its files again, so they have to hold the text that was checked.
+    fn refuse_changed_files(&self, cwd: &Path) -> Result<()> {
+        let mut changed = None;
+        if let Invocation::ScriptFile {
             command,
             script_path,
-        } => Some(ValidationArgs {
-            command: command.clone(),
-            cwd: cwd.to_string_lossy().to_string(),
-            argv: bash_argv.clone(),
-            shell_mode: "script-file".to_string(),
-            script_path: Some(script_path.clone()),
-            stdin: None,
-        }),
-        Invocation::Stdin {
-            bash_argv, command, ..
-        } => Some(ValidationArgs {
-            command: command.clone(),
-            cwd: cwd.to_string_lossy().to_string(),
-            argv: bash_argv.clone(),
-            shell_mode: "stdin".to_string(),
-            script_path: None,
-            stdin: Some(true),
-        }),
+            ..
+        } = self
+        {
+            let script_path = Path::new(script_path);
+            if read_script(script_path)? != *command {
+                changed = Some(script_path);
+            }
+        }
+        let (bash_argv, startup) = self.argv_and_startup();
+        if let Some(startup) = startup.filter(|startup| !startup.is_pipe) {
+            if read_startup_file(bash_argv, startup.index, cwd)?.text != startup.text {
+                changed = Some(&startup.path);
+            }
+        }
+        match changed {
+            Some(path) => Err(anyhow!(
+                "{} changed while Veto was checking it, so nothing ran. Run the command again.",
+                path.display()
+            )),
+            None => Ok(()),
+        }
     }
+}
+
+/// Returns every text that has to be allowed before bash runs, and the startup file if the text includes it.
+/// A command is checked on its own too, so that the file can't keep a rule such as `starts_with` from matching it.
+fn validation_args_from_invocation<'a>(
+    invocation: &'a Invocation,
+    cwd: &Path,
+) -> Vec<(ValidationArgs, Option<&'a StartupFile>)> {
+    let (bash_argv, startup) = invocation.argv_and_startup();
+    let (command, shell_mode, script_path, stdin) = match invocation {
+        Invocation::Interactive { .. } => (None, "", None, None),
+        Invocation::Command { command, .. } => (Some(command), "command", None, None),
+        Invocation::ScriptFile {
+            command,
+            script_path,
+            ..
+        } => (
+            Some(command),
+            "script-file",
+            Some(script_path.clone()),
+            None,
+        ),
+        Invocation::Stdin { command, .. } => (Some(command), "stdin", None, Some(true)),
+    };
+    let args = |command: String, shell_mode: &str, script_path| ValidationArgs {
+        command,
+        cwd: cwd.to_string_lossy().to_string(),
+        argv: bash_argv.to_vec(),
+        shell_mode: shell_mode.to_string(),
+        script_path,
+        stdin,
+    };
+
+    let mut checks = Vec::new();
+    if let Some(command) = command {
+        checks.push((args(command.clone(), shell_mode, script_path), None));
+    }
+    if let Some(startup) = startup.filter(|startup| !startup.text.is_empty()) {
+        let text = match command {
+            Some(command) => format!("{}\n{command}", startup.text),
+            None => startup.text.clone(),
+        };
+        let path = startup.path.to_string_lossy().to_string();
+        checks.push((args(text, "script-file", Some(path)), Some(startup)));
+    }
+    checks
 }
 
 fn validation_context_from_args(args: &ValidationArgs) -> ValidationContext {
@@ -1085,29 +1210,25 @@ enum GuardedExecutionResult {
 fn execute_guarded_bash(
     invocation: Invocation,
     options: &WrapperOptions,
-    cwd: PathBuf,
+    start_dir: &Path,
+    cwd: &Path,
     mode: ExecutionMode,
 ) -> Result<GuardedExecutionResult> {
     let current_exe = env::current_exe().context("Failed to determine current executable")?;
     let real_bash = resolve_real_bash()?;
 
-    match (&invocation, &mode) {
-        (Invocation::Interactive { bash_argv }, ExecutionMode::Passthrough) => {
-            return exec_passthrough(&real_bash, bash_argv, None, &cwd)
-                .map(GuardedExecutionResult::ExecutedPassthrough);
-        }
-        (Invocation::Interactive { .. }, _) => {
-            return Ok(GuardedExecutionResult::Denied(
-                "[veto-bash] Interactive bash sessions are not exposed through MCP mode."
-                    .to_string(),
-            ));
-        }
-        _ => {}
+    let is_session = matches!(invocation, Invocation::Interactive { .. });
+    if is_session && matches!(mode, ExecutionMode::Capture) {
+        return Ok(GuardedExecutionResult::Denied(
+            "[veto-bash] Interactive bash sessions are not exposed through MCP mode.".to_string(),
+        ));
+    }
+    let checks = validation_args_from_invocation(&invocation, cwd);
+    // Nothing checks what's typed in a terminal, so checking its startup file would only keep editors from opening one.
+    if checks.is_empty() || (is_session && io::stdin().is_terminal()) {
+        return run_bash(&invocation, &real_bash, cwd, mode);
     }
 
-    let validation_args = validation_args_from_invocation(&invocation, &cwd)
-        .ok_or_else(|| anyhow!("Missing validation args"))?;
-    let validation_context = validation_context_from_args(&validation_args);
     let api_key_namespace = derive_api_key_namespace(options.api_key.as_deref())?;
     let requested_mode = if options.offline {
         "offline"
@@ -1116,80 +1237,131 @@ fn execute_guarded_bash(
     } else {
         "local"
     };
-    let local_project = find_local_project(&cwd)?;
-    let cache_key = CacheKeyInput {
-        requested_mode: requested_mode.to_string(),
-        api_url: Some(options.api_url.clone()),
-        api_key_namespace: api_key_namespace.clone(),
-        command: validation_args.command.clone(),
-        cwd: validation_args.cwd.clone(),
-        bash_argv: validation_args.argv.clone(),
-        shell_mode: validation_args.shell_mode.clone(),
-        script_path: validation_args.script_path.clone(),
-        veto_dir: local_project
-            .as_ref()
-            .map(|project| project.veto_dir.to_string_lossy().to_string()),
-    };
+    let local_projects = find_local_projects(start_dir, cwd)?;
+    for (validation_args, startup) in &checks {
+        let validation_context = validation_context_from_args(validation_args);
+        let cache_key = CacheKeyInput {
+            requested_mode: requested_mode.to_string(),
+            api_url: Some(options.api_url.clone()),
+            api_key_namespace: api_key_namespace.clone(),
+            command: validation_args.command.clone(),
+            cwd: validation_args.cwd.clone(),
+            bash_argv: validation_args.argv.clone(),
+            shell_mode: validation_args.shell_mode.clone(),
+            script_path: validation_args.script_path.clone(),
+            veto_dir: local_projects
+                .first()
+                .map(|project| project.veto_dir.to_string_lossy().to_string()),
+            agent_id: validation_context.agent_id.clone(),
+            session_id: validation_context.session_id.clone(),
+            user_id: validation_context.user_id.clone(),
+            role: validation_context.role.clone(),
+        };
 
-    if options.cache_ttl_seconds > 0 {
-        if let Some(cached) = load_cached_decision(&cache_key)? {
-            return apply_terminal_decision(cached, &invocation, &real_bash, &cwd, mode);
+        let cached = if options.cache_ttl_seconds > 0 {
+            load_cached_decision(&cache_key)?
+        } else {
+            None
+        };
+        let decision = match cached {
+            Some(cached) => cached,
+            None => {
+                let decision = decide(
+                    validation_args,
+                    &validation_context,
+                    options,
+                    &local_projects,
+                    api_key_namespace.as_deref(),
+                    &current_exe,
+                )?;
+                append_audit_event(
+                    &decision,
+                    validation_args,
+                    options,
+                    api_key_namespace.as_deref(),
+                )?;
+                maybe_spawn_audit_flush(&current_exe, options, api_key_namespace.as_deref())?;
+                if should_cache_decision(options.cache_ttl_seconds, &decision) {
+                    store_cached_decision(&cache_key, &decision, options.cache_ttl_seconds)?;
+                }
+                decision
+            }
+        };
+        if decision.decision != "allow" {
+            let mut message = format_decision_message(&decision);
+            if let Some(startup) = startup {
+                message.push_str(&format!(
+                    "[veto-bash] This is about {}, which bash runs first. Change that file, or leave it out.\n",
+                    startup.path.display()
+                ));
+            }
+            return Ok(GuardedExecutionResult::Denied(message));
         }
     }
 
-    let terminal_decision = decide(
-        &validation_args,
-        &validation_context,
-        options,
-        local_project.as_ref(),
-        api_key_namespace.as_deref(),
-        &current_exe,
-    )?;
-
-    append_audit_event(
-        &terminal_decision,
-        &validation_args,
-        options,
-        api_key_namespace.as_deref(),
-    )?;
-    maybe_spawn_audit_flush(&current_exe, options, api_key_namespace.as_deref())?;
-
-    if should_cache_decision(options.cache_ttl_seconds, &terminal_decision) {
-        store_cached_decision(&cache_key, &terminal_decision, options.cache_ttl_seconds)?;
-    }
-
-    apply_terminal_decision(terminal_decision, &invocation, &real_bash, &cwd, mode)
+    invocation.refuse_changed_files(cwd)?;
+    run_bash(&invocation, &real_bash, cwd, mode)
 }
 
-fn apply_terminal_decision(
-    decision: TerminalDecision,
+fn run_bash(
     invocation: &Invocation,
     real_bash: &Path,
     cwd: &Path,
     mode: ExecutionMode,
 ) -> Result<GuardedExecutionResult> {
-    if decision.decision != "allow" {
-        return Ok(GuardedExecutionResult::Denied(format_decision_message(
-            &decision,
-        )));
+    let (bash_argv, startup) = invocation.argv_and_startup();
+    let mut bash_argv = bash_argv.to_vec();
+    let mut copy = None;
+    if let Some(startup) = startup.filter(|startup| startup.is_pipe) {
+        let file = PrivateCopy::of(&startup.text)?;
+        bash_argv[startup.index] = file.path.to_string_lossy().to_string();
+        copy = Some(file);
     }
-
-    let bash_argv = match invocation {
-        Invocation::Interactive { bash_argv }
-        | Invocation::Command { bash_argv, .. }
-        | Invocation::ScriptFile { bash_argv, .. }
-        | Invocation::Stdin { bash_argv, .. } => bash_argv,
-    };
     let stdin_text = match invocation {
         Invocation::Stdin { stdin_text, .. } => Some(stdin_text.as_str()),
+        Invocation::Interactive { .. } if !io::stdin().is_terminal() => Some(""),
         _ => None,
     };
 
-    match mode {
-        ExecutionMode::Passthrough => exec_passthrough(real_bash, bash_argv, stdin_text, cwd)
+    let result = match mode {
+        ExecutionMode::Passthrough => exec_passthrough(real_bash, &bash_argv, stdin_text, cwd)
             .map(GuardedExecutionResult::ExecutedPassthrough),
-        ExecutionMode::Capture => exec_capture(real_bash, bash_argv, stdin_text, cwd)
+        ExecutionMode::Capture => exec_capture(real_bash, &bash_argv, stdin_text, cwd)
             .map(GuardedExecutionResult::ExecutedCapture),
+    };
+    drop(copy);
+    result
+}
+
+/// A copy of text that bash can't read again. Only this user can read it, and it's gone when bash ends.
+struct PrivateCopy {
+    path: PathBuf,
+}
+
+impl PrivateCopy {
+    fn of(text: &str) -> Result<Self> {
+        let path = home_relative(&format!(
+            ".veto/cache/startup-{}-{}.sh",
+            process::id(),
+            now_ms()
+        ))?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)?;
+        let copy = Self { path };
+        file.write_all(text.as_bytes())?;
+        Ok(copy)
+    }
+}
+
+impl Drop for PrivateCopy {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -1197,15 +1369,20 @@ fn decide(
     validation_args: &ValidationArgs,
     validation_context: &ValidationContext,
     options: &WrapperOptions,
-    local_project: Option<&LocalProject>,
+    local_projects: &[LocalProject],
     api_key_namespace: Option<&str>,
     current_exe: &Path,
 ) -> Result<TerminalDecision> {
+    let evaluate_locally = |source: &str| {
+        evaluate_local_projects(local_projects, validation_args, validation_context, source)
+    };
     if options.offline {
-        let project = local_project.ok_or_else(|| {
-            anyhow!("Offline mode requested but no local veto/veto.config.yaml was found.")
-        })?;
-        return evaluate_local_project(project, validation_args, "local");
+        if local_projects.is_empty() {
+            return Err(anyhow!(
+                "Offline mode requested but no local veto/veto.config.yaml was found."
+            ));
+        }
+        return evaluate_locally("local");
     }
 
     if let Some(api_key) = options.api_key.as_deref() {
@@ -1214,38 +1391,28 @@ fn decide(
             .as_ref()
             .and_then(|state| state.policy_if_usable())
         {
-            let local_result = evaluate_cloud_policy(validation_args, policy)?;
-            if let Some(decision) = local_result {
-                return Ok(TerminalDecision {
-                    decision: decision.decision,
-                    reason: decision.reason,
-                    denial: decision.denial,
-                    source: "cloud-policy-cache".to_string(),
-                    from_approval_flow: false,
-                });
+            if let Some(refusal) = refuse_by_cached_policy(validation_args, policy)? {
+                return Ok(refusal);
             }
         }
 
         match validate_with_cloud(options, api_key, validation_args, validation_context) {
             Ok(response) => return resolve_cloud_response(response, options, api_key),
             Err(error) if error.network => {
-                if let Some(project) = local_project {
-                    let mut decision =
-                        evaluate_local_project(project, validation_args, "cloud-fallback-local")?;
-                    decision.source = "cloud-fallback-local".to_string();
-                    return Ok(decision);
+                if local_projects.is_empty() {
+                    return Err(anyhow!(
+                        "Cloud validation failed and no local veto project was found: {}",
+                        error.message
+                    ));
                 }
-                return Err(anyhow!(
-                    "Cloud validation failed and no local veto project was found: {}",
-                    error.message
-                ));
+                return evaluate_locally("cloud-fallback-local");
             }
             Err(error) => return Err(anyhow!("Cloud validation failed: {}", error.message)),
         }
     }
 
-    if let Some(project) = local_project {
-        return evaluate_local_project(project, validation_args, "local");
+    if !local_projects.is_empty() {
+        return evaluate_locally("local");
     }
 
     Err(anyhow!(
@@ -1405,15 +1572,25 @@ fn maybe_get_cloud_policy(
 }
 
 fn supported_cloud_policy(policy: &CloudPolicy) -> bool {
-    policy.mode == "deterministic"
+    policy.is_active != Some(false)
+        && policy.mode == "deterministic"
         && policy.session_constraints.is_none()
         && policy.rate_limits.is_none()
-        && policy.constraints.iter().all(|constraint| {
-            constraint.dynamic_minimum.is_none() && constraint.dynamic_maximum.is_none()
-        })
 }
 
-fn evaluate_cloud_policy(
+impl PolicyConstraint {
+    /// True when the server refuses every command that fails this limit. Otherwise only the server can tell.
+    fn can_refuse(&self) -> bool {
+        self.enabled
+            && matches!(self.action.as_deref(), None | Some("deny"))
+            && self.dynamic_minimum.is_none()
+            && self.dynamic_maximum.is_none()
+            && self.other.values().all(Value::is_null)
+    }
+}
+
+/// Never allows a command, because the server also checks what a cached policy can't know, such as an emergency stop.
+fn refuse_by_cached_policy(
     validation_args: &ValidationArgs,
     policy: &CloudPolicy,
 ) -> Result<Option<TerminalDecision>> {
@@ -1422,20 +1599,15 @@ fn evaluate_cloud_policy(
     }
 
     let args_value = serde_json::to_value(validation_args)?;
-    let mut validations = Vec::new();
-    for constraint in &policy.constraints {
-        if !constraint.enabled {
-            continue;
-        }
-        let field_value = args_value.get(&constraint.argument_name).cloned();
-        let outcome = evaluate_constraint(field_value.as_ref(), constraint)?;
-        validations.push(outcome.clone());
+    for constraint in policy
+        .constraints
+        .iter()
+        .filter(|constraint| constraint.can_refuse())
+    {
+        let outcome = evaluate_constraint(args_value.get(&constraint.argument_name), constraint)?;
         if !outcome.passed {
-            if outcome.decision == "require_approval" {
-                return Ok(None);
-            }
             return Ok(Some(TerminalDecision {
-                decision: "deny".to_string(),
+                decision: outcome.decision,
                 reason: Some(format!(
                     "Argument '{}' failed: {}",
                     constraint.argument_name,
@@ -1449,15 +1621,7 @@ fn evaluate_cloud_policy(
             }));
         }
     }
-
-    let _ = validations;
-    Ok(Some(TerminalDecision {
-        decision: "allow".to_string(),
-        reason: None,
-        denial: None,
-        source: "cloud-policy-cache".to_string(),
-        from_approval_flow: false,
-    }))
+    Ok(None)
 }
 
 #[derive(Clone, Debug)]
@@ -1576,36 +1740,39 @@ fn evaluate_constraint(
     }
 
     if let Some(string) = value.as_str() {
+        // The server counts UTF-16 units, as JavaScript does.
+        let length = string.encode_utf16().count();
         if let Some(min) = constraint.min_length {
-            if string.len() < min {
+            if length < min {
                 return Ok(ConstraintOutcome {
                     passed: false,
                     decision: constraint
                         .action
                         .clone()
                         .unwrap_or_else(|| "deny".to_string()),
-                    reason: Some(format!(
-                        "length {} is less than minimum {min}",
-                        string.len()
-                    )),
+                    reason: Some(format!("length {length} is less than minimum {min}")),
                 });
             }
         }
         if let Some(max) = constraint.max_length {
-            if string.len() > max {
+            if length > max {
                 return Ok(ConstraintOutcome {
                     passed: false,
                     decision: constraint
                         .action
                         .clone()
                         .unwrap_or_else(|| "deny".to_string()),
-                    reason: Some(format!("length {} exceeds maximum {max}", string.len())),
+                    reason: Some(format!("length {length} exceeds maximum {max}")),
                 });
             }
         }
-        if let Some(regex_source) = constraint.regex.as_ref() {
-            let regex = Regex::new(regex_source)
-                .with_context(|| format!("Invalid regex pattern in policy: {regex_source}"))?;
+        // The server's patterns are JavaScript. It decides where they can mean something else here.
+        let pattern = constraint
+            .regex
+            .as_ref()
+            .filter(|_| string.is_ascii())
+            .and_then(|source| Some((source, Regex::new(source).ok()?)));
+        if let Some((regex_source, regex)) = pattern {
             if !regex.is_match(string) {
                 return Ok(ConstraintOutcome {
                     passed: false,
@@ -1696,13 +1863,18 @@ fn evaluate_constraint(
     })
 }
 
-fn evaluate_local_project(
-    project: &LocalProject,
+/// Applies the rules of every project as one set, so a command runs only when no project stops it.
+fn evaluate_local_projects(
+    projects: &[LocalProject],
     validation_args: &ValidationArgs,
+    validation_context: &ValidationContext,
     source: &str,
 ) -> Result<TerminalDecision> {
-    let rules = load_local_rules(project)?;
-    let context = json!({ "arguments": validation_args });
+    let mut rules = Vec::new();
+    for project in projects {
+        rules.extend(load_local_rules(project)?);
+    }
+    let context = rule_context(validation_args, validation_context)?;
     let mut first_block: Option<&LocalRule> = None;
     let mut first_approval: Option<&LocalRule> = None;
     let mut first_allow: Option<&LocalRule> = None;
@@ -1803,14 +1975,40 @@ fn evaluate_local_project(
     })
 }
 
+/// The fields a rule can name, as in the SDKs.
+fn rule_context(args: &ValidationArgs, context: &ValidationContext) -> Result<Value> {
+    let arguments = serde_json::to_value(args)?;
+    let mut fields = arguments.as_object().cloned().unwrap_or_default();
+    fields.insert("tool_name".to_string(), json!(TOOL_NAME));
+    fields.insert("arguments".to_string(), arguments);
+    for (name, value) in [
+        ("agent_id", &context.agent_id),
+        ("session_id", &context.session_id),
+        ("user_id", &context.user_id),
+        ("role", &context.role),
+    ] {
+        if let Some(value) = value {
+            fields.insert(name.to_string(), json!(value));
+        }
+    }
+    Ok(Value::Object(fields))
+}
+
 fn evaluate_local_condition(condition: &LocalCondition, context: &Value) -> bool {
+    if condition.needs_time() {
+        return false;
+    }
     let resolved = resolve_local_field(condition.field.as_str(), context);
     let Some(value) = resolved else {
-        return false;
+        return match condition.operator.as_str() {
+            "not_equals" => true,
+            "not_in" => condition.value.is_array(),
+            _ => false,
+        };
     };
     match condition.operator.as_str() {
         "equals" => is_same(value, &condition.value),
-        "not_equals" => value != &condition.value,
+        "not_equals" => !condition.accepts(value, &condition.value),
         "contains" => contains(value, &condition.value).unwrap_or(false),
         "not_contains" => contains(value, &condition.value).is_some_and(|found| !found),
         "starts_with" => value
@@ -1840,7 +2038,7 @@ fn evaluate_local_condition(condition: &LocalCondition, context: &Value) -> bool
         "not_in" => condition
             .value
             .as_array()
-            .map(|items| items.iter().all(|item| item != value))
+            .map(|items| !items.iter().any(|item| condition.accepts(value, item)))
             .unwrap_or(false),
         _ => false,
     }
@@ -1877,61 +2075,137 @@ fn resolve_local_field<'a>(path: &str, context: &'a Value) -> Option<&'a Value> 
 }
 
 /// Fails when rules are missing or can't be applied, because skipping them would let commands through.
+/// In log and shadow mode it says so instead, and returns the rules that can still block.
 fn load_local_rules(project: &LocalProject) -> Result<Vec<LocalRule>> {
-    read_local_rules(project).map_err(|problem| anyhow!("Veto couldn't load its rules. {problem}"))
-}
-
-fn read_local_rules(project: &LocalProject) -> std::result::Result<Vec<LocalRule>, String> {
-    let rules_dir = &project.rules_dir;
-    if !rules_dir.exists() {
-        return Err(format!(
-            "{} doesn't exist. {HOW_TO_HAVE_NO_RULES}",
-            rules_dir.display()
-        ));
-    }
-
-    let max_depth = if project.recursive { usize::MAX } else { 1 };
-    let mut rules = Vec::new();
-    let mut file_count = 0;
-    for entry in WalkDir::new(rules_dir)
-        .follow_links(true)
-        .max_depth(max_depth)
-    {
-        let entry = entry.map_err(|error| {
-            let path = error.path().unwrap_or(rules_dir).display().to_string();
-            let reason = error
-                .io_error()
-                .map_or_else(|| error.to_string(), ToString::to_string);
-            format!("{path} can't be read: {reason}")
-        })?;
-        let extension = entry
-            .path()
-            .extension()
-            .and_then(|value| value.to_str())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if !entry.file_type().is_file() || (extension != "yaml" && extension != "yml") {
-            continue;
-        }
-        file_count += 1;
-        rules.extend(read_rule_file(entry.path())?);
-    }
-
-    if file_count == 0 {
-        return Err(format!(
-            "{} has no rule files. {HOW_TO_HAVE_NO_RULES}",
-            rules_dir.display()
-        ));
+    let (rules, problems) = read_local_rules(project);
+    let Some(first) = problems.first() else {
+        return Ok(rules);
+    };
+    let Some(mode @ ("log" | "shadow")) = project.mode.as_deref() else {
+        return Err(anyhow!("Veto couldn't load its rules. {first}"));
+    };
+    for problem in &problems {
+        eprintln!("[veto-bash] Veto couldn't load its rules. {problem} The command isn't refused for this, because mode is {mode}.");
     }
     Ok(rules)
 }
 
-fn read_rule_file(path: &Path) -> std::result::Result<Vec<LocalRule>, String> {
+/// Returns the rules that can be read, and a sentence for everything that can't be used.
+fn read_local_rules(project: &LocalProject) -> (Vec<LocalRule>, Vec<String>) {
+    let rules_dir = &project.rules_dir;
+    let mut rules = Vec::new();
+    let mut problems = Vec::new();
+    if !rules_dir.exists() {
+        problems.push(format!(
+            "{} doesn't exist. {HOW_TO_HAVE_NO_RULES}",
+            rules_dir.display()
+        ));
+        return (rules, problems);
+    }
+
+    let max_depth = if project.recursive { usize::MAX } else { 1 };
+    let mut file_count = 0;
+    let entries = WalkDir::new(rules_dir)
+        .follow_links(true)
+        .max_depth(max_depth)
+        .into_iter()
+        .filter_entry(|entry| {
+            entry.depth() == 0
+                || !(is_editor_leftover(entry.path())
+                    || entry.path_is_symlink() && leads_back_to(rules_dir, entry.path()))
+        });
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                let path = error.path().unwrap_or(rules_dir);
+                if error.loop_ancestor().is_none() && !is_harmless_link(path) {
+                    let reason = error
+                        .io_error()
+                        .map_or_else(|| error.to_string(), ToString::to_string);
+                    problems.push(format!("{} can't be read: {reason}", path.display()));
+                }
+                continue;
+            }
+        };
+        let extension = extension_of(entry.path());
+        if !entry.file_type().is_file() || (extension != "yaml" && extension != "yml") {
+            continue;
+        }
+        file_count += 1;
+        let (found, problem) = read_rule_file(entry.path());
+        rules.extend(found);
+        problems.extend(problem);
+    }
+
+    if file_count == 0 && problems.is_empty() {
+        problems.push(format!(
+            "{} has no rule files. {HOW_TO_HAVE_NO_RULES}",
+            rules_dir.display()
+        ));
+    }
+    (rules, problems)
+}
+
+fn extension_of(path: &Path) -> String {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// Emacs leaves a `.#name` link next to a file that's being edited, and macOS a `._name` file next to a copied one.
+fn is_editor_leftover(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy();
+        name.starts_with(".#") || name.starts_with("._")
+    })
+}
+
+fn leads_back_to(rules_dir: &Path, link: &Path) -> bool {
+    match (fs::canonicalize(rules_dir), fs::canonicalize(link)) {
+        (Ok(rules_dir), Ok(target)) => rules_dir.starts_with(target),
+        _ => false,
+    }
+}
+
+/// A broken link matters only when its name could be that of a rule file or a folder with rules.
+fn is_harmless_link(path: &Path) -> bool {
+    is_editor_leftover(path)
+        || !path.exists() && !matches!(extension_of(path).as_str(), "" | "yaml" | "yml")
+}
+
+/// Returns the rules of a file, and what keeps the file from being used as it was meant.
+fn read_rule_file(path: &Path) -> (Vec<LocalRule>, Option<String>) {
     let name = path.display();
-    let text =
-        fs::read_to_string(path).map_err(|error| format!("{name} can't be read: {error}"))?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) => return (Vec::new(), Some(format!("{name} can't be read: {error}"))),
+    };
+    match parse_rule_file(path, &text) {
+        Ok(rules) => (rules, None),
+        Err(problem) => (parse_readable_rules(&text), Some(problem)),
+    }
+}
+
+fn parse_readable_rules(text: &str) -> Vec<LocalRule> {
+    #[derive(Default, Deserialize)]
+    struct ReadableRules {
+        #[serde(default)]
+        rules: Vec<Value>,
+    }
+    serde_yaml::from_str::<ReadableRules>(text)
+        .unwrap_or_default()
+        .rules
+        .into_iter()
+        .filter_map(|rule| serde_json::from_value(rule).ok())
+        .collect()
+}
+
+fn parse_rule_file(path: &Path, text: &str) -> std::result::Result<Vec<LocalRule>, String> {
+    let name = path.display();
     let file: LocalRuleFile =
-        serde_yaml::from_str(&text).map_err(|error| format!("{name}: {error}"))?;
+        serde_yaml::from_str(text).map_err(|error| format!("{name}: {error}"))?;
     if file.extends.is_some() {
         return Err(format!(
             "{name}: veto-bash can't use extends. Copy the rules into the file."
@@ -1963,6 +2237,27 @@ fn read_rule_file(path: &Path) -> std::result::Result<Vec<LocalRule>, String> {
     }
 }
 
+/// The rules of the folder Veto was started in always apply. The command's folder can add those of its own project,
+/// whether the folder is found there by name or through a link.
+fn find_local_projects(start_dir: &Path, cwd: &Path) -> Result<Vec<LocalProject>> {
+    let cwd = start_dir.join(cwd);
+    let real_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let mut projects: Vec<LocalProject> = Vec::new();
+    for dir in [start_dir, &cwd, &real_cwd] {
+        let Some(project) = find_local_project(dir)? else {
+            continue;
+        };
+        let real_dir = fs::canonicalize(&project.veto_dir)?;
+        if projects
+            .iter()
+            .all(|other| fs::canonicalize(&other.veto_dir).ok().as_ref() != Some(&real_dir))
+        {
+            projects.push(project);
+        }
+    }
+    Ok(projects)
+}
+
 fn find_local_project(start_dir: &Path) -> Result<Option<LocalProject>> {
     let mut current = start_dir.to_path_buf();
     loop {
@@ -1992,6 +2287,7 @@ fn find_local_project(start_dir: &Path) -> Result<Option<LocalProject>> {
                 veto_dir,
                 rules_dir,
                 recursive,
+                mode: parsed.mode,
             }));
         }
         if !current.pop() {
@@ -2392,6 +2688,9 @@ fn exec_capture(
         .stderr(Stdio::piped());
     if stdin_text.is_some() {
         command.stdin(Stdio::piped());
+    } else {
+        // The server's own input holds the next requests, and nothing has checked those yet.
+        command.stdin(Stdio::null());
     }
     let mut child = command
         .spawn()
@@ -2819,6 +3118,10 @@ mod tests {
             shell_mode: "command".into(),
             script_path: None,
             veto_dir: None,
+            agent_id: None,
+            session_id: None,
+            user_id: None,
+            role: None,
         };
         let key_b = CacheKeyInput {
             requested_mode: "cloud".into(),
@@ -2830,6 +3133,10 @@ mod tests {
             shell_mode: "command".into(),
             script_path: None,
             veto_dir: None,
+            agent_id: None,
+            session_id: None,
+            user_id: None,
+            role: None,
         };
 
         assert_ne!(
@@ -2958,6 +3265,10 @@ mod tests {
             shell_mode: "command".into(),
             script_path: None,
             veto_dir: None,
+            agent_id: None,
+            session_id: None,
+            user_id: None,
+            role: None,
         };
         let expired_key = CacheKeyInput {
             command: "echo stale".into(),

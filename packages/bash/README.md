@@ -24,15 +24,18 @@ Use `veto-bash` when the tool being governed is a shell command or a bash MCP se
 - the `veto-bash` command is a setup/helper entrypoint; shadowed `bash` should point at the packaged native binary path, not the JS helper
 - inspectable executions fail closed by default
 
-Warm-path overhead is designed around local deterministic evaluation:
+Without an API key, or with `--offline`, the rules of your local project decide in-process. With a key, Veto Cloud decides about every command, repeated ones included:
 
-1. fresh cached cloud policy for tool `bash` → evaluate in-process
-2. stale cached policy → evaluate in-process and trigger background refresh
-3. no usable deterministic policy cache → call cloud `POST /v1/validate`
-4. cloud network failure + local project present → local project fallback
-5. cloud network failure + no local project → fail closed
+1. cached cloud policy for tool `bash` forbids the command → refuse in-process
+2. everything else → call cloud `POST /v1/validate`
+3. cloud network failure + local project present → local project fallback
+4. cloud network failure + no local project → fail closed
 
-The `<=3ms` target applies to the warm deterministic path, not a cold cloud round-trip.
+A cached policy never allows a command, because the server also checks what a cached policy can't hold, such as an emergency stop. The policy is refreshed in the background after a minute and ignored after five.
+
+In a test on a Linux server, the runtime added about 4 ms to a command with local rules. With an API key it added about half a second, and about a second when it also had to refresh the cached policy. Almost all of that is `scrypt` deriving the name of the cache entries from the key. The time cloud takes to answer comes on top.
+
+`--cache-ttl 60` remembers cloud's answer for 60 seconds and uses it again for the same command from the same folder, agent, session, user and role. Cloud doesn't see those repeats. A limit on calls counts them as one, and an emergency stop can take up to 60 seconds to reach them. It saves only the time cloud takes to answer, so it's off by default.
 
 ## Install
 
@@ -84,21 +87,26 @@ If you invoke `veto-bash` directly, it still forwards into the native runtime, b
 Supported inspectable modes:
 
 - `bash -c 'echo hello'`
-- bundled short flags like `bash -lc 'echo hello'`
+- bundled short flags like `bash -lc 'echo hello'`, and options in any order bash accepts, like `bash -euo pipefail -c 'echo hello'`
 - script-file execution by reading the script contents before exec
-- `bash -s` with buffered stdin validation
+- `bash -s`, or commands piped into `bash`, with buffered stdin validation
+- a file after `--rcfile` or `--init-file`, checked together with the command. Without a command it's checked too, unless `bash` runs in a terminal
 
-Interactive shells without an inspectable command source (`bash`, `bash -l`, `bash -i`) pass through to the real shell in direct wrapper mode. They are rejected in MCP mode.
+If bash would reject an option, or the runtime doesn't know it, the command is refused and the option is named.
+
+Interactive shells without an inspectable command source (`bash`, `bash -l`, `bash -i`) pass through to the real shell in direct wrapper mode. What's typed in a terminal isn't checked, and neither is the file an editor such as VS Code starts it with. Interactive shells are rejected in MCP mode.
 
 ## MCP
 
 `veto-bash` can run as a generic stdio MCP server so an external agent can disable its built-in shell tool and delegate to the guarded runtime instead.
 
-Start the server:
+Start the server inside your project:
 
 ```bash
 veto-bash mcp serve --veto-api-key "$VETO_API_KEY"
 ```
+
+With an API key, Veto Cloud decides about every call. Without one, or with `--offline`, your local rules do. Those of the folder it starts in always apply. If a call's `cwd` belongs to another project with local rules, those apply too: the command runs only when neither project blocks it or asks for approval. If the start folder has no project, only the project of `cwd` counts, so the caller chooses which rules apply.
 
 Emit ready-to-paste config:
 
@@ -109,7 +117,7 @@ veto-bash mcp init --output ./veto-bash-mcp-snippets.txt
 
 Current MCP surface:
 
-- `bash_exec` — execute guarded bash argv with optional `cwd` and `stdin`
+- `bash_exec` — execute guarded bash argv with optional `cwd` and `stdin`. Bash reads its commands from `stdin` when `argv` has none; a `-c` command or a script file gets an empty stdin
 
 Example generic MCP config:
 
@@ -157,20 +165,24 @@ The native evaluator handles the bash policy subset needed for fast command inte
 - enum / inclusion checks
 - presence / length / numeric bounds
 
-If a cached cloud policy uses unsupported features such as session constraints, rate limits, or unsupported dynamic constraints, the runtime skips the local fast path and goes to cloud instead of guessing.
+A cached cloud policy can only refuse. The runtime leaves the decision to cloud when a policy has session constraints or rate limits, when a limit has `action: require_approval`, and when a limit is one it can't check itself, such as `notRegex`, `notEnum`, `mustBe`, `caseInsensitive` or a dynamic limit.
 
 For nearby local project rules, keep the current Rust subset in mind:
 
 - the runtime discovers plain rule files from `veto/veto.config.yaml` and `veto/rules/**`
 - local rule evaluation currently understands `allow`, `block`, and `require_approval`, with the operators `equals`, `not_equals`, `contains`, `not_contains`, `starts_with`, `ends_with`, `matches`, `in`, and `not_in`
 - rule-file `extends` is not supported in the native local path yet; use flattened local rules or cloud validation instead
+- a condition can use `tool_name`, `agent_id`, `session_id`, `user_id`, `role`, and each argument with or without `arguments.` in front, such as `arguments.command` or `command`. If the field isn't there, `not_equals` and `not_in` match and the other operators don't. Capitals don't matter, except when `not_equals` or `not_in` compares an argument
+- `context.time` and `context.day_of_week` work only in the SDKs
 - output rules are not applied
 
-If the runtime can't use your rules, it refuses every command and says which file to fix. This covers a missing or empty rules folder, a file it can't read, and a rule for `bash` with an action, operator, or pattern it doesn't support. If you want no local rules, add a file with `version: "1.0"` and `rules: []`.
+If the runtime can't use your rules, it refuses every command and says which file to fix. This covers a missing or empty rules folder, a file it can't read, and a rule for `bash` with an action, operator, pattern, or field it doesn't support. If you want no local rules, add a file with `version: "1.0"` and `rules: []`.
+
+With `mode: log` or `mode: shadow`, it prints that problem on stderr and runs the command. The rules it can read still apply: a rule with `block` or `require_approval` stops a command in every mode, `log` and `shadow` included.
 
 ## Cache layout
 
-- decision cache: `$HOME/.veto/cache/veto-bash-decisions.json`
+- decision cache, used only with `--cache-ttl`: `$HOME/.veto/cache/veto-bash-decisions.json`
 - cloud policy cache: `$HOME/.veto/cache/veto-bash-policies.json`
 - audit spool: `$HOME/.veto/audit/veto-bash-spool.jsonl`
 
@@ -185,6 +197,7 @@ Decision-cache key fields are:
 - shell mode
 - script path
 - discovered local Veto directory
+- agent, session, user and role, from `VETO_AGENT_ID`, `VETO_SESSION_ID`, `VETO_USER_ID` and `VETO_ROLE`
 
 Raw API keys are never written to cache files. Decisions from your local rules aren't cached, so a changed rule applies to the next command.
 
