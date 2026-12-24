@@ -1294,6 +1294,44 @@ async def test_a_second_try_after_a_refusal_is_checked_the_same_way(
     assert ran == ["test"]
 
 
+async def test_rules_see_what_the_model_wrote_when_arun_is_not_async() -> None:
+    @from_package("langchain_core.tools.structured")
+    class TracedTool(ConvertingTool):
+        # A program that traces calls may replace LangChain's own arun() like this.
+        def arun(self, tool_input: dict[str, Any]) -> Any:
+            return super().arun(tool_input)
+
+    ran: list[Any] = []
+    [tool] = block_deploy("env", "prod").wrap([TracedTool(coroutine=deploy_async(ran))])
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        await tool.ainvoke({"env": "prod"})
+    await tool.ainvoke({"env": "test"})
+
+    assert ran == ["test"]
+
+
+def test_a_program_can_send_to_a_stream_and_close_it() -> None:
+    got: list[Any] = []
+
+    def deploy(env: str, note: str = "") -> Any:
+        def steps() -> Any:
+            try:
+                got.append((yield env))
+                yield "deployed"
+            finally:
+                got.append("closed")
+
+        return steps()
+
+    [tool] = block_deploy("env", "prod").wrap([ConvertingTool(deploy)])
+    steps = tool.invoke({"env": "test"})
+
+    assert (next(steps), steps.send("go on")) == ("test", "deployed")
+    steps.close()
+    assert got == ["go on", "closed"]
+
+
 async def test_a_tool_that_langchain_makes_from_a_wrapped_one_still_runs() -> None:
     ran: list[Any] = []
     [tool] = block_deploy("env", "env-123").wrap([ConvertingTool(deploy_to(ran))])

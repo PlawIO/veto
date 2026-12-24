@@ -21,8 +21,8 @@ import json
 import logging
 import re
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
-from contextlib import aclosing, contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator, Iterator, Mapping
+from contextlib import aclosing, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, fields, is_dataclass
 from datetime import date, time, timedelta
@@ -156,14 +156,16 @@ def _while_keeping(written: _Written) -> Iterator[None]:
 def _keep_while_reading(result: Any, written: _Written) -> Any:
     """Keep what the model wrote for a result that the tool only works out once the program reads it."""
 
-    def read() -> Iterator[Any]:
-        while True:
-            with _while_keeping(written):
-                try:
-                    item = next(result)
-                except StopIteration:
-                    return
-            yield item
+    def read() -> Generator[Any, Any, Any]:
+        sent = None
+        with closing(result) as items:
+            while True:
+                with _while_keeping(written):
+                    try:
+                        item = items.send(sent)
+                    except StopIteration as end:
+                        return end.value
+                sent = yield item
 
     async def read_async() -> AsyncIterator[Any]:
         async with aclosing(result) as items:
@@ -895,6 +897,12 @@ class _KeepsWritten:
             return _keep_while_reading(await tool.arun(*args, **kwargs), written)
 
 
+def _arun_without_waiting(self: Any, *args: Any, **kwargs: Any) -> Any:
+    written = _read_written(self, args, kwargs)
+    with _while_keeping(written):
+        return _keep_while_reading(super(_KeepsWritten, self).arun(*args, **kwargs), written)
+
+
 @functools.lru_cache
 def _get_keeping_class(kind: Any) -> Any:
     if issubclass(kind, _KeepsWritten):
@@ -902,7 +910,7 @@ def _get_keeping_class(kind: Any) -> Any:
     names = {"__module__": kind.__module__, "__qualname__": kind.__qualname__}
     if not inspect.iscoroutinefunction(kind.arun):
         # The app may use what it returns without waiting for it.
-        names["arun"] = kind.arun
+        names["arun"] = _arun_without_waiting
     return type(kind)(kind.__name__, (_KeepsWritten, kind), names)
 
 
