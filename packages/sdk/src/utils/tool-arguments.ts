@@ -23,7 +23,19 @@ export function readToolArguments(value: unknown): Record<string, unknown> {
   return (args ?? {}) as Record<string, unknown>;
 }
 
-function writeValue(_name: string, value: unknown): unknown {
+function writeBytes({ buffer, byteOffset, byteLength }: ArrayBufferView): string {
+  const bytes = new Uint8Array(buffer, byteOffset, byteLength);
+  let text = '';
+  for (let start = 0; start < bytes.length; start += 8192) {
+    text += String.fromCharCode(...bytes.subarray(start, start + 8192));
+  }
+  return btoa(text);
+}
+
+function writeValue(this: Record<string, unknown>, name: string, value: unknown): unknown {
+  // JSON.stringify would write a file one byte at a time.
+  const passed = this[name];
+  if (ArrayBuffer.isView(passed)) return writeBytes(passed);
   return typeof value === 'bigint' || (typeof value === 'number' && !Number.isFinite(value)) ? String(value) : value;
 }
 
@@ -42,7 +54,7 @@ export function isSameData(first: unknown, second: unknown): boolean {
 }
 
 /** Whether a copy works the same. It wouldn't for a class instance, or for an object that nobody can change. */
-function isPlainData(value: unknown): boolean {
+export function isPlainData(value: unknown): boolean {
   if (typeof value !== 'object' || value === null) return typeof value !== 'function' && typeof value !== 'symbol';
   const isPlain = Array.isArray(value) || [Object.prototype, null].includes(Object.getPrototypeOf(value) as object | null);
   return isPlain && Object.isExtensible(value) && Object.values(value).every(isPlainData);

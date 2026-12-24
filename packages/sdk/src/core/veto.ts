@@ -31,7 +31,7 @@ import { generateId, generateToolCallId } from '../utils/id.js';
 import { serializeArguments } from '../utils/tool-arguments.js';
 import { ValidationEngine } from './validator.js';
 import { HistoryTracker, type HistoryStats } from './history.js';
-import { countsForSequence, SequenceMemory, type SequenceKind } from './sequence-memory.js';
+import { countsForSequence, isOtherCall, SequenceMemory, type SequenceKind } from './sequence-memory.js';
 import { BudgetTracker, BudgetExceededError, describeBudgetProblem, type BudgetStatus } from './budget.js';
 import {
   denyLateChange,
@@ -71,7 +71,6 @@ import {
   ToolNames,
   wrapToolFunctions,
   type ApprovedCall,
-  type InnerCall,
   type NamedTool,
 } from './tool-functions.js';
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
@@ -2132,21 +2131,12 @@ export class Veto {
       }
 
       if (rule.rate_limits && rule.rate_limits.length > 0) {
-        if (context.previousArguments && this.matchesPreviousArguments(rule, context)) {
-          // This call was already counted.
-          continue;
-        }
-        const rateLimitDenial = await evaluateRateLimits(
-          rule.rate_limits,
-          context,
-          context.toolName,
-          this.logger,
-          rule.id,
-        );
+        const rateLimitDenial = await this.countCall(rule, rule.rate_limits, context);
         if (rateLimitDenial === null) {
           // Rate limit not exceeded — rule doesn't fire yet.
           continue;
         }
+        if (this.isAlreadyApproved(rule, context)) continue;
         // Rate limit exceeded — apply the rule's declared action.
         const rateLimitedRule = { ...rule, description: rateLimitDenial };
         if (rateLimitedRule.action === 'block' && !firstBlockRule) {
@@ -2211,10 +2201,7 @@ export class Veto {
       }
 
       if (rule.action === 'require_approval' && !firstApprovalRule) {
-        if (context.previousArguments && context.hasOnlyKnownValues && this.matchesPreviousArguments(rule, context)) {
-          // These values were already approved for this call.
-          continue;
-        }
+        if (this.isAlreadyApproved(rule, context)) continue;
         firstApprovalRule = rule;
         continue;
       }
@@ -2282,7 +2269,7 @@ export class Veto {
         };
       }
 
-      const asked = serializeArguments(context.arguments);
+      const asked = serializeArguments(context.passedArguments ?? context.arguments);
       return this.keepIfUnchanged(context, asked, await this.handleLocalApprovalFlow(context, decisiveRule, reason));
     }
 
@@ -2395,11 +2382,30 @@ export class Veto {
       return false;
     }
 
-    return this.matchesLocalSequenceConstraints(
-      rule,
-      validationContext.callHistory,
-      validationContext.timestamp
-    );
+    return this.matchesLocalSequenceConstraints(rule, validationContext);
+  }
+
+  /** Counts the call for the rule's rate limits, once. Returns why it goes over one, or null. */
+  private async countCall(
+    rule: Rule,
+    rateLimits: NonNullable<Rule['rate_limits']>,
+    context: ValidationContext
+  ): Promise<string | null> {
+    const counted = context.progress?.rateLimits;
+    const wasCounted = context.previousArguments !== undefined && this.matchesPreviousArguments(rule, context);
+    if (wasCounted) return counted?.get(rule.id) ?? null;
+
+    const denial = await evaluateRateLimits(rateLimits, context, context.toolName, this.logger, rule.id);
+    counted?.set(rule.id, denial);
+    return denial;
+  }
+
+  /** Whether someone approved these values for this call, before one function of the tool handed them on to another. */
+  private isAlreadyApproved(rule: Rule, context: ValidationContext): boolean {
+    return rule.action === 'require_approval'
+      && context.previousArguments !== undefined
+      && context.hasOnlyKnownValues === true
+      && this.matchesPreviousArguments(rule, context);
   }
 
   private matchesPreviousArguments(rule: Rule, context: ValidationContext): boolean {
@@ -2427,8 +2433,7 @@ export class Veto {
 
   private matchesLocalSequenceConstraints(
     rule: Rule,
-    history: readonly ToolCallHistoryEntry[],
-    now: Date
+    { callHistory: history, timestamp: now, progress }: ValidationContext
   ): boolean {
     const blockedBy = rule.blocked_by ?? [];
     const requires = rule.requires ?? [];
@@ -2444,8 +2449,13 @@ export class Veto {
       const isInTime = (time: number | undefined): boolean =>
         time !== undefined && time >= oldest && (oldest === Number.NEGATIVE_INFINITY || time <= now.getTime());
 
-      return (kind === 'blocked_by' && isInTime(this.sequenceMemory.lastMet(constraint)))
-        || history.some((entry) => isInTime(entry.timestamp.getTime()) && this.meetsConstraint(constraint, entry, kind));
+      return (kind === 'blocked_by' && isInTime(this.sequenceMemory.lastMet(constraint, progress?.wrappedCallId)))
+        || history.some((entry, index) => (
+          isInTime(entry.timestamp.getTime())
+          && this.meetsConstraint(constraint, entry, kind)
+          // When a later check refused the call, it didn't do what this rule requires.
+          && (kind === 'blocked_by' || history.slice(index + 1).every((later) => isOtherCall(later, entry.wrappedCallId)))
+        ));
     };
 
     return blockedBy.some((constraint) => isMet(constraint, 'blocked_by'))
@@ -2966,7 +2976,7 @@ export class Veto {
       apiContext.custom = context.custom;
     }
 
-    const asked = serializeArguments(context.arguments);
+    const asked = serializeArguments(context.passedArguments ?? context.arguments);
     try {
       const response = await client.validate(
         context.toolName,
@@ -3225,7 +3235,8 @@ export class Veto {
     asked: string | undefined,
     result: ValidationResult
   ): ValidationResult {
-    if (result.decision !== 'allow' || serializeArguments(context.arguments) === asked) return result;
+    const now = serializeArguments(context.passedArguments ?? context.arguments);
+    if (result.decision !== 'allow' || now === asked) return result;
 
     const reason = `The arguments of ${context.toolName} changed while the call waited for approval, `
       + 'so nobody approved what would run. Make the call again.';
@@ -3958,7 +3969,7 @@ export class Veto {
       needsNames: (toolName, values) => (
         this.validationMode === 'local' ? readsArgumentNames(this.getRulesForTool(toolName)) : Array.isArray(values)
       ),
-      check: async ({ toolName, arguments: input, passed, inner }) => {
+      check: async ({ toolName, arguments: input, passed, progress, inner, readCall }) => {
         // The server has just answered about the same values with their names.
         const callId = generateToolCallId();
         if (inner?.hasLostNames && inner.hasOnlyKnownValues && this.validationMode !== 'local') {
@@ -3974,14 +3985,17 @@ export class Veto {
           name: toolName,
           arguments: input,
           headers: Veto.extractInvocationHeaders(...passed),
-        }, inner);
+          readCall,
+          inner,
+          progress,
+        });
       },
     });
   }
 
   /** Checks a call that Veto runs itself. Throws when it's denied. */
-  private async approveCall(call: ToolCall, inner?: InnerCall): Promise<ApprovedCall> {
-    const result = await this.validateToolCall(call, inner);
+  private async approveCall(call: ToolCall): Promise<ApprovedCall> {
+    const result = await this.validateToolCall(call);
     if (!result.allowed) {
       throw new ToolCallDeniedError(
         call.name,
@@ -3996,7 +4010,7 @@ export class Veto {
       callId: result.originalCall.id,
       arguments: finalArgs,
       isCurrent: result.aggregatedResult.isCurrent,
-      checkOutput: (output) => this.validateOutputOrThrow(call.name, finalArgs, output),
+      checkOutput: (output) => this.validateOutputOrThrow(call.name, result.aggregatedResult.filledArguments, output),
     };
   }
 
@@ -4091,14 +4105,14 @@ export class Veto {
    * (Vercel AI SDK, LangChain) to validate tool calls against
    * configured rules and policies.
    */
-  async validateToolCall(call: ToolCall, inner?: InnerCall): Promise<InterceptionResult> {
+  async validateToolCall(call: ToolCall): Promise<InterceptionResult> {
     const normalizedCall: ToolCall = {
       ...call,
       id: call.id || generateToolCallId(),
     };
 
     try {
-      return await this.interceptor.intercept(normalizedCall, inner);
+      return await this.interceptor.intercept(normalizedCall);
     } catch (error) {
       if (error instanceof BudgetExceededError) {
         this.eventWebhookEmitter.emit({

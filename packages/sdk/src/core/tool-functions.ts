@@ -9,32 +9,25 @@
  * @module core/tool-functions
  */
 
+import type { CallProgress, InnerCall, SchemaReader } from '../types/config.js';
+import { generateToolCallId } from '../utils/id.js';
 import type { Logger } from '../utils/logger.js';
-import { isSameData, serializeArguments } from '../utils/tool-arguments.js';
+import { copyArguments, isSameData, serializeArguments } from '../utils/tool-arguments.js';
 import { denyLateChange } from './interceptor.js';
+import { getSchemaReader } from './tool-schema.js';
 
 type Arguments = Record<string, unknown>;
-
-/**
- * A call that one function of a tool makes to another while it runs, such as
- * execute({ x }) calling run({ amount: x }). What the first one was approved with
- * is already counted and paid for.
- */
-export interface InnerCall {
-  /** What the function that makes this call was approved with. */
-  previousArguments: Arguments;
-  /** Whether those held every value of this call too, so that nobody has to approve them again. */
-  hasOnlyKnownValues: boolean;
-  /** Whether the values had names before and come without them now. */
-  hasLostNames: boolean;
-}
 
 export interface ToolCallInput {
   toolName: string;
   arguments: Arguments;
   /** Everything the framework passed to the function. */
   passed: unknown[];
+  /** The same for every function of the tool that the call goes through. */
+  progress: CallProgress;
   inner?: InnerCall;
+  /** Set when the framework still reads the arguments with the tool's schema. */
+  readCall?: SchemaReader;
 }
 
 export interface ApprovedCall {
@@ -58,6 +51,9 @@ export interface WrapToolOptions {
 
 const FUNCTION_NAMES = ['func', 'invoke', 'handler', 'run', 'execute', 'call', '_call', 'runAsync'];
 
+/** LangChain and OpenAI Agents read the model's call with the tool's schema inside these. */
+const READING_FUNCTIONS = ['invoke', 'call'];
+
 type ToolFunction = (...passed: unknown[]) => unknown;
 
 /** Functions that frameworks call around a tool, never to run it. */
@@ -68,6 +64,9 @@ const SCHEMA_NAME = /schema$|^parameters$/i;
 
 /** Vercel AI SDK tools and hosted OpenAI tools that Veto never sees run. */
 const PROVIDER_TOOL_TYPE = /^(provider|hosted)/;
+
+/** Google ADK marks every FunctionTool with this. */
+const ADK_FUNCTION_TOOL = Symbol.for('google.adk.functionTool');
 
 function isObject(value: unknown): value is Arguments {
   return typeof value === 'object' && value !== null;
@@ -83,6 +82,23 @@ function isProviderTool(tool: Arguments): boolean {
 
 function findFunctionNames(tool: Arguments): string[] {
   return FUNCTION_NAMES.filter((name) => typeof tool[name] === 'function');
+}
+
+/**
+ * Whether Google ADK wrote the tool's runAsync. That one converts the arguments and hands them to execute, which
+ * Veto checks. A class of the app's own can replace it, or what it calls.
+ */
+function hasRunAsyncOfAdk(tool: Arguments): boolean {
+  const kinds: Arguments[] = [];
+  for (let kind = Object.getPrototypeOf(tool); kind && kind !== Object.prototype; kind = Object.getPrototypeOf(kind)) {
+    kinds.push(kind);
+  }
+  // In ADK, FunctionTool extends BaseTool, which extends nothing.
+  const functionTool = kinds.at(-2);
+  return (tool as Record<symbol, unknown>)[ADK_FUNCTION_TOOL] === true
+    && typeof tool.execute === 'function'
+    && functionTool !== undefined
+    && ['runAsync', 'invokeExecute'].every((name) => tool[name] === functionTool[name]);
 }
 
 /** The functions that do a tool's work. Its other functions may hand their arguments on to one of these, under other names. */
@@ -105,7 +121,7 @@ function hasFunctions(value: unknown): boolean {
   return false;
 }
 
-function copyTool<T extends object>(tool: T): T {
+export function copyTool<T extends object>(tool: T): T {
   return Object.assign(Object.create(Object.getPrototypeOf(tool)), tool);
 }
 
@@ -217,7 +233,7 @@ function readArgs(call: Arguments, others: unknown[]): ReadArguments {
   };
 }
 
-function readArguments(tool: Arguments, functionName: string, passed: unknown[]): ReadArguments {
+export function readArguments(tool: Arguments, functionName: string, passed: unknown[]): ReadArguments {
   const [first, second] = passed;
 
   // LangChain agents pass the model's whole tool call, and LangChain takes the arguments out of it.
@@ -271,6 +287,17 @@ function readArguments(tool: Arguments, functionName: string, passed: unknown[])
 interface OuterCall extends ApprovedCall {
   text: string | undefined;
   passed: unknown[];
+  progress: CallProgress;
+}
+
+/** Whether a function hands on exactly what was approved, in whatever order. */
+function isSameCall(outer: OuterCall, args: Arguments): boolean {
+  if (outer.text === undefined) return false;
+  const names = Object.keys(args);
+  return outer.text === serializeArguments(args) || (
+    names.length === Object.keys(outer.arguments).length
+    && names.every((name) => name in outer.arguments && isSameData(outer.arguments[name], args[name]))
+  );
 }
 
 function describeInnerCall(outer: OuterCall, call: ReadArguments): InnerCall {
@@ -370,7 +397,8 @@ export function wrapToolFunctions<T extends object>(
 ): T {
   const source = tool as Arguments;
   const toolName = getToolName(tool);
-  const functionNames = findFunctionNames(source);
+  const functionNames = findFunctionNames(source)
+    .filter((name) => name !== 'runAsync' || !hasRunAsyncOfAdk(source));
 
   if (toolName === undefined || functionNames.length === 0) {
     const canRun = canRunHere(source);
@@ -382,12 +410,16 @@ export function wrapToolFunctions<T extends object>(
 
   const wrapped = copyTool(source);
   const innermostNames = findInnermostNames(source);
+  const readCall = getSchemaReader(source);
 
   const wrapFunction = (functionName: string, original: ToolFunction, outer?: OuterCall): ToolFunction => {
     const start = async (passed: unknown[]): Promise<StartedCall> => {
       const call = readArguments(source, functionName, passed);
-      const isApproved = outer?.text !== undefined && outer.text === serializeArguments(call.arguments);
-      const approved = isApproved ? { ...outer, arguments: call.arguments } : await checkCall(call, passed, outer);
+      const progress = outer?.progress ?? { wrappedCallId: generateToolCallId(), rateLimits: new Map() };
+      const isApproved = outer !== undefined && isSameCall(outer, call.arguments);
+      const approved = isApproved
+        ? { ...outer, arguments: call.arguments }
+        : await checkCall(call, functionName, passed, progress, outer);
       if (!isApproved) stopUnless(approved.isCurrent, approved);
 
       // Nothing waits from here on, so the tool gets what was approved.
@@ -398,8 +430,15 @@ export function wrapToolFunctions<T extends object>(
         arguments: text === undefined ? approved.arguments : JSON.parse(text) as Arguments,
         text,
         passed,
+        progress,
       });
-      return { output: original.apply(self, call.pass(approved.arguments)), checkOutput: approved.checkOutput, confirm };
+      // LangChain runs the app's callbacks before the tool. They can't change a copy.
+      const handedOn = source.lc_runnable === true ? copyArguments(approved.arguments) : undefined;
+      return {
+        output: original.apply(self, call.pass(handedOn ?? approved.arguments)),
+        checkOutput: approved.checkOutput,
+        confirm,
+      };
     };
 
     // The Vercel AI SDK shows each result of such a tool as it comes, and only when it gets a generator back.
@@ -416,7 +455,13 @@ export function wrapToolFunctions<T extends object>(
       };
   };
 
-  const checkCall = async (call: ReadArguments, passed: unknown[], outer?: OuterCall): Promise<ApprovedCall> => {
+  const checkCall = async (
+    call: ReadArguments,
+    functionName: string,
+    passed: unknown[],
+    progress: CallProgress,
+    outer?: OuterCall
+  ): Promise<ApprovedCall> => {
     const isUnreadable = outer === undefined
       && call.unnamed !== undefined && call.unnamed !== null && needsNames(toolName, call.unnamed);
     return await check({
@@ -424,7 +469,9 @@ export function wrapToolFunctions<T extends object>(
       // Veto refuses anything but an object, and says why.
       arguments: isUnreadable ? call.unnamed as Arguments : call.arguments,
       passed,
+      progress,
       inner: outer && describeInnerCall(outer, call),
+      readCall: READING_FUNCTIONS.includes(functionName) ? readCall : undefined,
     });
   };
 

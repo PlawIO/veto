@@ -24,8 +24,29 @@ const RULES: Rule[] = [{
   conditions: [{ field: 'arguments.amount', operator: 'greater_than', value: 1000 }],
 }];
 const NAME = { name: 'transfer_funds' };
+const TOOLS = { tools: ['transfer_funds'] };
 
 const run = vi.fn(async (args: { amount: number }) => `sent ${args.amount}`);
+
+const ADK_TOOL: unique symbol = Symbol.for('google.adk.functionTool');
+
+class AdkBaseTool {
+  readonly name = 'transfer_funds';
+}
+
+/** Runs a call the way Google ADK 2.7.0 does: its schema converts the arguments before execute() gets them. */
+class AdkFunctionTool extends AdkBaseTool {
+  readonly [ADK_TOOL] = true;
+  readonly execute: ToolFunction = run as ToolFunction;
+
+  async runAsync({ args }: { args: Tool }): Promise<unknown> {
+    return await this.invokeExecute({ currency: 'USD', ...args, amount: Number(args.amount) });
+  }
+
+  protected async invokeExecute(args: Tool): Promise<unknown> {
+    return await this.execute(args);
+  }
+}
 
 /** One row for each framework: the tool it builds, and how its agent calls that tool. */
 const FRAMEWORKS: Array<[string, () => Tool, (tool: Tool, amount: number) => unknown]> = [
@@ -124,6 +145,46 @@ describe.each(BUILDS)('protect() in the %s build', (build, protectTools) => {
       await expect((safe[name] as ToolFunction)({ amount: 10 })).resolves.toBe('sent 10');
     }
     expect(run).toHaveBeenCalledTimes(2);
+  });
+
+  describe('a call that goes through two functions of the tool', () => {
+    const wrap = <T extends object>(tool: T) => {
+      const veto = (build === 'Node' ? Veto : BrowserVeto).fromRules({ rules: RULES, logLevel: 'silent' });
+      return { veto, safe: (veto.wrap([tool] as never) as unknown as T[])[0] };
+    };
+
+    it('is checked once in Google ADK, with the arguments that execute gets', async () => {
+      const { veto, safe } = wrap(new AdkFunctionTool());
+
+      await expect(safe.runAsync({ args: { amount: '12000' } })).rejects.toThrow('Block transfers over $1,000');
+      await expect(safe.runAsync({ args: { amount: '10' } })).resolves.toBe('sent 10');
+
+      expect(run.mock.calls).toEqual([[{ currency: 'USD', amount: 10 }]]);
+      expect(veto.getHistoryStats().totalCalls).toBe(2);
+    });
+
+    it.each(['runAsync', 'invokeExecute'])('is still checked when an ADK tool has its own %s', async (name) => {
+      const own = async (input: Tool) => await run((input.args ?? input) as { amount: number });
+      const { safe } = wrap(Object.assign(new AdkFunctionTool(), { [name]: own }));
+
+      await expect(safe.runAsync({ args: { amount: 12000 } })).rejects.toThrow('Block transfers over $1,000');
+
+      expect(run).not.toHaveBeenCalled();
+    });
+
+    it('is checked once when the second one gets the same arguments in another order', async () => {
+      const { veto, safe } = wrap({
+        ...NAME,
+        run,
+        async execute({ amount, to }: { amount: number; to: string }): Promise<unknown> {
+          return await this.run({ to, amount } as { amount: number });
+        },
+      });
+
+      await expect(safe.execute({ amount: 10, to: 'ann' })).resolves.toBe('sent 10');
+
+      expect(veto.getHistoryStats().totalCalls).toBe(1);
+    });
   });
 
   it('passes on everything else the framework gave the tool', async () => {
@@ -376,6 +437,60 @@ describe.each(BUILDS)('protect() in the %s build', (build, protectTools) => {
     await expect(protectTools(tool, { rules: RULES })).resolves.toBe(tool);
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(says));
+  });
+});
+
+describe('rules about earlier calls, when one function of a tool calls another', () => {
+  const block = (rule: Partial<Rule>): Rule => ({
+    id: 'earlier', name: 'Too many transfers', enabled: true, severity: 'high', action: 'block', ...rule,
+  });
+  const transfer = {
+    ...NAME,
+    run,
+    async execute({ dollars }: { dollars: number[] }): Promise<void> {
+      for (const amount of dollars) await this.run({ amount: amount * 100 });
+    },
+  };
+  const wrap = <T extends object>(rules: Rule[], ...tools: T[]) => (
+    Veto.fromRules({ rules, logLevel: 'silent' }).wrap(tools as never) as unknown as T[]
+  );
+
+  it('count one transfer as one call', async () => {
+    const [safe] = wrap([block({ ...TOOLS, blocked_by: [{ tool: 'transfer_funds', within: 60 }] })], transfer);
+
+    await safe.execute({ dollars: [1] });
+    await expect(safe.execute({ dollars: [2] })).rejects.toThrow('Too many transfers');
+
+    expect(run.mock.calls).toEqual([[{ amount: 100 }]]);
+  });
+
+  it.each<[string, Partial<Rule>, number]>([
+    ['blocked_by', { blocked_by: [{ tool: 'transfer_funds', within: 60 }] }, 1],
+    ['a rate limit', { rate_limits: [{ scope: 'global', max_calls: 2, window_seconds: 60 }] }, 2],
+  ])('count every transfer that one call makes, for %s', async (_title, limit, allowed) => {
+    const [safe] = wrap([block({ ...TOOLS, id: `limit-${allowed}`, ...limit })], transfer);
+
+    await expect(safe.execute({ dollars: [1, 2, 3] })).rejects.toThrow('transfer_funds');
+
+    expect(run).toHaveBeenCalledTimes(allowed);
+  });
+
+  it('do not take a call as proof when the second function was refused', async () => {
+    const verify = {
+      name: 'verify',
+      run: async (_args: { user: string }) => 'verified',
+      async execute({ user }: { user: string }): Promise<string> { return await this.run({ user: user.trim() }); },
+    };
+    const [safeVerify, safeTransfer] = wrap<Tool>([
+      block({ id: 'no-eve', tools: ['verify'], conditions: [{ field: 'arguments.user', operator: 'equals', value: 'eve' }] }),
+      block({ ...TOOLS, name: 'Verify first', requires: [{ tool: 'verify' }] }),
+    ], verify, transfer);
+
+    await expect((safeVerify.execute as ToolFunction)({ user: ' eve' })).rejects.toThrow('verify');
+    await expect((safeTransfer.run as ToolFunction)({ amount: 1 })).rejects.toThrow('Verify first');
+
+    await (safeVerify.execute as ToolFunction)({ user: ' ann' });
+    await expect((safeTransfer.run as ToolFunction)({ amount: 1 })).resolves.toBe('sent 1');
   });
 });
 

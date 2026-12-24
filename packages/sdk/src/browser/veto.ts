@@ -1,4 +1,4 @@
-import type { ValidationContext, ValidationResult } from '../types/config.js';
+import type { InnerCall, SchemaReader, ValidationContext, ValidationResult } from '../types/config.js';
 import type { FeedProvider, OutputRule, Rule, RuleSeverity } from '../rules/types.js';
 import { createLogger, type Logger } from '../utils/logger.js';
 import { generateId, generateToolCallId } from '../utils/id.js';
@@ -18,12 +18,11 @@ import { HistoryTracker, type HistoryStats } from '../core/history.js';
 import { BudgetTracker, describeBudgetProblem, type BudgetStatus } from '../core/budget.js';
 import { createBlockedOutput, OutputValidator, type OutputValidationResult } from '../core/output-validator.js';
 import { ToolCallDeniedError } from '../core/interceptor.js';
-import { ValidationEngine } from '../core/validator.js';
+import { ValidationEngine, type AggregatedValidationResult } from '../core/validator.js';
 import {
   describeCallProblem,
   ToolNames,
   wrapToolFunctions,
-  type InnerCall,
   type NamedTool,
 } from '../core/tool-functions.js';
 import type {
@@ -805,8 +804,9 @@ export class Veto {
     args: Record<string, unknown>,
     context: GuardContext,
     source: 'guard' | 'interceptor',
-    inner?: InnerCall
-  ): Promise<{ guardResult: GuardResult; finalArguments: Record<string, unknown>; isCurrent: () => boolean }> {
+    inner?: InnerCall,
+    readCall?: SchemaReader
+  ): Promise<Pick<AggregatedValidationResult, 'finalArguments' | 'filledArguments' | 'isCurrent'> & { guardResult: GuardResult }> {
     const start = Date.now();
     const validationContext: ValidationContext = {
       toolName,
@@ -820,15 +820,17 @@ export class Veto {
       role: this.resolveRole(context),
       source,
       previousArguments: inner?.previousArguments,
+      readCall,
     };
 
-    const { finalResult, finalArguments, isCurrent, validatorResults } = await this.validationEngine.validate(validationContext);
+    const { finalResult, finalArguments, filledArguments, isCurrent, validatorResults } = await this.validationEngine
+      .validate(validationContext);
     const isStopped = finalResult.decision === 'deny' || finalResult.decision === 'require_approval';
     const rulesResult = validatorResults.filter(({ validatorName }) => validatorName === RULE_VALIDATOR).at(-1)?.result;
     const result = isStopped || !rulesResult ? finalResult : rulesResult;
 
     const durationMs = Date.now() - start;
-    this.historyTracker.record(toolName, finalArguments, result, durationMs);
+    this.historyTracker.record(toolName, filledArguments, result, durationMs);
     this.reportDecision(validationContext, result, durationMs);
 
     const guardResult = this.toGuardResult(result);
@@ -840,7 +842,7 @@ export class Veto {
     } catch {
       // swallow — callback errors must not break guard flow
     }
-    return { guardResult, finalArguments, isCurrent };
+    return { guardResult, finalArguments, filledArguments, isCurrent };
   }
 
   async validateToolCall(call: {
@@ -908,7 +910,7 @@ export class Veto {
       onlyRecords: this.onlyRecords,
       logger: this.logger,
       needsNames: (toolName) => readsArgumentNames(this.getRulesForTool(toolName)),
-      check: async ({ toolName, arguments: callArgs, inner }) => {
+      check: async ({ toolName, arguments: callArgs, inner, readCall }) => {
         const callId = generateToolCallId();
         const validationContext: ValidationContext = {
           toolName,
@@ -924,12 +926,12 @@ export class Veto {
         };
 
         const reservation = this.budgetTracker?.reserveCall(toolName, callArgs, inner?.previousArguments) ?? null;
-        const { guardResult, finalArguments, isCurrent } = await this.check(toolName, callArgs, {
+        const { guardResult, finalArguments, filledArguments, isCurrent } = await this.check(toolName, callArgs, {
           sessionId: this.sessionId,
           agentId: this.agentId,
           userId: this.userId,
           role: this.role,
-        }, 'interceptor', inner);
+        }, 'interceptor', inner, readCall);
 
         if (guardResult.decision === 'deny' && guardResult.shadow !== true) {
           this.budgetTracker?.releaseReservation(reservation);
@@ -956,7 +958,7 @@ export class Veto {
         // A validator may have changed the amount, and the budget has to count what the tool runs with.
         if (!this.onlyRecords) {
           this.budgetTracker?.releaseReservation(reservation);
-          this.budgetTracker?.reserveCall(toolName, finalArguments, inner?.previousArguments);
+          this.budgetTracker?.reserveCall(toolName, filledArguments, inner?.previousArguments);
         }
 
         return {
@@ -964,7 +966,7 @@ export class Veto {
           arguments: finalArguments,
           isCurrent,
           checkOutput: (output) => {
-            const outputResult = this.validateOutput(toolName, output, { arguments: finalArguments });
+            const outputResult = this.validateOutput(toolName, output, { arguments: filledArguments });
             if (outputResult.decision === 'block') {
               throw new Error(outputResult.reason ?? `Tool output blocked for ${toolName}`);
             }

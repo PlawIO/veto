@@ -20,7 +20,6 @@ import type { Logger } from '../utils/logger.js';
 import type { ValidationEngine, AggregatedValidationResult } from './validator.js';
 import type { HistoryTracker } from './history.js';
 import type { BudgetTracker } from './budget.js';
-import type { InnerCall } from './tool-functions.js';
 import { generateToolCallId } from '../utils/id.js';
 import type { OutputValidationResult } from './output-validator.js';
 
@@ -263,10 +262,10 @@ export class Interceptor {
    * Intercept and validate a tool call.
    *
    * @param call - The tool call to intercept
-   * @param inner - Set when one function of the tool calls another
    * @returns The interception result
    */
-  async intercept(call: ToolCall, inner?: InnerCall): Promise<InterceptionResult> {
+  async intercept(call: ToolCall): Promise<InterceptionResult> {
+    const { inner, progress } = call;
     const callId = call.id || generateToolCallId();
 
     this.logger.info('Intercepting tool call', {
@@ -280,7 +279,7 @@ export class Interceptor {
       arguments: call.arguments,
       callId,
       timestamp: new Date(),
-      callHistory: this.historyTracker?.getAll() ?? [],
+      callHistory: this.historyTracker?.getAll(progress?.wrappedCallId) ?? [],
       sessionId: this.sessionId,
       agentId: this.agentId,
       userId: this.userId,
@@ -289,6 +288,8 @@ export class Interceptor {
       custom: this.buildCustomContext(call),
       previousArguments: inner?.previousArguments,
       hasOnlyKnownValues: inner?.hasOnlyKnownValues,
+      progress,
+      readCall: call.readCall,
     };
 
     // Reserve budget. Returns a token (or null when cost is 0) that we
@@ -320,7 +321,7 @@ export class Interceptor {
       this.budgetTracker?.releaseReservation(budgetReservation);
       throw error;
     }
-    const { finalArguments } = aggregatedResult;
+    const { finalArguments, filledArguments } = aggregatedResult;
     const validationResult = this.onlyRecords
       ? aggregatedResult.finalResult
       : denyUnapproved(aggregatedResult.finalResult);
@@ -329,7 +330,7 @@ export class Interceptor {
     // A validator may have changed the amount, and the budget has to count what the tool runs with.
     if (this.budgetTracker && !this.onlyRecords && validationResult.decision !== 'deny') {
       this.budgetTracker.releaseReservation(budgetReservation);
-      budgetReservation = this.budgetTracker.reserveCall(call.name, finalArguments, inner?.previousArguments);
+      budgetReservation = this.budgetTracker.reserveCall(call.name, filledArguments, inner?.previousArguments);
     }
 
     // Record in history. Use the *final* arguments — these are what the tool
@@ -339,9 +340,10 @@ export class Interceptor {
     if (this.historyTracker) {
       this.historyTracker.record(
         call.name,
-        finalArguments,
+        filledArguments,
         validationResult,
-        aggregatedResult.totalDurationMs
+        aggregatedResult.totalDurationMs,
+        progress?.wrappedCallId
       );
     }
 

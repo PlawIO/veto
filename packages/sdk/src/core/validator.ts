@@ -8,13 +8,14 @@
 
 import type {
   NamedValidator,
+  SchemaReader,
   ValidationContext,
   ValidationResult,
   Validator,
 } from '../types/config.js';
 import { normalizeValidator } from '../types/config.js';
 import type { Logger } from '../utils/logger.js';
-import { copyArguments, serializeArguments } from '../utils/tool-arguments.js';
+import { copyArguments, isSameData, serializeArguments } from '../utils/tool-arguments.js';
 import type { VetoTracer } from '../observability/otel.js';
 
 /**
@@ -41,6 +42,8 @@ export interface AggregatedValidationResult {
   finalResult: ValidationResult;
   /** The arguments that were checked last, with every change validators made. The tool has to run with these. */
   finalArguments: Record<string, unknown>;
+  /** finalArguments with the defaults that the tool's schema adds. Budgets and the history go by these. */
+  filledArguments: Record<string, unknown>;
   /** Whether finalArguments still hold what was checked. The program that made the call can change them until the tool runs. */
   isCurrent: () => boolean;
   /** Results from individual validators */
@@ -71,11 +74,23 @@ function describeAnswer(answer: unknown): string {
  */
 class PassedArguments {
   private readonly text: string | undefined;
-  readonly copy: Record<string, unknown>;
+  private copyText: string | undefined;
+  copy: Record<string, unknown>;
 
   constructor(private readonly passed: Record<string, unknown>, makesCopy: boolean) {
     this.text = serializeArguments(passed);
+    this.copyText = this.text;
     this.copy = (makesCopy && this.text !== undefined ? copyArguments(passed) : undefined) ?? passed;
+  }
+
+  /** Lets validators see the defaults of the tool's schema, too. */
+  async fillIn(read: SchemaReader): Promise<void> {
+    if (this.copy === this.passed) return;
+    const call = await read(this.copy);
+    const filled = call && copyArguments(call.filled);
+    if (filled === undefined) return;
+    this.copy = filled;
+    this.copyText = serializeArguments(filled);
   }
 
   /** Whether the program changed them since. Without a copy that can't be told from what a validator wrote. */
@@ -85,23 +100,45 @@ class PassedArguments {
 
   /** The program's own object, unless a validator changed the arguments. Rules read this one, so an approval sees every change. */
   forRules(current: Record<string, unknown>): Record<string, unknown> {
-    return current === this.copy && serializeArguments(this.copy) === this.text ? this.passed : current;
+    return current === this.copy && serializeArguments(this.copy) === this.copyText ? this.passed : current;
   }
 
-  /** What the tool runs with: the program's own object, with what validators wrote into their copy. */
+  /** What the tool runs with: the program's own object, with what validators changed. The tool's schema adds the defaults. */
   finish(current: Record<string, unknown>): Record<string, unknown> {
-    if (current !== this.copy || this.copy === this.passed) return current;
-    if (serializeArguments(this.copy) !== this.text) {
-      for (const name of Object.keys(this.passed)) if (!(name in this.copy)) delete this.passed[name];
-      Object.assign(this.passed, this.copy);
+    if (this.copy === this.passed || this.copyText === undefined) return current;
+    const given = JSON.parse(this.copyText) as Record<string, unknown>;
+    if (current !== this.copy) {
+      const isDefault = ([name, value]: [string, unknown]) => !(name in this.passed) && isSameData(given[name], value);
+      const entries = Object.entries(current);
+      return entries.some(isDefault) ? Object.fromEntries(entries.filter((entry) => !isDefault(entry))) : current;
+    }
+    for (const name of Object.keys(this.passed)) if (!(name in this.copy)) delete this.passed[name];
+    for (const [name, value] of Object.entries(this.copy)) {
+      if (!isSameData(given[name], value)) this.passed[name] = value;
     }
     return this.passed;
   }
 }
 
-/** The arguments as the rules saw them. */
+/** Reads each call with the tool's schema once, however often it's checked with the same arguments. */
+function readOnce(read: SchemaReader): SchemaReader {
+  let last: { text: string | undefined; call: ReturnType<SchemaReader> } | undefined;
+  return (args) => {
+    const text = serializeArguments(args);
+    if (last === undefined || text === undefined || last.text !== text) last = { text, call: read(args) };
+    return last.call;
+  };
+}
+
+function isAllowed({ decision, metadata }: ValidationResult): boolean {
+  return decision === 'allow' && metadata?.blocked_in_strict_mode !== true;
+}
+
+/** The arguments of a call that the rules checked. */
 class CheckedArguments {
   private readonly text: string | undefined;
+  /** What the tool gets, when its schema makes something else of the arguments. */
+  converted?: Record<string, unknown>;
 
   constructor(private readonly args: Record<string, unknown>) {
     this.text = serializeArguments(args);
@@ -109,6 +146,7 @@ class CheckedArguments {
 
   /** The arguments as they were when the rules saw them. */
   get original(): Record<string, unknown> {
+    if (this.converted) return this.converted;
     return this.text === undefined ? this.args : JSON.parse(this.text) as Record<string, unknown>;
   }
 
@@ -216,12 +254,15 @@ export class ValidationEngine {
    * Validators run in priority order. If any validator returns 'deny',
    * validation stops immediately and returns the denial. When a validator
    * changes the arguments, the rules check them again. When the program that
-   * made the call changes them, everything runs again.
+   * made the call changes them, everything runs again. Rules check what the tool
+   * gets, and when its schema converts values, also what the model wrote.
    *
-   * @param context - Validation context
+   * @param given - Validation context
    * @returns Aggregated validation result
    */
-  async validate(context: ValidationContext): Promise<AggregatedValidationResult> {
+  async validate({ readCall, ...given }: ValidationContext): Promise<AggregatedValidationResult> {
+    const context: ValidationContext = { ...given, progress: given.progress ?? { rateLimits: new Map() } };
+    const read = readCall && readOnce(readCall);
     const span = this.otelTracer?.startSpan('veto.validate') ?? null;
     const startTime = performance.now();
     const validatorResults: AggregatedValidationResult['validatorResults'] = [];
@@ -250,6 +291,7 @@ export class ValidationEngine {
         return {
           finalResult: defaultResult,
           finalArguments: context.arguments,
+          filledArguments: (await read?.(context.arguments))?.filled ?? context.arguments,
           isCurrent: () => true,
           validatorResults: [],
           totalDurationMs,
@@ -259,7 +301,8 @@ export class ValidationEngine {
       let outcome: CheckOutcome | undefined;
       for (let checks = 1; ; checks += 1) {
         const passed = new PassedArguments(context.arguments, !this.onlyRecords);
-        outcome = await this.runAll(applicableValidators, context, passed, outcome?.checkedByRules, validatorResults);
+        if (read) await passed.fillIn(read);
+        outcome = await this.runAll(applicableValidators, context, passed, outcome?.checkedByRules, validatorResults, read);
         if (this.onlyRecords || outcome.finalResult.decision === 'deny') break;
         if (!outcome.isCutShort && !passed.haveChanged() && !outcome.checked.differFrom(outcome.finalArguments)) {
           outcome.finalArguments = passed.finish(outcome.finalArguments);
@@ -272,6 +315,7 @@ export class ValidationEngine {
         }
       }
       const { finalResult, finalArguments, checked } = outcome;
+      const filledArguments = (await read?.(finalArguments))?.filled ?? finalArguments;
 
       const totalDurationMs = performance.now() - startTime;
 
@@ -293,6 +337,7 @@ export class ValidationEngine {
       return {
         finalResult,
         finalArguments,
+        filledArguments,
         isCurrent: () => this.onlyRecords || !checked.differFrom(finalArguments),
         validatorResults,
         totalDurationMs,
@@ -310,7 +355,8 @@ export class ValidationEngine {
     context: ValidationContext,
     passed: PassedArguments,
     checkedBefore: CheckedArguments | undefined,
-    validatorResults: AggregatedValidationResult['validatorResults']
+    validatorResults: AggregatedValidationResult['validatorResults'],
+    read: SchemaReader | undefined
   ): Promise<CheckOutcome> {
     let finalResult: ValidationResult = { decision: 'allow' };
     let approval: ValidationResult | undefined;
@@ -322,7 +368,21 @@ export class ValidationEngine {
       const again = checkedByRules && { previousArguments: checkedByRules.original, hasOnlyKnownValues: false };
       const args = passed.forRules(currentContext.arguments);
       checkedByRules = new CheckedArguments(args);
-      return await this.runValidator(rules, { ...currentContext, arguments: args, ...again }, validatorResults);
+      const call = await read?.(args);
+      if (!call) return await this.runValidator(rules, { ...currentContext, arguments: args, ...again }, validatorResults);
+
+      const { converted, filled } = call;
+      checkedByRules.converted = converted;
+      const readContext = { ...currentContext, passedArguments: args };
+      const result = await this.runValidator(rules, { ...readContext, arguments: converted, ...again }, validatorResults);
+      if (converted === filled || !isAllowed(result)) return result;
+      const second = await this.runValidator(rules, {
+        ...readContext,
+        arguments: filled,
+        previousArguments: converted,
+        hasOnlyKnownValues: true,
+      }, validatorResults);
+      return isAllowed(second) ? result : second;
     };
 
     // Run validators in sequence
@@ -363,7 +423,8 @@ export class ValidationEngine {
     const isOpen = () => (
       !passed.haveChanged() && finalResult.decision !== 'deny' && (isGuard ? !this.onlyRecords : approval === undefined)
     );
-    for (let checks = 1; rules && isOpen() && checkedByRules?.differFrom(currentContext.arguments); checks += 1) {
+    const haveChangedSince = () => checkedByRules?.differFrom(passed.forRules(currentContext.arguments));
+    for (let checks = 1; rules && isOpen() && haveChangedSince(); checks += 1) {
       if (checks === MAX_CHECKS) {
         if (!this.onlyRecords) finalResult = this.refuseChanging(context);
         break;

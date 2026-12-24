@@ -18,6 +18,7 @@ import type {
 } from '../types/config.js';
 import type { Logger } from '../utils/logger.js';
 import { computeChainHash, GENESIS_HASH } from '../audit/chain.js';
+import { isOtherCall } from './sequence-memory.js';
 
 /**
  * Options for the history tracker.
@@ -163,12 +164,14 @@ export class HistoryTracker {
    * @param args - Arguments passed to the tool
    * @param result - Validation result
    * @param durationMs - Optional execution duration
+   * @param wrappedCallId - Shared by the checks of one call
    */
   record(
     toolName: string,
     args: Record<string, unknown>,
     result: ValidationResult,
-    durationMs?: number
+    durationMs?: number,
+    wrappedCallId?: string
   ): void {
     this.add({
       toolName,
@@ -176,6 +179,7 @@ export class HistoryTracker {
       validationResult: result,
       timestamp: new Date(),
       durationMs,
+      ...(wrappedCallId === undefined ? {} : { wrappedCallId }),
     });
   }
 
@@ -218,9 +222,15 @@ export class HistoryTracker {
    * Get all history entries.
    *
    * Returns a frozen copy to prevent external modification.
+   *
+   * @param exceptCallId - The `wrappedCallId` of a call to leave out
    */
-  getAll(): readonly ToolCallHistoryEntry[] {
-    return Object.freeze(this.entries.map((entry) => this.snapshotEntry(entry)));
+  getAll(exceptCallId?: string): readonly ToolCallHistoryEntry[] {
+    return Object.freeze(
+      this.entries
+        .filter((entry) => isOtherCall(entry, exceptCallId))
+        .map((entry) => this.snapshotEntry(entry))
+    );
   }
 
   /**

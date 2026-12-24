@@ -7,6 +7,8 @@
  * @module types/tool
  */
 
+import type { CallProgress, InnerCall, SchemaReader } from './config.js';
+
 /**
  * JSON Schema type definitions for tool parameters.
  * These follow the JSON Schema specification used by most AI providers.
@@ -127,6 +129,12 @@ export interface ToolCall {
   headers?: unknown;
   /** Raw JSON string of arguments (for providers that need it) */
   rawArguments?: string;
+  /** @internal Reads the call with the tool's schema, as the tool's framework does after the check */
+  readCall?: SchemaReader;
+  /** @internal Set when Veto approved the call before and something in it changed since */
+  inner?: InnerCall;
+  /** @internal What the checks of this call share */
+  progress?: CallProgress;
 }
 
 /**

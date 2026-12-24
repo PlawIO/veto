@@ -1,7 +1,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { tool } from '@langchain/core/tools';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { ToolCallDeniedError, Veto, type VetoOptions } from '../../src/core/veto.js';
 import { createVetoLangChainMiddleware } from '../../src/integrations/langchain/middleware.js';
 import { createVetoToolNode } from '../../src/integrations/langchain/tool-node.js';
@@ -102,6 +104,19 @@ describe('arguments that the program changes while a call waits', () => {
       expect(ran).not.toHaveBeenCalled();
       expect(veto.getHistoryStats()).toMatchObject({ allowedCalls: 0, deniedCalls: 1 });
     });
+
+    it('refuses the call when it changes and the tool adds a default', async () => {
+      const { ran, veto } = await setUp(approver);
+      const schema = z.object({ amount: z.number(), currency: z.string().default('USD') });
+      const [pay] = veto.wrap([tool(ran, { name: 'pay', description: 'Pays', schema })]);
+      const payment = { amount: 900 };
+      whileWaiting = () => { payment.amount = 5000; };
+
+      await expect(pay.invoke(payment)).rejects.toThrow('nobody approved what would run');
+
+      expect(asked).toEqual([900]);
+      expect(ran).not.toHaveBeenCalled();
+    });
   });
 
   it('refuses the call when onApprovalRequired changes the arguments', async () => {
@@ -135,6 +150,36 @@ describe('arguments that the program changes while a call waits', () => {
     await expect(tool.handler(payment)).rejects.toThrow('The arguments of pay kept changing while Veto checked the call.');
 
     expect(ran).not.toHaveBeenCalled();
+  });
+
+  it('asks about the new amount too when the rule has a rate limit', async () => {
+    const afterOne = { ...ASK_FIRST, id: 'after-one', rate_limits: [{ scope: 'global', max_calls: 1, window_seconds: 60 }] };
+    writeFileSync(join(configDir, 'rules', 'pay.yaml'), JSON.stringify({ version: '1.0', rules: [afterOne] }));
+    const { ran, veto } = await setUp('a local callback');
+    const [tool] = veto.wrap([{
+      name: 'pay',
+      run: ran,
+      async execute({ amount }: Payment): Promise<string> { return await this.run({ amount: amount * 25 }); },
+    }]);
+
+    await tool.execute({ amount: 10 });
+    expect(asked).toEqual([]);
+    await tool.execute({ amount: 200 });
+
+    expect(asked).toEqual([200, 5000]);
+  });
+
+  it('keeps an argument that nobody can write to when a validator changes another one', async () => {
+    const { ran, tool } = await setUp('a local callback', {
+      validators: [({ arguments: args }) => {
+        args.note = 'checked';
+        return { decision: 'allow' };
+      }],
+    });
+
+    await tool.handler({ get amount() { return 900; } });
+
+    expect(ran.mock.calls[0][0]).toEqual({ amount: 900, note: 'checked' });
   });
 
   it('checks the amount again when it changes during a validator of your own', async () => {

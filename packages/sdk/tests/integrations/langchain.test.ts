@@ -1,8 +1,15 @@
+import { randomUUID } from 'node:crypto';
+import { tool } from '@langchain/core/tools';
 import { describe, it, expect, vi } from 'vitest';
-import { createVetoLangChainMiddleware } from '../../src/integrations/langchain/middleware.js';
+import { z } from 'zod';
+import {
+  createVetoLangChainMiddleware,
+  type VetoLangChainMiddlewareOptions,
+} from '../../src/integrations/langchain/middleware.js';
 import { createVetoToolNode } from '../../src/integrations/langchain/tool-node.js';
 import { createVetoCallbackHandler } from '../../src/integrations/langchain/callback.js';
 import { Veto } from '../../src/core/veto.js';
+import type { Rule } from '../../src/rules/types.js';
 import type { NamedValidator } from '../../src/types/config.js';
 
 function createMockVeto(decision: 'allow' | 'deny' = 'allow', reason?: string) {
@@ -168,6 +175,85 @@ describe('LangChain Middleware', () => {
       const callArg = veto.validateToolCall.mock.calls[0][0];
       expect(callArg.id).toBeTruthy();
       expect(callArg.id).toMatch(/^call_/);
+    });
+
+    describe('when middleware after it changes the call', () => {
+      type Request = { toolCall: { args: { amount: number } }; tool: { invoke: (call: unknown) => Promise<unknown> } };
+
+      const makeRule = (name: string, parts: Partial<Rule>): Rule => ({
+        // Every Veto in this process counts calls under the rule's ID.
+        id: randomUUID(), name, enabled: true, severity: 'high', action: 'block', tools: ['transfer'], ...parts,
+      });
+
+      function setUp(options: VetoLangChainMiddlewareOptions = {}) {
+        const ran: number[] = [];
+        const transfer = tool(async ({ amount }) => { ran.push(amount); return 'sent'; }, {
+          name: 'transfer',
+          description: 'Sends money',
+          schema: z.object({ amount: z.number() }),
+        });
+        const rules = [
+          makeRule('Limit', { conditions: [{ field: 'arguments.amount', operator: 'greater_than', value: 1000 }] }),
+          makeRule('Once', { blocked_by: [{ tool: 'transfer', within: 60 }] }),
+          makeRule('Once per minute', { rate_limits: [{ scope: 'global', max_calls: 1, window_seconds: 60 }] }),
+        ];
+        const veto = Veto.fromRules({ rules, logLevel: 'silent' });
+        const { wrapToolCall } = createVetoLangChainMiddleware(veto, options);
+        const run = (later: (request: Request) => Promise<unknown>) => wrapToolCall(
+          { toolCall: { name: 'transfer', args: { amount: 10 }, id: 'tc_1' }, tool: transfer },
+          later,
+        );
+        return { ran, run };
+      }
+
+      const callTool = ({ tool: transfer, toolCall }: Request) => transfer.invoke({ ...toolCall, type: 'tool_call' });
+      const edit = (amount: number) => (request: Request) => callTool({ ...request, toolCall: { ...request.toolCall, args: { amount } } });
+      const editInPlace = (amount: number) => (request: Request) => {
+        request.toolCall.args.amount = amount;
+        return callTool(request);
+      };
+
+      it.each([['a copy', edit], ['the call itself', editInPlace]])('refuses an amount over the limit in %s', async (_, change) => {
+        const onDeny = vi.fn();
+        const { ran, run } = setUp({ onDeny });
+
+        expect(await run(change(5000))).toMatchObject({ content: 'Tool call denied by Veto: Matched rule: Limit', tool_call_id: 'tc_1' });
+        await expect(setUp({ throwOnDeny: true }).run(change(5000))).rejects.toThrow('Tool call denied: transfer');
+        expect(onDeny).toHaveBeenCalledWith('transfer', { amount: 5000 }, 'Matched rule: Limit');
+        expect(ran).toEqual([]);
+      });
+
+      it('runs an allowed change and counts it as one call', async () => {
+        const { ran, run } = setUp();
+
+        await run(async (request) => [await edit(500)(request), await edit(500)(request)]);
+        expect(ran).toEqual([500, 500]);
+
+        expect(await run(callTool)).toMatchObject({ content: 'Tool call denied by Veto: Matched rule: Once' });
+        expect(ran).toEqual([500, 500]);
+      });
+
+      it('counts a second payment after the first one ran', async () => {
+        const { ran, run } = setUp();
+
+        const answers = await run(async (request) => [await edit(500)(request), await edit(600)(request)]);
+
+        expect(ran).toEqual([500]);
+        expect(answers).toEqual([
+          expect.objectContaining({ content: 'sent' }),
+          expect.objectContaining({ content: 'Tool call denied by Veto: Matched rule: Once' }),
+        ]);
+      });
+
+      it('checks a call once when nothing changes it, also when it is tried again', async () => {
+        const onAllow = vi.fn();
+        const { ran, run } = setUp({ onAllow });
+
+        await run(async (request) => [await callTool(request), await request.tool.invoke(request.toolCall.args)]);
+
+        expect(ran).toEqual([10, 10]);
+        expect(onAllow).toHaveBeenCalledTimes(1);
+      });
     });
   });
 });

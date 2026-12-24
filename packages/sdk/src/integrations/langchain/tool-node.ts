@@ -1,4 +1,5 @@
 import { denyLateChange, hasChangedLate, type InterceptionResult } from '../../core/interceptor.js';
+import { getSchemaReader } from '../../core/tool-schema.js';
 import type { Veto } from '../../core/veto.js';
 import { generateToolCallId } from '../../utils/id.js';
 import { copyArguments } from '../../utils/tool-arguments.js';
@@ -109,7 +110,7 @@ function addDenials(state: unknown, denials: unknown[], result: any): unknown {
  */
 export function createVetoToolNode(
   veto: Veto,
-  toolNode: { invoke: (state: any) => Promise<any> },
+  toolNode: { invoke: (state: any) => Promise<any>; tools?: ReadonlyArray<{ name?: string }> },
   options?: VetoToolNodeOptions,
 ): (state: any) => Promise<any> {
   const onAllow = options?.onAllow;
@@ -129,7 +130,13 @@ export function createVetoToolNode(
     for (const call of calls) {
       const callId = call.id ?? generateToolCallId();
       const args = call.args ?? {};
-      const result = await veto.validateToolCall({ id: callId, name: call.name, arguments: args });
+      const tool = toolNode.tools?.find(({ name }) => name === call.name);
+      const result = await veto.validateToolCall({
+        id: callId,
+        name: call.name,
+        arguments: args,
+        readCall: getSchemaReader(tool),
+      });
 
       if (!result.allowed) {
         await deny(call, callId, result.validationResult?.reason ?? 'Policy violation');

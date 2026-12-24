@@ -66,6 +66,48 @@ export interface ValidationContext {
   previousArguments?: Record<string, unknown>;
   /** Set when a tool hands its arguments on to another of its functions: whether the first one had all these values too */
   hasOnlyKnownValues?: boolean;
+  /** What the checks of one call share */
+  progress?: CallProgress;
+  /** @internal Reads the call with the tool's schema, as the tool's framework does after the check */
+  readCall?: SchemaReader;
+  /** @internal What the program passed, when `arguments` holds what the tool's schema makes of it */
+  passedArguments?: Record<string, unknown>;
+}
+
+/** A call after its framework has read it with the tool's schema. */
+export interface ReadCall {
+  /** What the tool gets. What isn't plain data, such as a date, is still what the model wrote. */
+  converted: Record<string, unknown>;
+  /** What the model wrote, with the schema's defaults. */
+  filled: Record<string, unknown>;
+}
+
+/** Returns undefined when the tool gets exactly what the model wrote. */
+export type SchemaReader = (written: Record<string, unknown>) => Promise<ReadCall | undefined>;
+
+/**
+ * What Veto remembers of a call that it checks more than once, because its
+ * arguments changed or because the tool hands it on to another of its functions.
+ */
+export interface CallProgress {
+  /** Set when `wrap()` checks the call. History entries with this ID are about the same call. */
+  wrappedCallId?: string;
+  /** For each rule with a rate limit, why the call went over it, or null. A call counts once. */
+  rateLimits: Map<string, string | null>;
+}
+
+/**
+ * A call that one function of a tool makes to another while it runs, such as
+ * execute({ x }) calling run({ amount: x }). What the first one was approved with
+ * is already counted and paid for.
+ */
+export interface InnerCall {
+  /** What the function that makes this call was approved with. */
+  previousArguments: Record<string, unknown>;
+  /** Whether those held every value of this call too, so that nobody has to approve them again. */
+  hasOnlyKnownValues: boolean;
+  /** Whether the values had names before and come without them now. */
+  hasLostNames: boolean;
 }
 
 /**
@@ -82,6 +124,8 @@ export interface ToolCallHistoryEntry {
   timestamp: Date;
   /** Duration of the tool execution in milliseconds (if executed) */
   durationMs?: number;
+  /** Shared by the checks of one call, when a tool hands it on from one of its functions to another */
+  wrappedCallId?: string;
 }
 
 /**
