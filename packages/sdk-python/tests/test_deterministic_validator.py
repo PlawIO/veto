@@ -1,9 +1,11 @@
 from decimal import Decimal
 
 import pytest
+from pydantic import HttpUrl
 
 from veto.deterministic.types import ArgumentConstraint
 from veto.deterministic.validator import validate_deterministic
+from veto.utils.plain import to_plain
 
 
 def make_constraint(**overrides) -> ArgumentConstraint:
@@ -225,3 +227,15 @@ class TestEdgeCases:
         result = validate_deterministic("tool", {"val": None}, constraints)
         assert result.decision == "deny"
         assert "cannot be null" in (result.reason or "")
+
+
+def test_allowed_urls_match_with_or_without_the_slash_at_the_end():
+    arguments = to_plain({"url": HttpUrl("https://bank.example")})
+
+    for allowed, decision in (
+        ("https://bank.example", "allow"),
+        ("https://bank.example/", "allow"),
+        ("https://other.example", "deny"),
+    ):
+        constraints = [make_constraint(argument_name="url", enum=[allowed])]
+        assert validate_deterministic("open_page", arguments, constraints).decision == decision

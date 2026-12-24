@@ -50,6 +50,8 @@ class ToolCallHistoryEntry:
     validation_result: ValidationResult
     timestamp: datetime
     duration_ms: Optional[float] = None
+    #: The same for every check of one call. A call is checked again when its arguments change on the way to the tool.
+    wrapped_call_id: Optional[str] = None
 
 
 @dataclass
@@ -80,6 +82,8 @@ class ValidationContext:
     role: Optional[str] = None
     source: Optional[Literal["interceptor", "guard"]] = None
     custom: Optional[dict[str, Any]] = None
+    #: See ``ToolCallHistoryEntry``. ``call_history`` leaves out the earlier checks of this call.
+    wrapped_call_id: Optional[str] = None
 
 
 # Validator function type

@@ -68,6 +68,7 @@ class HistoryTracker:
             validation_result=entry.validation_result,
             timestamp=entry.timestamp,
             duration_ms=entry.duration_ms,
+            wrapped_call_id=entry.wrapped_call_id,
         )
         self._entries.append(snapshot)
         if self._on_add is not None:
@@ -99,6 +100,7 @@ class HistoryTracker:
         args: dict[str, Any],
         result: ValidationResult,
         duration_ms: Optional[float] = None,
+        wrapped_call_id: Optional[str] = None,
     ) -> None:
         """
         Record a tool call in the history.
@@ -110,6 +112,7 @@ class HistoryTracker:
             args: Arguments passed to the tool
             result: Validation result
             duration_ms: Optional execution duration
+            wrapped_call_id: The same ID for every check of one call
         """
         self.add(
             ToolCallHistoryEntry(
@@ -118,6 +121,7 @@ class HistoryTracker:
                 validation_result=result,
                 timestamp=datetime.now(),
                 duration_ms=duration_ms,
+                wrapped_call_id=wrapped_call_id,
             )
         )
 
@@ -127,13 +131,16 @@ class HistoryTracker:
         except Exception:
             return dict(args)
 
-    def get_all(self) -> list[ToolCallHistoryEntry]:
+    def get_all(self, except_id: Optional[str] = None) -> list[ToolCallHistoryEntry]:
         """
         Get all history entries.
 
         Returns a copy to prevent external modification.
+
+        Args:
+            except_id: Leaves out the checks of the call with this ``wrapped_call_id``
         """
-        return list(self._entries)
+        return [entry for entry in self._entries if except_id is None or entry.wrapped_call_id != except_id]
 
     def get_last(self, count: int) -> list[ToolCallHistoryEntry]:
         """

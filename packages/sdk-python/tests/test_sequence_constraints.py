@@ -1,9 +1,11 @@
 import json
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any, Literal
+from typing import Any, Literal, Optional
 
 import pytest
+from pydantic import HttpUrl
 
 from veto import FeedSnapshot, InMemoryFeedProvider, Veto
 from veto.rules import (
@@ -12,7 +14,8 @@ from veto.rules import (
     evaluate_sequence_constraints,
     rule_applies_to_agent,
 )
-from veto.types.config import ToolCallHistoryEntry, ValidationResult
+from veto.types.config import NamedValidator, ToolCallHistoryEntry, ValidationContext, ValidationResult
+from veto.types.tool import ToolCall
 
 
 def _entry(
@@ -316,6 +319,121 @@ def test_a_constraint_keeps_its_memory_when_the_rules_are_read_again() -> None:
     assert not evaluate_sequence_constraints(other, [], now, last_met=memory.last_met)
 
 
+def test_a_constraint_remembers_the_latest_call_besides_the_one_that_is_checked_again() -> None:
+    from veto.core.sequence_memory import SequenceMemory
+
+    now = datetime.now()
+    constraint = {"tool": "pay"}
+    memory = SequenceMemory()
+    for second, call_id in enumerate(["first", "second", "third", "first", "first"]):
+        entry = replace(_entry("pay", {}, now + timedelta(seconds=second)), wrapped_call_id=call_id)
+        memory.record(entry, [{"blocked_by": [constraint]}])
+
+    assert memory.last_met(constraint) == now + timedelta(seconds=4)
+    assert memory.last_met(constraint, "third") == now + timedelta(seconds=4)
+    assert memory.last_met(constraint, "first") == now + timedelta(seconds=2)
+
+
+async def _check(veto: Veto, wrapped_call_id: Optional[str], tool: str, **arguments: Any) -> bool:
+    # Some providers give every call the same ID.
+    call = ToolCall(id="call-1", name=tool, arguments=arguments)
+    return (await veto.validate_tool_call(call, wrapped_call_id=wrapped_call_id)).allowed
+
+
+LARGE = {"field": "arguments.amount", "operator": "greater_than", "value": 1000}
+
+
+async def test_a_call_that_is_checked_twice_counts_once() -> None:
+    veto = _create(_block("pay", blocked_by=[{"tool": "pay", "within": 60}]))
+
+    assert await _check(veto, "first", "pay", amount=1)
+    assert await _check(veto, "first", "pay", amount=2)
+
+    assert not await _check(veto, "second", "pay", amount=1)
+    assert not await _check(veto, None, "pay", amount=1)
+
+
+@pytest.mark.parametrize("calls_in_between", [0, 150])
+async def test_an_older_call_still_counts_when_a_call_is_checked_again(calls_in_between: int) -> None:
+    veto = _create(_block("pay", conditions=[LARGE], blocked_by=[{"tool": "pay"}]))
+    assert await _check(veto, "older", "pay", amount=1)
+    for _ in range(calls_in_between):
+        await veto.guard("noop", {})
+
+    assert await _check(veto, "edited", "pay", amount=1)
+    assert not await _check(veto, "edited", "pay", amount=5000)
+
+
+async def test_a_call_does_not_satisfy_its_own_requirement() -> None:
+    veto = _create(_block("pay", conditions=[LARGE], requires=[{"tool": "pay"}]))
+
+    assert await _check(veto, "edited", "pay", amount=1)
+    assert not await _check(veto, "edited", "pay", amount=5000)
+
+
+@pytest.mark.parametrize(
+    ("tool", "user", "allowed", "satisfies"),
+    [
+        ("verify", "ada", True, True),
+        ("verify", "bob", True, False),
+        ("verify", "eve", False, False),
+        ("look_up", "ada", True, False),
+    ],
+    ids=["the same user", "another user", "refused", "another tool"],
+)
+async def test_only_the_last_check_of_a_call_satisfies_a_requirement(
+    tool: str, user: str, allowed: bool, satisfies: bool
+) -> None:
+    ada, eve = ({"field": "arguments.user", "operator": "equals", "value": name} for name in ("ada", "eve"))
+    veto = _create(
+        _block("verify", conditions=[eve]), _block("pay", requires=[{"tool": "verify", "conditions": [ada]}])
+    )
+
+    assert await _check(veto, "edited", "verify", user="ada")
+    assert await _check(veto, "edited", tool, user=user) == allowed
+
+    assert await _check(veto, "payment", "pay") == satisfies
+
+
+@pytest.mark.parametrize("path", ["/tmp/public", "/root/key"])
+async def test_every_check_of_a_call_blocks_later_calls(path: str) -> None:
+    root = {"field": "arguments.path", "operator": "starts_with", "value": "/root"}
+    veto = _create(AFTER_SECRETS, _block("read_file", conditions=[root]))
+
+    assert await _check(veto, "edited", "read_file", path="/etc/secrets/token")
+    assert await _check(veto, "edited", "read_file", path=path) == (path == "/tmp/public")
+
+    assert await _decide(veto, "send_email") == "deny"
+
+
+@pytest.mark.parametrize("name", ["verify", "identity"])
+async def test_a_requirement_finds_a_tool_under_its_name_and_its_key(name: str) -> None:
+    def verify(user: str) -> str:
+        return "verified"
+
+    veto = _create(_block("pay", requires=[{"tool": name}]))
+    veto.wrap({"identity": verify})
+
+    assert await _check(veto, "first", "identity", user="ada")
+
+    assert await _check(veto, "payment", "pay")
+
+
+async def test_validators_see_the_other_calls_and_the_history_shows_every_check() -> None:
+    seen: list[list[int]] = []
+
+    def note(context: ValidationContext) -> ValidationResult:
+        seen.append([entry.arguments["amount"] for entry in context.call_history])
+        return ValidationResult(decision="allow")
+
+    veto = _create(validators=[NamedValidator(name="note", validate=note)])
+    for wrapped_call_id, amount in (("first", 1), ("second", 2), ("second", 3), (None, 4), (None, 5)):
+        await _check(veto, wrapped_call_id, "pay", amount=amount)
+
+    assert seen == [[], [1], [1], [1, 2, 3], [1, 2, 3, 4]]
+    assert [entry["arguments"]["amount"] for entry in json.loads(veto.export_decisions("json"))] == [1, 2, 3, 4, 5]
+
+
 async def test_a_call_that_waits_for_an_approval_blocks_later_calls_but_satisfies_nothing() -> None:
     ask = {"id": "ask", "name": "Ask", "action": "require_approval", "tools": ["login", "read_file"]}
     veto = _create(ask, AFTER_LOGIN, AFTER_SECRETS)
@@ -398,3 +516,24 @@ def test_within_counts_real_time_when_the_clocks_go_back(monkeypatch: pytest.Mon
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+async def test_an_earlier_url_matches_with_or_without_the_slash_at_the_end() -> None:
+    def block(operator: str, value: Any, tool: str) -> dict[str, Any]:
+        condition = {"field": "arguments.url", "operator": operator, "value": value}
+        return {
+            "id": tool,
+            "name": tool,
+            "action": "block",
+            "tools": [tool],
+            "blocked_by": [{"tool": "open_page", "conditions": [condition]}],
+        }
+
+    for url in ("https://bank.example", "https://bank.example/"):
+        rules = [block("equals", url, "send_email"), block("not_in", [url], "send_message")]
+        veto = Veto.from_rules(rules=rules, log_level="silent")
+
+        await veto.guard("open_page", {"url": HttpUrl("https://bank.example")})
+
+        assert (url, (await veto.guard("send_email", {})).decision) == (url, "deny")
+        assert (url, (await veto.guard("send_message", {})).decision) == (url, "allow")

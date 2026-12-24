@@ -1,9 +1,10 @@
 """Remembers which ``blocked_by`` constraints earlier calls met.
 
 The call history keeps the last 100 calls, and a rule such as "no email after
-reading secrets" has to hold for longer than that. Only the time of the latest
-matching call is kept for each constraint, so this stays small in a process that
-runs for weeks.
+reading secrets" has to hold for longer than that. Only the times of the latest
+two matching calls are kept for each constraint, so this stays small in a process
+that runs for weeks. The second one is for a call that is checked again: that call
+may be the latest itself, and it doesn't count.
 """
 
 from __future__ import annotations
@@ -26,7 +27,8 @@ def _get_key(constraint: Mapping[str, Any]) -> str:
 
 class SequenceMemory:
     def __init__(self) -> None:
-        self._latest: dict[str, datetime] = {}
+        #: The ``wrapped_call_id`` and the time of each call, the latest one last.
+        self._latest: dict[str, list[tuple[Optional[str], datetime]]] = {}
 
     def record(
         self,
@@ -37,11 +39,19 @@ class SequenceMemory:
         for rule in rules:
             for constraint in get_sequence_constraints(rule, "blocked_by"):
                 if constraint.get("tool") == entry.tool_name and self._is_met(constraint, entry, feed_provider):
-                    self._latest[_get_key(constraint)] = entry.timestamp
+                    others = self._list_calls(constraint, entry.wrapped_call_id)
+                    self._latest[_get_key(constraint)] = [*others[-1:], (entry.wrapped_call_id, entry.timestamp)]
 
-    def last_met(self, constraint: Mapping[str, Any]) -> Optional[datetime]:
-        """When a call last met this constraint."""
-        return self._latest.get(_get_key(constraint))
+    def last_met(self, constraint: Mapping[str, Any], except_id: Optional[str] = None) -> Optional[datetime]:
+        """When a call last met this constraint, besides the call with ``except_id`` as its ``wrapped_call_id``."""
+        calls = self._list_calls(constraint, except_id)
+        return calls[-1][1] if calls else None
+
+    def _list_calls(
+        self, constraint: Mapping[str, Any], except_id: Optional[str]
+    ) -> list[tuple[Optional[str], datetime]]:
+        calls = self._latest.get(_get_key(constraint), [])
+        return [call for call in calls if except_id is None or call[0] != except_id]
 
     def clear(self) -> None:
         self._latest.clear()

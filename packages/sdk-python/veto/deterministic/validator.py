@@ -10,6 +10,7 @@ from veto.deterministic.types import (
 )
 from veto.deterministic.numbers import is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
+from veto.utils.plain import PlainUrl
 
 _NUMBER_LIMITS = (
     "greater_than",
@@ -111,6 +112,8 @@ def _check_constraints(value: Any, constraint: ArgumentConstraint) -> Constraint
             result = _check_number_constraints(number, constraint)
             if not result.passed:
                 return result
+    if isinstance(value, PlainUrl) and value not in (constraint.enum or ()):
+        value = value.with_slash
     if isinstance(value, str):
         return _check_string_constraints(value, constraint)
     if _has_limit(constraint, _TEXT_LIMITS):

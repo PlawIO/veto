@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, Optional
 from unittest.mock import AsyncMock
@@ -44,6 +44,7 @@ class Cloud:
 
     def __init__(self, decide: Callable[[int], str], change: Callable[[], None]) -> None:
         self.asked: list[int] = []
+        self.approvals = 0
         self._decide = decide
         self._change = change
         self.register_tools = AsyncMock(return_value=ToolRegistrationResponse(success=True, registered_tools=[]))
@@ -57,6 +58,7 @@ class Cloud:
         return ValidationResponse(decision=decision, reason="Over the limit")  # type: ignore[arg-type]
 
     async def poll_approval(self, approval_id: str, options: Any = None) -> ApprovalData:
+        self.approvals += 1
         await self._wait()
         return ApprovalData(id=approval_id, status="approved", tool_name="pay", resolved_by="ana@example.com")
 
@@ -316,6 +318,52 @@ async def test_langgraph_does_not_run_a_call_that_changed_while_another_waited_f
         f"Tool call denied by Veto: The arguments of transfer {LATE}"
     ]
     assert denied == [("transfer", {"amount": 5000})]
+
+
+@dataclass
+class ToolCallRequest:
+    tool_call: dict[str, Any]
+    tool: Any
+
+    def override(self, **changes: Any) -> "ToolCallRequest":
+        return replace(self, **changes)
+
+
+class RunnableTool:
+    name = "pay"
+
+    def __init__(self) -> None:
+        self.ran: list[int] = []
+
+    async def ainvoke(self, input: dict[str, Any], config: Any = None) -> str:
+        self.ran.append(input["args"]["amount"])
+        return "paid"
+
+    invoke = ainvoke
+
+
+@pytest.mark.parametrize(("runs", "asked"), [(900, [900]), (800, [900, 800])], ids=["not edited", "edited"])
+async def test_langchain_asks_again_only_about_a_call_that_a_reviewer_edited(
+    runs: int, asked: list[int], ask_cloud: Ask
+) -> None:
+    veto, cloud = await ask_cloud(lambda: None)
+    tool = RunnableTool()
+
+    async def handler(request: ToolCallRequest) -> str:
+        return await request.tool.ainvoke({**request.tool_call, "args": {"amount": runs}})
+
+    await VetoMiddleware(veto).awrap_tool_call(ToolCallRequest(model_call("pay", 900), tool), handler)
+
+    assert (cloud.asked, cloud.approvals, tool.ran) == (asked, len(asked), [runs])
+
+
+async def test_langgraph_asks_once_about_a_call(ask_cloud: Ask) -> None:
+    veto, cloud = await ask_cloud(lambda: None)
+    tool_node = ToolNode()
+
+    await create_veto_tool_node(veto, tool_node)({"messages": [ModelMessage([model_call("pay", 900)])]})
+
+    assert (cloud.asked, cloud.approvals, tool_node.ran) == ([900], 1, ["pay 900"])
 
 
 async def test_langchain_does_not_run_a_call_that_on_allow_changed() -> None:

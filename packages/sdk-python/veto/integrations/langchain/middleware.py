@@ -15,7 +15,8 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from veto.core.interceptor import ToolCallDeniedError, deny_late_change
 from veto.core.langchain_arguments import LangChainArguments
 from veto.core.passed_arguments import copy_data
-from veto.types.tool import ToolCall
+from veto.integrations.langchain.checks import check_call
+from veto.integrations.langchain.watched_call import WatchedCall
 from veto.utils.blocking import run_blocking
 from veto.utils.id import generate_tool_call_id
 
@@ -36,7 +37,9 @@ class VetoMiddleware(_Base):  # type: ignore[misc]
 
     Pass it to ``create_agent`` from ``langchain``. It checks each tool call
     before the tool runs, in agents you call with ``invoke`` and with
-    ``ainvoke``. A call that needs an approval nobody has given is denied.
+    ``ainvoke``. A call that needs an approval nobody has given is denied. When
+    middleware after it changes a call, such as a reviewer's edit in
+    ``HumanInTheLoopMiddleware``, Veto checks the call again.
 
     Args:
         veto: An initialized ``Veto`` instance.
@@ -81,12 +84,12 @@ class VetoMiddleware(_Base):  # type: ignore[misc]
         """Validate the tool call, then pass through or deny."""
         if inspect.iscoroutinefunction(handler):
             return self.awrap_tool_call(request, handler)
-        request, denial = run_blocking(self._check(request))
+        request, denial = run_blocking(self._check_request(request))
         return handler(request) if denial is None else denial
 
     async def awrap_tool_call(self, request: Any, handler: Callable[..., Any]) -> Any:
         """Validate the tool call, then pass through or deny."""
-        request, denial = await self._check(request)
+        request, denial = await self._check_request(request)
         if denial is not None:
             return denial
         result = handler(request)
@@ -94,19 +97,20 @@ class VetoMiddleware(_Base):  # type: ignore[misc]
 
     __call__ = wrap_tool_call
 
-    async def _check(self, request: Any) -> tuple[Any, Any]:
+    async def _check_request(self, request: Any) -> tuple[Any, Any]:
         """Return the request to run, and the message to answer with when it's denied."""
         tc = request["tool_call"] if isinstance(request, dict) else request.tool_call
         tool = request.get("tool") if isinstance(request, dict) else getattr(request, "tool", None)
+        call = WatchedCall(self._check)
+        checked, denial = await call.check(tc, tool)
+        return (call.pass_on(request, checked), None) if denial is None else (request, denial)
+
+    async def _check(self, tc: Any, arguments: LangChainArguments, wrapped_call_id: str) -> tuple[Any, Any]:
+        """Return the arguments to run a call with, and the message to answer with when it's denied."""
         args = tc["args"]
         call_id = tc.get("id") or generate_tool_call_id()
         tool_name = tc["name"]
-        arguments = LangChainArguments(tool)
-        passed = arguments.watch(args)
-
-        result = await self._veto.validate_tool_call(
-            ToolCall(id=call_id, name=tool_name, arguments=passed.shown), passed
-        )
+        result, passed = await check_call(self._veto, tc, call_id, arguments, wrapped_call_id)
 
         late_change = None
         if result.allowed:
@@ -131,15 +135,12 @@ class VetoMiddleware(_Base):  # type: ignore[misc]
             if self._throw_on_deny:
                 raise late_change or ToolCallDeniedError(tool_name, call_id, denial)
 
-            return request, create_denial_message(call_id, tool_name, reason)
+            return args, create_denial_message(call_id, tool_name, reason)
 
         if result.final_arguments != passed.shown:
             args = arguments.restore(args, passed.shown, result.final_arguments)
         # LangChain runs the app's callbacks before the tool. They can't change this copy.
-        checked = {**tc, "args": copy_data(args)}
-        if isinstance(request, dict):
-            return {**request, "tool_call": checked}, None
-        return request.override(tool_call=checked), None
+        return copy_data(args), None
 
 
 def create_denial_message(call_id: str, tool_name: str, reason: str) -> Any:

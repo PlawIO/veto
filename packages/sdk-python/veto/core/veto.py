@@ -57,8 +57,10 @@ from veto.core.tool_functions import (
     ApprovedCall,
     UncheckableToolError,
     describe_call_problem,
+    get_name_in_dict,
     get_tool_name,
     is_tool_set,
+    list_tools,
     wrap_tool_functions,
 )
 from veto.core.interceptor import (
@@ -184,6 +186,14 @@ class WrappedMCPTools:
 
     tools: list[MCPTool]
     call_tool: Callable[[MCPToolCallArgs | dict[str, Any]], Awaitable[Any]]
+
+
+def _takes_name_and_arguments(call_tool: Callable[..., Any]) -> bool:
+    """Whether this is how the ``mcp`` package calls a tool. Other clients get one object."""
+    try:
+        return "arguments" in inspect.signature(call_tool).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 @dataclass
@@ -381,8 +391,8 @@ class Veto:
         # Approval preference cache: tool_name -> "approve_all" | "deny_all"
         self._approval_preferences: dict[str, str] = {}
 
-        #: The keys that tools had in a dict of tools, by the tools' own names.
-        self._tool_keys: dict[str, set[str]] = {}
+        #: What else rules may call a tool in a dict of tools, by the name its calls have.
+        self._other_names: dict[str, set[str]] = {}
 
         # Resolve tracking options
         self._session_id = options.session_id or os.environ.get("VETO_SESSION_ID")
@@ -1076,13 +1086,12 @@ class Veto:
 
         return state
 
-    def _extract_tool_signature(self, tool: Any) -> Optional[ToolRegistration]:
+    def _extract_tool_signature(self, tool_name: Optional[str], tool: Any) -> Optional[ToolRegistration]:
         """
         Extract tool signature for registration with cloud.
 
         Handles various tool formats (LangChain, custom, etc.)
         """
-        tool_name = get_tool_name(tool)
         if not tool_name:
             return None
 
@@ -1191,12 +1200,12 @@ class Veto:
             parameters=parameters,
         )
 
-    async def _register_tools_with_cloud(self, tools: list[Any]) -> None:
+    async def _register_tools_with_cloud(self, tools: Union[list[Any], Mapping[str, Any]]) -> None:
         """Register tools with the cloud for policy generation."""
         registrations: list[ToolRegistration] = []
 
-        for tool in tools:
-            registration = self._extract_tool_signature(tool)
+        for name, tool in list_tools(tools):
+            registration = self._extract_tool_signature(name, tool)
             if registration:
                 registrations.append(registration)
                 self._logger.debug(
@@ -1366,8 +1375,8 @@ class Veto:
         return context.role if context.role is not None else self._role
 
     def _get_tool_names(self, tool_name: str) -> list[str]:
-        """Return the names a rule may call a tool by: its own, and its key in a dict of tools."""
-        return [tool_name, *(self._tool_keys.get(tool_name, ()) if isinstance(tool_name, str) else ())]
+        """Return the names a rule may call a tool by, such as its own and its key in a dict of tools."""
+        return [tool_name, *(self._other_names.get(tool_name, ()) if isinstance(tool_name, str) else ())]
 
     def _under_every_name(self, entries: list[ToolCallHistoryEntry]) -> list[ToolCallHistoryEntry]:
         return [
@@ -1480,7 +1489,7 @@ class Veto:
             call_history=self._under_every_name(context.call_history),
             now=context.timestamp,
             feed_provider=self._feed_provider,
-            last_met=self._sequence_memory.last_met,
+            last_met=lambda constraint: self._sequence_memory.last_met(constraint, context.wrapped_call_id),
         )
 
     async def _validate_with_local(
@@ -2254,20 +2263,20 @@ class Veto:
         """
         import asyncio
 
-        tool_list = list(tools.values() if isinstance(tools, Mapping) else tools)
+        given = dict(tools) if isinstance(tools, Mapping) else list(tools)
 
         # Register tools with cloud (fire and forget, don't block wrapping)
         if self._validation_mode == "cloud":
             try:
                 asyncio.get_running_loop()
-                asyncio.create_task(self._register_tools_with_cloud(tool_list))
+                asyncio.create_task(self._register_tools_with_cloud(given))
             except RuntimeError:
                 # No running event loop — run synchronously
-                asyncio.run(self._register_tools_with_cloud(tool_list))
+                asyncio.run(self._register_tools_with_cloud(given))
 
         if isinstance(tools, Mapping):
             return self.wrap_tool(tools)
-        return [self.wrap_tool(tool) for tool in tool_list]
+        return [self.wrap_tool(tool) for tool in given]
 
     def wrap_tool(self, tool: T) -> T:
         """
@@ -2290,9 +2299,9 @@ class Veto:
 
         wrapped = {}
         for key, item in cast(Mapping[str, Any], tool).items():
-            name = get_tool_name(item)
-            if name is not None and name != key:
-                self._tool_keys.setdefault(name, set()).add(key)
+            if item is not None:
+                name = get_name_in_dict(item, key)
+                self._other_names.setdefault(name, set()).update({key, get_tool_name(item) or key} - {name})
             wrapped[key] = None if item is None else self._wrap_functions(item, key)
         return cast(T, wrapped)
 
@@ -2313,11 +2322,15 @@ class Veto:
         return wrapped
 
     async def _approve_call(
-        self, tool_name: str, arguments: dict[str, Any], passed: Optional[PassedArguments] = None
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        passed: Optional[PassedArguments] = None,
+        wrapped_call_id: Optional[str] = None,
     ) -> ApprovedCall:
         """Return the call the tool may run, or raise when it isn't allowed."""
         result = await self.validate_tool_call(
-            ToolCall(id=generate_tool_call_id(), name=tool_name, arguments=arguments), passed
+            ToolCall(id=generate_tool_call_id(), name=tool_name, arguments=arguments), passed, wrapped_call_id
         )
         call_id = result.original_call.id or ""
         if not result.allowed:
@@ -2349,7 +2362,8 @@ class Veto:
         The tool definitions are returned unchanged for the model. Use the
         returned ``call_tool`` coroutine instead of calling the MCP server
         directly; it validates arguments before forwarding and validates the
-        server result before returning.
+        server result before returning. ``server_client`` can be a session or
+        client from the ``mcp`` package.
         """
         import asyncio
 
@@ -2382,7 +2396,11 @@ class Veto:
             if hasattr(server_client, "call_tool") and callable(
                 getattr(server_client, "call_tool")
             ):
-                execution_result = server_client.call_tool(mcp_call)
+                execution_result = (
+                    server_client.call_tool(tool_name_raw, final_args)
+                    if _takes_name_and_arguments(server_client.call_tool)
+                    else server_client.call_tool(mcp_call)
+                )
             elif hasattr(server_client, "callTool") and callable(
                 getattr(server_client, "callTool")
             ):
@@ -2401,7 +2419,10 @@ class Veto:
         return WrappedMCPTools(tools=tools, call_tool=call_tool)
 
     async def validate_tool_call(
-        self, call: ToolCall, passed: Optional[PassedArguments] = None
+        self,
+        call: ToolCall,
+        passed: Optional[PassedArguments] = None,
+        wrapped_call_id: Optional[str] = None,
     ) -> InterceptionResult:
         """Validate a tool call through the interceptor pipeline.
 
@@ -2412,6 +2433,11 @@ class Veto:
         If the program changes ``call.arguments`` in the meantime, the call is
         checked again, or refused when someone had already approved it. Pass
         ``passed`` when ``call`` holds a copy of what the program can change.
+
+        To check a call again, such as after a reviewer edited it, pass the same
+        ``wrapped_call_id`` each time. Rules about earlier calls then count it as
+        one call. Get a new ID for every call from ``generate_tool_call_id()``,
+        because some providers send the same ``call.id`` more than once.
         """
         normalized_call = ToolCall(
             id=call.id or generate_tool_call_id(),
@@ -2421,7 +2447,7 @@ class Veto:
         )
 
         return await self._interceptor.intercept(
-            normalized_call, passed or WatchedArguments(lambda: call.arguments)
+            normalized_call, passed or WatchedArguments(lambda: call.arguments), wrapped_call_id
         )
 
     def _extract_metadata_string(

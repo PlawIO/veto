@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from veto.deterministic.numbers import exceeds_percent_of, is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
 from veto.rules.feed_provider import FeedProvider, is_condition_value_ref, resolve_feed_ref
+from veto.utils.plain import PlainUrl
 
 # One-time log per pattern so a misconfigured rule emits a single
 # error line instead of spamming stderr on every evaluation.
@@ -50,6 +51,9 @@ _COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
     "less_than": lt,
     "less_than_or_equal": le,
 }
+#: These say what a value isn't, so they have to hold for each way to write it.
+_NEGATIVE_OPERATORS = {"not_equals", "not_in", "not_contains"}
+
 
 def _build_builtin_context(now: Optional[datetime] = None) -> dict[str, Any]:
     current = now or datetime.now()
@@ -286,6 +290,18 @@ def _list_contains(value: list[Any], expected: Any) -> bool:
     return expected in value
 
 
+def _list_spellings(value: Any) -> list[Any]:
+    """List a value the ways a rule may write it. Only a URL without a path has two."""
+    if isinstance(value, PlainUrl):
+        return [str(value), value.with_slash]
+    if isinstance(value, list) and any(isinstance(item, PlainUrl) for item in value):
+        return [
+            [str(item) if isinstance(item, PlainUrl) else item for item in value],
+            [item.with_slash if isinstance(item, PlainUrl) else item for item in value],
+        ]
+    return [value]
+
+
 def evaluate_legacy_condition(
     field_value: Any,
     operator: str,
@@ -298,6 +314,13 @@ def evaluate_legacy_condition(
     value to compare isn't a number, such as "12,000". Rules that stop a call set it,
     so that an amount Veto can't read doesn't get through.
     """
+    results = [
+        _compare(spelling, operator, expected, unreadable_number_matches) for spelling in _list_spellings(field_value)
+    ]
+    return all(results) if operator in _NEGATIVE_OPERATORS else any(results)
+
+
+def _compare(field_value: Any, operator: str, expected: Any, unreadable_number_matches: bool) -> bool:
     if operator == "not_exists":
         return field_value is _MISSING
     if field_value is _MISSING:
@@ -639,6 +662,20 @@ def has_matching_history_entry(
     return False
 
 
+def _get_last_checks(call_history: list[Any]) -> list[Any]:
+    """Return what each call was checked with last, when Veto checked it more than once."""
+    last = {
+        _get_history_field(entry, "wrapped_call_id"): _get_history_field(entry, "arguments") for entry in call_history
+    }
+    # One check can be in here under several names of the tool. Those entries share their arguments.
+    return [
+        entry
+        for entry in call_history
+        if (call_id := _get_history_field(entry, "wrapped_call_id")) is None
+        or last[call_id] is _get_history_field(entry, "arguments")
+    ]
+
+
 def meets_sequence_constraint(
     kind: SequenceKind,
     constraint: Mapping[str, Any],
@@ -651,11 +688,12 @@ def meets_sequence_constraint(
 
     A call that still waits for an approval may have run. That's enough to block
     a later call, but not to satisfy a requirement. The same goes for a call whose
-    arguments can't be compared.
+    arguments can't be compared, and for the first check of a call that was then
+    checked again with other arguments.
     """
     return has_matching_history_entry(
         constraint=constraint,
-        call_history=call_history,
+        call_history=call_history if kind == "blocked_by" else _get_last_checks(call_history),
         now=now,
         evaluate_expression=evaluate_expression,
         unreadable_number_matches=kind == "blocked_by",

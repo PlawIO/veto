@@ -13,14 +13,15 @@ import inspect
 import json
 import logging
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
+from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Callable, Optional
 
 import pytest
-from pydantic import BaseModel, Field, field_serializer, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, Field, HttpUrl, field_serializer, field_validator, model_validator
 
 from veto import ToolCallDeniedError, Veto, protect
 from veto.core.tool_functions import UncheckableToolError
@@ -641,6 +642,170 @@ async def test_an_approved_call_does_not_cover_other_calls_of_the_same_tool() ->
     assert (bank.sent, len(checked)) == ([10, 10], 2)
 
 
+def run(done: list[str]) -> None:
+    done.append("ran")
+
+
+class ToolThatImportsRun:
+    """Its functions have the same names as the ones they call, as with ``from subprocess import run``."""
+
+    name = "shell"
+
+    def run(self, done: list[str]) -> None:
+        run(done)
+
+    def __call__(self, done: list[str]) -> None:
+        run(done)
+
+    def execute(self, connection: Any, done: list[str]) -> None:
+        connection.execute(done)
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda tool, done: tool.run(done),
+        lambda tool, done: tool(done),
+        lambda tool, done: tool.execute(SimpleNamespace(execute=run), done),
+    ],
+    ids=["run", "__call__", "execute"],
+)
+async def test_checks_a_function_that_calls_another_one_with_the_same_name(call: CallTool) -> None:
+    rule = {"id": "no-shell", "name": "No shell", "action": "block", "tools": ["shell"]}
+    [tool] = Veto.from_rules(rules=[rule], log_level="silent").wrap([ToolThatImportsRun()])
+    done: list[str] = []
+
+    with pytest.raises(ToolCallDeniedError, match="No shell"):
+        await finish(call(tool, done))
+
+    assert done == []
+
+
+def allow_one_transfer() -> Veto:
+    rule = {
+        "id": "one-transfer",
+        "name": "One transfer per minute",
+        "action": "block",
+        "tools": ["transfer_funds"],
+        "blocked_by": [{"tool": "transfer_funds", "within": 60}],
+    }
+    return Veto.from_rules(rules=[rule], log_level="silent")
+
+
+@WAYS_THROUGH_RUN
+async def test_a_call_that_goes_on_to_run_counts_as_one(call: CallTool) -> None:
+    bank = Bank()
+    [tool] = allow_one_transfer().wrap([ToolThatCountsItsCalls(bank)])
+
+    await use_up(call(tool, 10))
+    with pytest.raises(ToolCallDeniedError, match="One transfer per minute"):
+        await use_up(call(tool, 10))
+
+    assert bank.sent == [10]
+
+
+async def test_every_transfer_that_a_tool_makes_in_one_call_counts() -> None:
+    bank = Bank()
+
+    class ToolThatPaysEach(ToolThatCountsItsCalls):
+        async def acall(self, amounts: list[float]) -> None:
+            for amount in amounts:
+                self.run(amount)
+
+    [tool] = allow_one_transfer().wrap([ToolThatPaysEach(bank)])
+
+    with pytest.raises(ToolCallDeniedError, match="One transfer per minute"):
+        await tool.acall([10, 20])
+
+    assert bank.sent == [10]
+
+
+async def test_a_tool_that_calls_its_wrapped_self_is_checked_each_time() -> None:
+    sent = []
+
+    def transfer_funds(amount: float) -> None:
+        sent.append(amount)
+        if len(sent) < 3:
+            safe(amount)
+
+    [safe] = allow_one_transfer().wrap([transfer_funds])
+
+    with pytest.raises(ToolCallDeniedError, match="One transfer per minute"):
+        safe(10)
+
+    assert sent == [10]
+
+
+class ToolWithAContext:
+    name = "transfer_funds"
+
+    def __init__(self, bank: Bank) -> None:
+        self.bank = bank
+
+    async def handler(self, args: dict[str, Any], context: Any) -> str:
+        return self.bank.transfer()(args["amount"])
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda tool, context: tool.handler({"amount": 10}, context),
+        lambda tool, context: tool.handler({"amount": 10}, context=context),
+    ],
+    ids=["by position", "by name"],
+)
+async def test_an_app_can_write_to_its_own_context_during_a_check(call: CallTool) -> None:
+    bank, context = Bank(), {"checks": 0}
+
+    def count(_: ValidationContext) -> ValidationResult:
+        context["checks"] += 1
+        return ValidationResult(decision="allow")
+
+    [tool] = create(validators=[NamedValidator(name="count", validate=count)]).wrap([ToolWithAContext(bank)])
+
+    await call(tool, context)
+
+    assert (bank.sent, context) == ([10], {"checks": 1})
+
+
+@pytest.mark.parametrize("mode", ["strict", "log", "shadow"])
+async def test_a_context_can_refer_back_to_itself(mode: str) -> None:
+    @dataclass
+    class Session:
+        user: Any = None
+
+    bank, session = Bank(), Session()
+    session.user = Session(session)
+    [tool] = create(mode).wrap([ToolWithAContext(bank)])
+
+    await tool.handler({"amount": 10}, session)
+
+    assert bank.sent == [10]
+
+
+async def test_wrapping_does_not_add_to_an_apps_own_list_of_tools() -> None:
+    listed = []
+
+    class ListedTool:
+        name = "transfer_funds"
+
+        def __init_subclass__(cls) -> None:
+            listed.append(cls)
+
+    class Transfer(ListedTool):
+        def __call__(self, amount: float) -> None:
+            raise AssertionError("This tool has to be stopped.")
+
+    [tool] = create().wrap([Transfer()])
+
+    class Refund(Transfer):
+        pass
+
+    assert listed == [Transfer, Refund]
+    with pytest.raises(ToolCallDeniedError, match="Limit transfers"):
+        tool(12000)
+
+
 async def test_rules_see_a_default_the_model_left_out() -> None:
     sent = []
 
@@ -748,6 +913,115 @@ async def test_a_validator_can_change_what_langchain_passes() -> None:
 
     state = {**PASSED_BY_LANGCHAIN["state"], "user": "bob"}
     assert received == [{**PASSED_BY_LANGCHAIN, "from_": "ACC-2", "state": state}]
+
+
+class OnlyAmount(BaseModel):
+    amount: float
+
+
+class OnlyAmountByAlias(BaseModel):
+    price: float = Field(alias="amount")
+
+
+class OnlyAmountWithDefault(BaseModel):
+    amount: float = 1
+
+
+@from_package("langchain_core.tools.simple")
+@dataclass
+class Tool(LangChainTool):
+    """Passes its only value to the function by position, whatever the model and the schema call it."""
+
+    args_schema: Any = None
+
+    @property
+    def tool_call_schema(self) -> Any:
+        return self.args_schema
+
+    def get_input_schema(self) -> Any:
+        return self.args_schema
+
+    def _get_value(self, tool_input: dict[str, Any]) -> Any:
+        parses = isinstance(self.args_schema, type)
+        [value] = dict(self.args_schema(**tool_input) if parses else tool_input).values()
+        return value
+
+    def run(self, tool_input: dict[str, Any]) -> Any:
+        return self._run(self._get_value(tool_input), run_manager=None)
+
+    async def arun(self, tool_input: dict[str, Any]) -> Any:
+        return await self._arun(self._get_value(tool_input), run_manager=None)
+
+
+def transfer_by_name(sent: list[Any]) -> Callable[..., str]:
+    def transfer_funds(euros: float, note: str = "") -> str:
+        sent.append(euros)
+        return "sent"
+
+    return transfer_funds
+
+
+def transfer_by_position(sent: list[Any]) -> Callable[..., str]:
+    def transfer_funds(*args: Any, **kwargs: Any) -> str:
+        sent.append(*args)
+        return "sent"
+
+    return transfer_funds
+
+
+@pytest.mark.parametrize("way", ["invoke", "ainvoke"])
+@pytest.mark.parametrize("make", [transfer_by_name, transfer_by_position])
+@pytest.mark.parametrize(
+    ("schema", "name"),
+    [
+        (None, "__arg1"),
+        (OnlyAmount, "amount"),
+        (OnlyAmountByAlias, "amount"),
+        (OnlyAmountWithDefault, "amount"),
+        ({"properties": {"amount": {"type": "number"}}}, "amount"),
+    ],
+    ids=["no schema", "a schema", "an alias", "a default", "a JSON schema"],
+)
+async def test_rules_see_what_the_model_calls_the_only_value_of_a_langchain_tool(
+    schema: Any, name: str, make: Callable[..., Any], way: str
+) -> None:
+    sent: list[Any] = []
+    condition = {"field": f"arguments.{name}", "operator": "greater_than", "value": 1000}
+    veto = Veto.from_rules(rules=[{**RULES[0], "conditions": [condition]}], mode="strict", log_level="silent")
+    [tool] = veto.wrap([Tool(make(sent), args_schema=schema)])
+
+    assert await finish(getattr(tool, way)({name: 10})) == "sent"
+    with pytest.raises(ToolCallDeniedError, match="Limit transfers"):
+        await finish(getattr(tool, way)({name: 12000}))
+
+    assert sent == [10]
+
+
+@pytest.mark.parametrize(
+    ("make", "changed", "arguments"),
+    [
+        (transfer_by_name, "amount", {"amount": 10, "euros": 10, "note": ""}),
+        (transfer_by_name, "euros", {"amount": 10, "euros": 10, "note": ""}),
+        (transfer_by_position, "amount", {"amount": 10}),
+    ],
+)
+async def test_a_validator_can_change_the_only_value_of_a_langchain_tool(
+    make: Callable[..., Any], changed: str, arguments: dict[str, Any]
+) -> None:
+    sent: list[Any] = []
+    seen: list[Any] = []
+
+    def change(context: ValidationContext) -> ValidationResult:
+        seen.append(context.arguments)
+        return ValidationResult(decision="modify", modified_arguments={**context.arguments, changed: 5})
+
+    validator = NamedValidator(name="change", validate=change)
+    [tool] = create(validators=[validator]).wrap([Tool(make(sent), args_schema=OnlyAmount)])
+
+    tool.invoke({"amount": 10})
+
+    assert seen == [arguments]
+    assert sent == [5]
 
 
 async def test_an_argument_called_args_does_not_hide_the_others() -> None:
@@ -1106,3 +1380,212 @@ async def test_other_rules_also_go_by_the_key_of_a_tool_in_a_dict() -> None:
         await safe["read_file"].run(path="secret")
     with pytest.raises(ToolCallDeniedError, match="No email after reading"):
         await safe["send_email"].run(to="ann")
+
+
+async def test_functions_in_a_dict_have_their_own_rules_when_one_factory_made_them() -> None:
+    def make(answer: str) -> Callable[..., str]:
+        def call(**arguments: Any) -> str:
+            return answer
+
+        return call
+
+    rules = [
+        {"id": "login", "name": "Log in first", "action": "block", "tools": ["pay"], "requires": [{"tool": "login"}]},
+        {"id": "no-deletes", "name": "No deletes", "action": "block", "tools": ["delete_user"]},
+    ]
+    names = ("search", "pay", "delete_user", "login")
+    safe = Veto.from_rules(rules=rules, log_level="silent").wrap({name: make(name) for name in names})
+
+    assert safe["search"](query="news") == "search"
+    with pytest.raises(ToolCallDeniedError, match="Log in first"):
+        safe["pay"](amount=10)
+    with pytest.raises(ToolCallDeniedError, match="No deletes"):
+        safe["delete_user"](user="ann")
+    assert safe["login"](user="ann") == "login"
+    assert safe["pay"](amount=10) == "pay"
+
+
+WITHOUT_SLASH, WITH_SLASH = "https://bank.example", "https://bank.example/"
+#: Operator, the two ways to write its value, and whether a rule with it stops https://bank.example.
+URL_CONDITIONS = [
+    ("equals", WITHOUT_SLASH, WITH_SLASH, True),
+    ("in", [WITHOUT_SLASH], [WITH_SLASH], True),
+    ("starts_with", WITHOUT_SLASH, WITH_SLASH, True),
+    ("ends_with", ".example", ".example/", True),
+    ("contains", "bank.example", "bank.example/", True),
+    ("matches", r"^https://bank\.example$", r"^https://bank\.example/$", True),
+    ("not_equals", WITHOUT_SLASH, WITH_SLASH, False),
+    ("not_in", [WITHOUT_SLASH], [WITH_SLASH], False),
+    ("not_contains", "bank.example", "bank.example/", False),
+]
+
+
+async def test_a_rule_matches_a_url_written_with_or_without_the_slash_at_the_end() -> None:
+    def is_blocked(url: Any, operator: str, value: Any) -> bool:
+        condition = {"field": "arguments.url", "operator": operator, "value": value}
+        rule = {"id": "url", "name": "URL", "action": "block", "tools": ["open_page"], "conditions": [condition]}
+        opened: list[Any] = []
+
+        def open_page(url: Any) -> None:
+            opened.append(url)
+
+        try:
+            Veto.from_rules(rules=[rule], log_level="silent").wrap([open_page])[0](url=url)
+        except ToolCallDeniedError:
+            return True
+        assert opened == [url]
+        return False
+
+    url = HttpUrl(WITHOUT_SLASH)
+    for operator, without_slash, with_slash, blocked in URL_CONDITIONS:
+        results = [is_blocked(url, operator, without_slash), is_blocked(url, operator, with_slash)]
+        assert (operator, results) == (operator, [blocked, blocked])
+    for operator, blocked in (("contains", True), ("not_contains", False)):
+        results = [is_blocked([url], operator, WITHOUT_SLASH), is_blocked([url], operator, WITH_SLASH)]
+        assert (operator, results) == (operator, [blocked, blocked])
+    assert not is_blocked(HttpUrl("https://bank.example/pay/"), "ends_with", "/pay")
+
+
+class Region(Enum):
+    US = "us"
+    EU = "eu"
+
+
+class Payment(BaseModel):
+    amount: Decimal
+    to: str = "ann"
+
+
+@pytest.mark.parametrize("returns_a_copy", [True, False])
+async def test_a_value_that_a_validator_changed_keeps_its_type(returns_a_copy: bool) -> None:
+    received: list[Any] = []
+
+    def pay(payment: Payment, region: Region, day: date, others: list[Payment], backup: Any, limit: Payment) -> None:
+        received.extend([payment, region, day, others, backup, limit])
+
+    def change(context: ValidationContext) -> ValidationResult:
+        arguments = json.loads(json.dumps(context.arguments)) if returns_a_copy else context.arguments
+        arguments["payment"]["amount"] = 100
+        arguments["region"] = "eu"
+        arguments["day"] = "2026-01-01"
+        arguments["others"][0]["amount"] = 200
+        arguments["backup"]["amount"] = 300
+        arguments["limit"]["amount"] = "unknown"
+        if returns_a_copy:
+            return ValidationResult(decision="modify", modified_arguments=arguments)
+        return ValidationResult(decision="allow")
+
+    safe = create(validators=[NamedValidator(name="change", validate=change)]).wrap([pay])[0]
+    large = Payment(amount=Decimal(5000), to="bob")
+    safe(payment=large, region=Region.US, day=date(2026, 12, 24), others=[large, large], backup=large, limit=large)
+
+    assert received == [
+        Payment(amount=Decimal(100), to="bob"),
+        Region.EU,
+        date(2026, 1, 1),
+        [Payment(amount=Decimal(200), to="bob"), large],
+        Payment(amount=Decimal(300), to="bob"),
+        {"amount": "unknown", "to": "bob"},
+    ]
+
+
+class Order(BaseModel):
+    """Turns dollars into cents."""
+
+    amount: Annotated[int, AfterValidator(lambda dollars: dollars * 100)]
+    note: str = ""
+    customer: str = Field("nobody", exclude=True)
+
+
+class Invoice(BaseModel):
+    order: Order
+
+
+@dataclass
+class OrderRecord:
+    amount: int
+    note: str = ""
+
+    def __post_init__(self) -> None:
+        self.amount *= 100
+
+
+def change_order(changes: dict[str, Any], find: Callable[[Any], Any] = lambda order: order) -> list[NamedValidator]:
+    def validate(context: ValidationContext) -> ValidationResult:
+        find(context.arguments.get("order", context.arguments)).update(changes)
+        return ValidationResult(decision="allow")
+
+    return [NamedValidator(name="change", validate=validate)]
+
+
+CHANGES = pytest.mark.parametrize("changes", [{"note": "paid"}, {"amount": 25_000}], ids=["the note", "the amount"])
+
+
+@CHANGES
+@pytest.mark.parametrize(
+    ("kind", "passed", "find"),
+    [
+        (Order, Order(amount=500, customer="ann"), lambda order: order),
+        (Invoice, Invoice(order=Order(amount=500, customer="ann")), lambda it: it["order"] if type(it) is dict else it.order),
+        (list[Order], [Order(amount=500, customer="ann")], lambda orders: orders[0]),
+        (OrderRecord, OrderRecord(500), lambda order: order),
+    ],
+    ids=["a model", "a model in another one", "a model in a list", "a dataclass"],
+)
+async def test_only_what_a_validator_changed_differs_in_what_the_tool_gets(
+    kind: Any, passed: Any, find: Callable[[Any], Any], changes: dict[str, Any]
+) -> None:
+    received: list[Any] = []
+
+    def pay(order: Any) -> None:
+        received.append(order)
+
+    pay.__annotations__["order"] = kind
+
+    create(validators=change_order(changes, find)).wrap([pay])[0](order=passed)
+
+    before, after = find(passed), find(received[0])
+    assert type(after) is type(before)
+    assert vars(after) == {**vars(before), **changes}
+
+
+async def test_the_other_orders_stay_the_same_when_a_validator_drops_one() -> None:
+    received: list[Any] = []
+
+    def pay(orders: list[Order]) -> None:
+        received.extend(orders)
+
+    drop = NamedValidator(
+        name="drop",
+        validate=lambda context: ValidationResult(
+            decision="modify", modified_arguments={"orders": context.arguments["orders"][1:]}
+        ),
+    )
+    orders = [Order(amount=500), Order(amount=10, customer="ann")]
+
+    create(validators=[drop]).wrap([pay])[0](orders=orders)
+
+    assert received == orders[1:]
+
+
+@from_package("autogen_core.tools._function_tool")
+class ToolThatTakesAnOrder:
+    name = "pay"
+
+    def __init__(self) -> None:
+        self.received: list[Order] = []
+
+    async def run(self, args: Order, cancellation_token: Any) -> None:
+        self.received.append(args)
+
+
+@CHANGES
+async def test_a_model_with_all_the_arguments_only_gets_what_a_validator_changed(changes: dict[str, Any]) -> None:
+    tool, order = ToolThatTakesAnOrder(), Order(amount=5, customer="ann")
+
+    await create(validators=change_order(changes)).wrap([tool])[0].run(order, "token")
+
+    assert [vars(received) for received in tool.received] == [{**vars(order), **changes}]
+    with pytest.raises(ValueError, match="don't fit Order"):
+        await create(validators=change_order({"amount": "unknown"})).wrap([tool])[0].run(order, "token")
+    assert len(tool.received) == 1

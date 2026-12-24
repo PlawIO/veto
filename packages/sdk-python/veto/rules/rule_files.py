@@ -30,6 +30,7 @@ _HOW_TO_HAVE_NO_RULES = (
 _YAML_SUFFIXES = (".yaml", ".yml")
 #: What ``veto init`` writes next to the rules folder. The rules can be in that same folder.
 _SETTINGS_FILES = ("veto.config.yaml", "mcp.config.yaml")
+_LOOKS_LIKE_RULES = re.compile(r"\.ya?ml\.|\.json$", re.IGNORECASE)
 _SWITCHES = {"yes": True, "on": True, "no": False, "off": False}
 
 
@@ -402,4 +403,7 @@ def load_rule_files(rules_dir: Path, recursive: bool, logger: Logger) -> LoadedR
         loaded.rules.extend(file.rules)
         loaded.output_rules.extend(file.output_rules)
 
+    ignored = [name for name in other_files if _LOOKS_LIKE_RULES.search(name)]
+    if ignored and loaded.no_rule_files is None:
+        logger.warn(f"Veto only reads rule files ending in .yaml or .yml, so it ignores {', '.join(ignored)}.")
     return loaded

@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from veto import (
@@ -123,6 +125,35 @@ class _FakeMCPServer:
     async def call_tool(self, args: MCPToolCallArgs) -> dict:
         self.calls.append(args)
         return {"content": [{"type": "text", "text": "ok"}]}
+
+
+class _FakeClientSession:
+    """Takes a call the way ``ClientSession`` and ``Client`` of the ``mcp`` package do."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    async def call_tool(self, name: str, arguments: Any = None, read_timeout_seconds: Any = None) -> str:
+        self.calls.append((name, arguments))
+        return "ok"
+
+
+@pytest.mark.asyncio
+async def test_wrap_mcp_tools_works_with_the_clients_of_the_mcp_package() -> None:
+    limit = {
+        "id": "limit",
+        "name": "Limit",
+        "action": "block",
+        "tools": ["pay"],
+        "conditions": [{"field": "arguments.amount", "operator": "greater_than", "value": 1000}],
+    }
+    session = _FakeClientSession()
+    wrapped = Veto.from_rules(rules=[limit], log_level="silent").wrap_mcp_tools([], session)
+
+    assert await wrapped.call_tool({"name": "pay", "arguments": {"amount": 10}}) == "ok"
+    with pytest.raises(ToolCallDeniedError):
+        await wrapped.call_tool({"name": "pay", "arguments": {"amount": 5000}})
+    assert session.calls == [("pay", {"amount": 10})]
 
 
 @pytest.mark.asyncio

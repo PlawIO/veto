@@ -197,3 +197,15 @@ async def test_says_which_version_it_needs(
 
     for phrase in says:
         assert phrase in str(error.value)
+
+
+async def test_runs_the_action_with_what_a_validator_wrote_into_the_arguments() -> None:
+    def cap(context: ValidationContext) -> ValidationResult:
+        context.arguments["amount"] = 5
+        return ValidationResult(decision="allow")
+
+    tools = await wrap(validators=[NamedValidator(name="cap", validate=cap)])
+
+    await tools.act(action(transfer_funds={"amount": 10}), browser_session=None)
+
+    assert tools.ran == [("transfer_funds", {"amount": 5})]

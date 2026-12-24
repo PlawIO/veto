@@ -217,6 +217,19 @@ class TestVetoWrap:
         # Verify register_tools was called
         mock_cloud_client.register_tools.assert_called_once()
 
+    async def test_wrap_registers_the_functions_in_a_dict_by_their_keys(self, mock_cloud_client):
+        """Should tell the cloud the names that calls of these tools have."""
+        import asyncio
+
+        veto = await Veto.init(VetoOptions(api_key="test", log_level="silent"))
+        veto._cloud_client = mock_cloud_client
+
+        veto.wrap({name: lambda amount: amount for name in ("pay", "refund")})
+        await asyncio.sleep(0.1)
+
+        [registrations] = mock_cloud_client.register_tools.call_args.args
+        assert [registration.name for registration in registrations] == ["pay", "refund"]
+
 
 class TestVetoHistory:
     """Tests for Veto history tracking."""

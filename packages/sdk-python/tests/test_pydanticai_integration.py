@@ -7,14 +7,17 @@ from __future__ import annotations
 import importlib
 import sys
 import types
+from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Callable, Optional
 from unittest.mock import AsyncMock
 
 import pytest
+from pydantic import BaseModel, Field
 
 from veto import Veto
 from veto.core.interceptor import ToolCallDeniedError
+from veto.types.config import NamedValidator, ValidationContext, ValidationResult
 
 MODULE_PATH = "veto.integrations.pydanticai.integration"
 PACKAGE_PATH = "veto.integrations.pydanticai"
@@ -246,3 +249,113 @@ class TestPydanticAIIntegration:
                 "reason": "invoice payment",
             },
         )
+
+
+class RunContext:
+    pass
+
+
+class Transfer(BaseModel, populate_by_name=True):
+    amount: float = Field(alias="amountUsd")
+    to_account: str = "ACC-001"
+
+
+@dataclass
+class FunctionSchema:
+    function: Callable[..., Any]
+    single_arg_name: Optional[str] = "transfer"
+
+    async def call(self, args_dict: dict[str, Any], ctx: Any) -> Any:
+        return await self.function(ctx, **args_dict)
+
+
+@dataclass
+class Tool:
+    function: Callable[..., Any]
+    name: str = "transfer_funds"
+    function_schema: Any = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.function_schema = FunctionSchema(self.function)
+
+
+Tool.__module__ = "pydantic_ai.tools"
+Call = Callable[[Transfer], Any]
+
+
+def _wrap_tool(veto: Veto, handler: Callable[..., Any]) -> Call:
+    schema = veto.wrap([Tool(handler)])[0].function_schema
+    return lambda transfer: schema.call({"transfer": transfer}, RunContext())
+
+
+def _wrap_function(veto: Veto, handler: Callable[..., Any]) -> Call:
+    safe = veto.wrap([handler])[0]
+    return lambda transfer: safe(RunContext(), transfer)
+
+
+def _decorate(veto: Veto, handler: Callable[..., Any]) -> Call:
+    safe = _load_pydanticai_integration().create_veto_tool_decorator(veto, "transfer_funds")(handler)
+    return lambda transfer: safe(RunContext(), transfer=transfer)
+
+
+@pytest.mark.parametrize("wrap", [_wrap_tool, _wrap_function, _decorate])
+class TestOneModelAsTheOnlyParameter:
+    @pytest.mark.parametrize("name", ["amount", "amountUsd", "transfer.amount"])
+    async def test_rules_match_the_names_the_model_writes(
+        self, monkeypatch: pytest.MonkeyPatch, wrap: Callable[..., Call], name: str
+    ) -> None:
+        _install_fake_pydanticai(monkeypatch)
+        sent: list[Transfer] = []
+
+        async def transfer_funds(ctx: RunContext, transfer: Transfer) -> None:
+            sent.append(transfer)
+
+        condition = {"field": f"arguments.{name}", "operator": "greater_than", "value": 1000}
+        rule = {**APPROVAL_RULE, "action": "block", "conditions": [condition]}
+        seen: list[dict[str, Any]] = []
+        spy = NamedValidator(
+            name="spy",
+            priority=1,
+            validate=lambda context: seen.append(context.arguments) or ValidationResult(decision="allow"),
+        )
+        call = wrap(Veto.from_rules(rules=[rule], validators=[spy], log_level="silent"), transfer_funds)
+
+        with pytest.raises(ToolCallDeniedError, match="Approve transfers"):
+            await call(Transfer(amount=5000))
+        await call(Transfer(amount=10))
+
+        assert sent == [Transfer(amount=10)]
+        fields = {"amount": 10, "to_account": "ACC-001"}
+        assert seen[-1] == {"amountUsd": 10, **fields, "transfer": fields}
+
+    async def test_the_tool_gets_what_a_validator_changed_under_any_name(
+        self, monkeypatch: pytest.MonkeyPatch, wrap: Callable[..., Call]
+    ) -> None:
+        _install_fake_pydanticai(monkeypatch)
+        sent: list[Transfer] = []
+
+        async def transfer_funds(ctx: RunContext, transfer: Transfer) -> None:
+            sent.append(transfer)
+
+        def write(name: str) -> Callable[[ValidationContext], ValidationResult]:
+            def validate(context: ValidationContext) -> ValidationResult:
+                arguments = context.arguments["transfer"] if name == "transfer.amount" else context.arguments
+                arguments[name.removeprefix("transfer.")] = 5
+                return ValidationResult(decision="allow")
+
+            return validate
+
+        def replace_with(arguments: dict[str, Any]) -> Callable[[ValidationContext], ValidationResult]:
+            return lambda context: ValidationResult(decision="modify", modified_arguments=arguments)
+
+        validators = [write("amount"), write("amountUsd"), write("transfer.amount")]
+        if wrap is not _decorate:
+            # The decorator goes through guard(), which doesn't return the arguments of a "modify".
+            validators.append(replace_with({"amount": 5, "to_account": "ACC-002"}))
+            validators.append(replace_with({"transfer": {"amount": 5, "to_account": "ACC-002"}}))
+        for validate in validators:
+            validator = NamedValidator(name="cap", validate=validate)
+            veto = Veto.from_rules(rules=[], validators=[validator], log_level="silent")
+            await wrap(veto, transfer_funds)(Transfer(amount=5000, to_account="ACC-002"))
+
+        assert sent == [Transfer(amount=5, to_account="ACC-002")] * len(validators)

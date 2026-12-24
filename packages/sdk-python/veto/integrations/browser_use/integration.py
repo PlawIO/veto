@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 from veto.core.passed_arguments import describe_change, serialize
 from veto.types.tool import ToolCall
 from veto.utils.id import generate_tool_call_id
+from veto.utils.plain import to_plain
 
 logger = logging.getLogger("veto.integrations.browser_use")
 
@@ -193,11 +194,12 @@ async def wrap_browser_use(
                         if not veto._only_records and serialize(action.model_dump()) != given:
                             return await block(describe_change(action_name))
 
-                        if result.validation_result.decision == "modify":
+                        checked = to_plain(arguments)
+                        if result.final_arguments != checked:
                             changed = {
                                 name: value
                                 for name, value in result.final_arguments.items()
-                                if name in params or name not in arguments or arguments[name] != value
+                                if name in params or name not in checked or checked[name] != value
                             }
                             action = type(action).model_validate({action_name: changed})
 

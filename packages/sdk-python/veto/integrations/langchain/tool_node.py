@@ -31,8 +31,8 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from veto.core.interceptor import InterceptionResult
 from veto.core.langchain_arguments import LangChainArguments
 from veto.core.passed_arguments import copy_data, describe_change
+from veto.integrations.langchain.checks import check_call
 from veto.integrations.langchain.middleware import create_denial_message
-from veto.types.tool import ToolCall
 from veto.utils.id import generate_tool_call_id
 
 if TYPE_CHECKING:
@@ -87,10 +87,7 @@ def create_veto_tool_node(
             name, args = tc["name"], tc["args"]
             call_id = tc.get("id") or generate_tool_call_id()
             arguments = LangChainArguments(getattr(tool_node, "tools_by_name", {}).get(name))
-            passed = arguments.watch(args)
-            validation = await veto.validate_tool_call(
-                ToolCall(id=call_id, name=name, arguments=passed.shown), passed
-            )
+            validation, passed = await check_call(veto, tc, call_id, arguments, generate_tool_call_id())
 
             if not validation.allowed:
                 await deny(tc, call_id, validation.validation_result.reason or "Policy violation")

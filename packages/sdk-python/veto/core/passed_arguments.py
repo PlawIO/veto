@@ -38,16 +38,26 @@ class PassedArguments(Protocol):
     def read_again(self) -> Any:
         """Return what rules see of them now."""
 
+    def find_problem(self, final: Any) -> Optional[str]:
+        """Say why the call can't run after validators made ``final`` of the arguments, or return None."""
+
 
 class WatchedArguments:
     """Compares what ``read`` returns with what it returned before.
 
-    ``show`` turns that into what rules see.
+    ``show`` turns that into what rules see. ``find_problem`` gets this and what
+    validators made of it.
     """
 
-    def __init__(self, read: Callable[[], Any], show: Callable[[Any], Any] = to_plain) -> None:
+    def __init__(
+        self,
+        read: Callable[[], Any],
+        show: Callable[[Any], Any] = to_plain,
+        find_problem: Callable[[Any, Any], Optional[str]] = lambda shown, final: None,
+    ) -> None:
         self._read = read
         self._show = show
+        self._find_problem = find_problem
         self.read_again()
 
     def have_changed(self) -> bool:
@@ -58,6 +68,9 @@ class WatchedArguments:
         self._text = serialize(passed)
         self.shown = self._show(passed)
         return self.shown
+
+    def find_problem(self, final: Any) -> Optional[str]:
+        return self._find_problem(self.shown, final)
 
 
 def describe_change(tool_name: str) -> str:

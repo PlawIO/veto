@@ -453,6 +453,18 @@ class TestRulesThatLoad:
         assert (await veto.guard("transfer_funds", LARGE_TRANSFER)).decision == "allow"
         assert "no rule will stop a tool call" in "".join(capsys.readouterr())
 
+    @pytest.mark.parametrize("name", ["transfers.yaml.txt", "transfers.json"])
+    async def test_names_the_files_it_ignores(
+        self, name: str, project: Project, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        project.config(local_config())
+        project.rules(**{name.replace(".", "__"): VALID, "deletes": OTHER_TOOL})
+
+        veto = await init(log_level="warn")
+
+        assert (await veto.guard("delete_file", {})).decision == "deny"
+        assert f"so it ignores {name}" in "".join(capsys.readouterr())
+
     async def test_reads_rules_behind_a_linked_folder(self, project: Project) -> None:
         shared = project.root / "shared"
         shared.mkdir()

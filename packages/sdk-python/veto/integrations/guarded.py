@@ -31,7 +31,7 @@ def get_refusal(veto: "Veto", result: "GuardResult") -> Optional[str]:
 
 
 async def guard_or_raise(
-    veto: "Veto", tool_name: str, arguments: dict[str, Any], passed: PassedArguments
+    veto: "Veto", tool_name: str, arguments: dict[str, Any], passed: PassedArguments, _wrapped_call_id: str
 ) -> ApprovedCall:
     """Return the call when it may run, and raise when it may not."""
     only_records = getattr(veto, "_only_records", False)

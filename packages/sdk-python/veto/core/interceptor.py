@@ -199,7 +199,10 @@ class Interceptor:
         self._only_records = options.only_records
 
     async def intercept(
-        self, call: ToolCall, passed: Optional[PassedArguments] = None
+        self,
+        call: ToolCall,
+        passed: Optional[PassedArguments] = None,
+        wrapped_call_id: Optional[str] = None,
     ) -> InterceptionResult:
         """
         Intercept and validate a tool call.
@@ -208,6 +211,8 @@ class Interceptor:
             call: The tool call to intercept
             passed: The arguments as the program passes them, when ``call``
                 holds a copy
+            wrapped_call_id: The same ID for every check of one call, which
+                then counts as one call
 
         Returns:
             The interception result
@@ -226,7 +231,7 @@ class Interceptor:
             call_id=call_id,
             timestamp=datetime.now(),
             call_history=(
-                self._history_tracker.get_all()
+                self._history_tracker.get_all(except_id=wrapped_call_id)
                 if self._history_tracker
                 else []
             ),
@@ -236,6 +241,7 @@ class Interceptor:
             role=self._role,
             source="interceptor",
             custom=self._custom_context,
+            wrapped_call_id=wrapped_call_id,
         )
 
         # Run before hook
@@ -277,6 +283,7 @@ class Interceptor:
                 final_arguments,
                 validation_result,
                 aggregated_result.total_duration_ms,
+                wrapped_call_id,
             )
 
         # Run after hook

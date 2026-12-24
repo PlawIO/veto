@@ -242,6 +242,11 @@ class ValidationEngine:
                 break
             context = replace(context, arguments=to_plain(passed.read_again()))
 
+        if passed is not None and not self._only_records and final_result.decision != "deny":
+            problem = passed.find_problem(final_arguments)
+            if problem is not None:
+                final_result = self._refuse(context, problem)
+
         checked = _CheckedArguments(final_arguments)
 
         def is_current() -> bool:

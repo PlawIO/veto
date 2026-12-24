@@ -11,7 +11,24 @@ from enum import Enum
 from typing import Any
 
 
-def to_plain(value: Any, by_alias: bool = False) -> Any:
+class PlainUrl(str):
+    """A URL without a path, as the text without the slash that Pydantic adds."""
+
+    #: The same URL with that slash. Rules match either one.
+    with_slash: str
+
+
+def _show_url(value: Any) -> str:
+    text = str(value)
+    if not type(value).__module__.startswith("pydantic") or getattr(value, "path", None) != "/":
+        return text
+    scheme, separator, rest = text.partition("://")
+    url = PlainUrl(scheme + separator + rest.replace("/", "", 1))
+    url.with_slash = text
+    return url
+
+
+def to_plain(value: Any, by_alias: bool = False, inside: tuple[int, ...] = ()) -> Any:
     """Return ``value`` as the text, numbers, lists and dicts it stands for.
 
     Frameworks hand a tool the types its signature asks for, such as ``Decimal``,
@@ -23,13 +40,17 @@ def to_plain(value: Any, by_alias: bool = False) -> Any:
         return to_plain(value.value)
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
+    if id(value) in inside:
+        # An object that holds itself, such as session.user.session.
+        return f"<{type(value).__name__}>"
+    inside = (*inside, id(value))
     if isinstance(value, Mapping):
         return {
-            key if isinstance(key, str) else str(to_plain(key)): to_plain(item, by_alias)
+            key if isinstance(key, str) else str(to_plain(key)): to_plain(item, by_alias, inside)
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [to_plain(item, by_alias) for item in value]
+        return [to_plain(item, by_alias, inside) for item in value]
     if isinstance(value, numbers.Integral):
         return int(value)
     if isinstance(value, (Decimal, numbers.Real)):
@@ -38,8 +59,8 @@ def to_plain(value: Any, by_alias: bool = False) -> Any:
     if isinstance(value, (date, time)):
         return value.isoformat()
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {item.name: to_plain(getattr(value, item.name), by_alias) for item in dataclasses.fields(value)}
+        return {item.name: to_plain(getattr(value, item.name), by_alias, inside) for item in dataclasses.fields(value)}
     model_dump = getattr(type(value), "model_dump", None)
     if callable(model_dump):
-        return to_plain(model_dump(value, by_alias=True) if by_alias else model_dump(value))
-    return str(value)
+        return to_plain(model_dump(value, by_alias=True) if by_alias else model_dump(value), by_alias, inside)
+    return _show_url(value)

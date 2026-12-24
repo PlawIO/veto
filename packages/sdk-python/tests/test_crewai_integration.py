@@ -288,6 +288,31 @@ class TestCrewAIIntegration:
             {"account_id": "ACC-001"},
         )
 
+    def test_names_the_values_of_a_run_that_takes_any_arguments(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        BaseTool = _install_fake_crewai(monkeypatch)
+        BaseTool.__module__ = "crewai.tools.base_tool"
+        integration = _load_crewai_integration()
+        ran: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+        class TransferTool(BaseTool):
+            name = "transfer_funds"
+            args_schema = SimpleNamespace(model_fields={"amount": object(), "to_account": object()})
+
+            def _run(self, *args: object, **kwargs: object) -> str:
+                ran.append((args, kwargs))
+                return "sent"
+
+        rule = {**APPROVAL_RULE, "action": "block"}
+        tool = integration.wrap_crewai_tools(Veto.from_rules(rules=[rule], log_level="silent"), [TransferTool()])[0]
+
+        for args, kwargs in (((5000,), {}), ((5000, "ACC-001"), {}), ((5000,), {"to_account": "ACC-001"})):
+            with pytest.raises(ToolCallDeniedError, match="Approve transfers"):
+                tool._run(*args, **kwargs)
+        assert ran == []
+
+        assert tool._run(10, "ACC-001", note="rent") == "sent"
+        assert ran == [((10, "ACC-001"), {"note": "rent"})]
+
     async def test_async_arun_is_wrapped_when_present(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
