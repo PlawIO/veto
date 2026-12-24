@@ -384,6 +384,9 @@ rules:
       `block ${'buy'.repeat(20_000)} above 0.85`,
     ];
 
+    const compilePolicySchema = () => generateTemplatePolicy('block buys above 85 cents', [tool], []);
+    compilePolicySchema();
+
     const start = performance.now();
 
     for (const prompt of prompts) {
