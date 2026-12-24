@@ -138,28 +138,52 @@ def _while_running(call: _RunningCall) -> Iterator[None]:
 
 #: What the model wrote for one call of a LangChain tool, when the tool's function gets something else.
 _WatchWritten = Callable[[Arguments, Arguments], Optional[WatchedArguments]]
-
-
-class _Written(dict[object, _WatchWritten]):
-    """The same for every tool that is running. The check of a tool's function takes it out, so that no other call gets it.
-
-    A model can write an argument with any name, but never one of this type.
-    """
-
-
+#: The same for every tool that is running.
+_Written = dict[object, _WatchWritten]
 _written: ContextVar[_Written] = ContextVar("veto_written")
-#: The argument that hands it to a generator function, which only starts after LangChain's run() has returned.
-_WRITTEN_ARGUMENT = "veto_written"
 
 
 @contextmanager
-def _while_keeping(written: dict[object, _WatchWritten]) -> Iterator[None]:
-    before = _written.get(_Written())
-    _written.set(_Written({**before, **written}))
+def _while_keeping(written: _Written) -> Iterator[None]:
+    before = _written.get({})
+    _written.set(written)
     try:
         yield
     finally:
         _written.set(before)
+
+
+def _keep_while_reading(result: Any, written: _Written) -> Any:
+    """Keep what the model wrote for a result that the tool only works out once the program reads it."""
+
+    def read() -> Iterator[Any]:
+        while True:
+            with _while_keeping(written):
+                try:
+                    item = next(result)
+                except StopIteration:
+                    return
+            yield item
+
+    async def read_async() -> AsyncIterator[Any]:
+        async with aclosing(result) as items:
+            while True:
+                with _while_keeping(written):
+                    try:
+                        item = await anext(items)
+                    except StopAsyncIteration:
+                        return
+                yield item
+
+    async def wait() -> Any:
+        with _while_keeping(written):
+            return await result
+
+    if inspect.isgenerator(result):
+        return read()
+    if inspect.isasyncgen(result):
+        return read_async()
+    return wait() if inspect.isawaitable(result) else result
 
 
 def _find_outer_call(tool: Optional[object], function: Function) -> Optional[_RunningCall]:
@@ -540,9 +564,15 @@ def check_function(
     """
 
     async def approved(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[PassedOn, _RunningCall]:
-        is_handed_on = isinstance(kwargs.get(_WRITTEN_ARGUMENT), _Written)
-        written_calls = kwargs.pop(_WRITTEN_ARGUMENT) if is_handed_on else _written.get(_Written())
-        watch_written = written_calls.pop(tool, None)
+        written = _written.get({})
+        checked = await check(args, kwargs, written.get(tool))
+        # Only now, so that a second try after a refusal is checked the same way. What the tool calls next is another call.
+        written.pop(tool, None)
+        return checked
+
+    async def check(
+        args: tuple[Any, ...], kwargs: dict[str, Any], watch_written: Optional[_WatchWritten]
+    ) -> tuple[PassedOn, _RunningCall]:
         passed = _PassedCall(read, args, kwargs)
         outer = _find_outer_call(tool, function)
         is_same_call = outer is not None and not outer.went_on
@@ -832,6 +862,13 @@ def _for_langchain(tool: Any, checked: _Checked) -> dict[str, Any]:
 _READ_WRITTEN = "_veto_read_written"
 
 
+def _read_written(tool: Any, args: tuple[Any, ...], kwargs: dict[str, Any]) -> _Written:
+    # LangChain's configurable_fields() makes a new tool from the class of the wrapped one, without this function.
+    read = tool.__dict__.get(_READ_WRITTEN, lambda written: {})
+    # A tool's own run() may take something else than tool_input.
+    return {**_written.get({}), **read(args[0] if args else kwargs.get("tool_input"))}
+
+
 class _KeepsWritten:
     """Comes before the class of a wrapped LangChain tool, and keeps what the model wrote.
 
@@ -845,15 +882,17 @@ class _KeepsWritten:
     def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
         """The same for Pydantic's hook."""
 
-    def run(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+    def run(self, *args: Any, **kwargs: Any) -> Any:
         tool: Any = super()
-        with _while_keeping(self.__dict__[_READ_WRITTEN](tool_input)):
-            return tool.run(tool_input, *args, **kwargs)
+        written = _read_written(self, args, kwargs)
+        with _while_keeping(written):
+            return _keep_while_reading(tool.run(*args, **kwargs), written)
 
-    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+    async def arun(self, *args: Any, **kwargs: Any) -> Any:
         tool: Any = super()
-        with _while_keeping(self.__dict__[_READ_WRITTEN](tool_input)):
-            return await tool.arun(tool_input, *args, **kwargs)
+        written = _read_written(self, args, kwargs)
+        with _while_keeping(written):
+            return _keep_while_reading(await tool.arun(*args, **kwargs), written)
 
 
 @functools.lru_cache
@@ -861,6 +900,9 @@ def _get_keeping_class(kind: Any) -> Any:
     if issubclass(kind, _KeepsWritten):
         return kind
     names = {"__module__": kind.__module__, "__qualname__": kind.__qualname__}
+    if not inspect.iscoroutinefunction(kind.arun):
+        # The app may use what it returns without waiting for it.
+        names["arun"] = kind.arun
     return type(kind)(kind.__name__, (_KeepsWritten, kind), names)
 
 
@@ -869,7 +911,7 @@ def _keep_written(tool: Any, identity: object, arguments: LangChainArguments) ->
     # Another Veto may have wrapped the tool before.
     read_for_others = tool.__dict__.get(_READ_WRITTEN, lambda written: {})
 
-    def read(written: Any) -> dict[object, _WatchWritten]:
+    def read(written: Any) -> _Written:
         # The program or a callback may change the original before the check.
         given = arguments.show_given(written)
         return {
@@ -879,18 +921,6 @@ def _keep_written(tool: Any, identity: object, arguments: LangChainArguments) ->
 
     object.__setattr__(tool, _READ_WRITTEN, read)
     object.__setattr__(tool, "__class__", _get_keeping_class(tool.__class__))
-
-
-def _pass_written(function: Function) -> Function:
-    """Give a checked generator function what the model wrote at the time of the call, before run() returns."""
-    if not (inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function)):
-        return function
-
-    @functools.wraps(function)
-    def start(*args: Any, **kwargs: Any) -> Any:
-        return function(*args, **{**kwargs, _WRITTEN_ARGUMENT: _written.get(_Written())})
-
-    return start
 
 
 def _by_schema(tool: Any, signature: Optional[inspect.Signature]) -> _Read:
@@ -1122,10 +1152,9 @@ def _replace_functions(
             arguments = LangChainArguments(tool) if package == "langchain_core" else None
             read = functools.partial(_read_other, langchain=arguments)
             replaced = {**_check_others(get_copy(), others - replaced.keys(), checked, names, read), **replaced}
-            if arguments is None or not hasattr(tool, "arun"):
-                return replaced
-            _keep_written(get_copy(), identity, arguments)
-            return {name: _pass_written(function) for name, function in replaced.items()}
+            if arguments is not None and hasattr(tool, "arun"):
+                _keep_written(get_copy(), identity, arguments)
+            return replaced
     return _for_custom_tool(tool, get_copy, checked)
 
 

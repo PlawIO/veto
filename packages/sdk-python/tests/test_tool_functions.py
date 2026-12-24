@@ -14,7 +14,7 @@ import inspect
 import json
 import logging
 from contextvars import copy_context
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
@@ -1231,6 +1231,97 @@ async def test_a_langchain_tool_that_yields_is_checked_with_what_the_model_wrote
     await use_up(tool.invoke({"env": "test"}))
 
     assert ran == ["test"]
+
+
+def deploy_in_steps(ran: list[Any]) -> Callable[..., Any]:
+    def deploy(env: str, note: str = "") -> Any:
+        yield deploy_to(ran)(env)
+
+    return deploy
+
+
+def try_again(function: Callable[..., Any]) -> Callable[..., Any]:
+    def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return function(*args, **kwargs)
+        except Exception:
+            return function(*args, **kwargs)
+
+    return run
+
+
+def try_again_async(function: Callable[..., Any]) -> Callable[..., Any]:
+    async def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return await function(*args, **kwargs)
+        except Exception:
+            return await function(*args, **kwargs)
+
+    return run
+
+
+def read_again(function: Callable[..., Any]) -> Callable[..., Any]:
+    def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            yield from function(*args, **kwargs)
+        except Exception:
+            yield from function(*args, **kwargs)
+
+    return run
+
+
+@pytest.mark.parametrize(
+    ("make", "name", "decorate"),
+    [
+        (lambda ran: ConvertingTool(deploy_to(ran)), "func", try_again),
+        (lambda ran: ConvertingTool(coroutine=deploy_async(ran)), "coroutine", try_again_async),
+        (lambda ran: ConvertingTool(deploy_in_steps(ran)), "func", read_again),
+        (DeployTool, "_run", try_again),
+    ],
+    ids=["function", "async function", "generator", "tool class"],
+)
+async def test_a_second_try_after_a_refusal_is_checked_the_same_way(
+    make: Callable[[list[Any]], Any], name: str, decorate: Callable[[Any], Any]
+) -> None:
+    ran: list[Any] = []
+    [tool] = block_deploy("env", "prod").wrap([make(ran)])
+    setattr(tool, name, decorate(getattr(tool, name)))
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        await use_up(await tool.ainvoke({"env": "prod"}))
+    await use_up(await tool.ainvoke({"env": "test"}))
+
+    assert ran == ["test"]
+
+
+async def test_a_tool_that_langchain_makes_from_a_wrapped_one_still_runs() -> None:
+    ran: list[Any] = []
+    [tool] = block_deploy("env", "env-123").wrap([ConvertingTool(deploy_to(ran))])
+
+    # LangChain's configurable_fields() does this too.
+    changed = replace(tool, coroutine=None)
+
+    assert changed.invoke({"env": "test"}) == "deployed"
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        changed.invoke({"env": "prod"})
+    assert ran == ["test"]
+
+
+async def test_the_own_run_of_a_langchain_tool_can_take_what_it_wants() -> None:
+    class ToolWithOwnRun(DeployTool):
+        def run(self, env: str) -> Any:
+            return self._run(env)
+
+        def arun(self, env: str) -> Any:
+            return self._run(env)
+
+    ran: list[Any] = []
+    [tool] = block_deploy("env", "env-123").wrap([ToolWithOwnRun(ran)])
+
+    assert (tool.run(env="test"), tool.arun("test")) == ("deployed", "deployed")
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        tool.run(env="env-123")
+    assert ran == ["test", "test"]
 
 
 async def test_a_rule_can_name_an_argument_that_langchain_drops() -> None:
