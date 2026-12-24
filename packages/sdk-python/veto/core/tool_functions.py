@@ -34,7 +34,7 @@ from typing import Any, Optional, TypeVar, get_type_hints
 from uuid import UUID
 
 from veto.core.langchain_arguments import LangChainArguments
-from veto.core.passed_arguments import PassedArguments, serialize
+from veto.core.passed_arguments import PassedArguments, WatchedArguments, serialize
 from veto.utils.blocking import run_blocking
 from veto.utils.id import generate_tool_call_id
 from veto.utils.plain import to_plain
@@ -134,6 +134,32 @@ def _while_running(call: _RunningCall) -> Iterator[None]:
         yield
     finally:
         _running_call.set(before)
+
+
+#: What the model wrote for one call of a LangChain tool, when the tool's function gets something else.
+_WatchWritten = Callable[[Arguments, Arguments], Optional[WatchedArguments]]
+
+
+class _Written(dict[object, _WatchWritten]):
+    """The same for every tool that is running. The check of a tool's function takes it out, so that no other call gets it.
+
+    A model can write an argument with any name, but never one of this type.
+    """
+
+
+_written: ContextVar[_Written] = ContextVar("veto_written")
+#: The argument that hands it to a generator function, which only starts after LangChain's run() has returned.
+_WRITTEN_ARGUMENT = "veto_written"
+
+
+@contextmanager
+def _while_keeping(written: dict[object, _WatchWritten]) -> Iterator[None]:
+    before = _written.get(_Written())
+    _written.set(_Written({**before, **written}))
+    try:
+        yield
+    finally:
+        _written.set(before)
 
 
 def _find_outer_call(tool: Optional[object], function: Function) -> Optional[_RunningCall]:
@@ -514,6 +540,9 @@ def check_function(
     """
 
     async def approved(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[PassedOn, _RunningCall]:
+        is_handed_on = isinstance(kwargs.get(_WRITTEN_ARGUMENT), _Written)
+        written_calls = kwargs.pop(_WRITTEN_ARGUMENT) if is_handed_on else _written.get(_Written())
+        watch_written = written_calls.pop(tool, None)
         passed = _PassedCall(read, args, kwargs)
         outer = _find_outer_call(tool, function)
         is_same_call = outer is not None and not outer.went_on
@@ -529,6 +558,11 @@ def check_function(
         # What was checked last, when the program changed the arguments in the meantime.
         call = passed.call
         plain, final = call.arguments, answer.arguments
+        written = watch_written(plain, final) if watch_written else None
+        already_seen = outer.arguments if outer and is_same_call else None
+        if written is not None and written.shown != already_seen:
+            await approve(written.shown, written, call_id)
+            answer.confirm()
         if final == plain:
             return (args, kwargs), running(final, confirm=answer.confirm)
         own = {name: value for name, value in final.items() if not call.is_for_next(name)}
@@ -611,7 +645,7 @@ def check_function(
 
 def check_named_function(function: Function, approve: Approve, release: Release) -> Function:
     """Check a function that takes each argument separately."""
-    return check_function(function, _by_name(_get_signature(function)), approve, release)
+    return check_function(function, _by_name(_get_signature(function)), approve, release, tool=object())
 
 
 def _is_own(tool: Any, name: str, *framework: str) -> bool:
@@ -793,6 +827,70 @@ def _for_langchain(tool: Any, checked: _Checked) -> dict[str, Any]:
         name: checked(function, _of_one_value(_get_signature(function), own, model))
         for name, function in _get_functions(tool, *names).items()
     }
+
+
+_READ_WRITTEN = "_veto_read_written"
+
+
+class _KeepsWritten:
+    """Comes before the class of a wrapped LangChain tool, and keeps what the model wrote.
+
+    LangChain converts that in run() and arun(), so the tool's function never gets it.
+    """
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        """Keep the hook of the tool's class from running, because an app may register its tools there."""
+
+    @classmethod
+    def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+        """The same for Pydantic's hook."""
+
+    def run(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        tool: Any = super()
+        with _while_keeping(self.__dict__[_READ_WRITTEN](tool_input)):
+            return tool.run(tool_input, *args, **kwargs)
+
+    async def arun(self, tool_input: Any, *args: Any, **kwargs: Any) -> Any:
+        tool: Any = super()
+        with _while_keeping(self.__dict__[_READ_WRITTEN](tool_input)):
+            return await tool.arun(tool_input, *args, **kwargs)
+
+
+@functools.lru_cache
+def _get_keeping_class(kind: Any) -> Any:
+    if issubclass(kind, _KeepsWritten):
+        return kind
+    names = {"__module__": kind.__module__, "__qualname__": kind.__qualname__}
+    return type(kind)(kind.__name__, (_KeepsWritten, kind), names)
+
+
+def _keep_written(tool: Any, identity: object, arguments: LangChainArguments) -> None:
+    """Have a copy of a LangChain tool keep what the model wrote until its function is checked."""
+    # Another Veto may have wrapped the tool before.
+    read_for_others = tool.__dict__.get(_READ_WRITTEN, lambda written: {})
+
+    def read(written: Any) -> dict[object, _WatchWritten]:
+        # The program or a callback may change the original before the check.
+        given = arguments.show_given(written)
+        return {
+            **read_for_others(written),
+            identity: functools.partial(arguments.watch_written, given, keep_rest=True),
+        }
+
+    object.__setattr__(tool, _READ_WRITTEN, read)
+    object.__setattr__(tool, "__class__", _get_keeping_class(tool.__class__))
+
+
+def _pass_written(function: Function) -> Function:
+    """Give a checked generator function what the model wrote at the time of the call, before run() returns."""
+    if not (inspect.isgeneratorfunction(function) or inspect.isasyncgenfunction(function)):
+        return function
+
+    @functools.wraps(function)
+    def start(*args: Any, **kwargs: Any) -> Any:
+        return function(*args, **{**kwargs, _WRITTEN_ARGUMENT: _written.get(_Written())})
+
+    return start
 
 
 def _by_schema(tool: Any, signature: Optional[inspect.Signature]) -> _Read:
@@ -1012,15 +1110,22 @@ _FRAMEWORKS: tuple[tuple[str, Callable[[Any, _Checked], dict[str, Any]]], ...] =
 )
 
 
-def _replace_functions(tool: Any, get_copy: Callable[[], Any], checked: _Checked) -> dict[str, Any]:
+def _replace_functions(
+    tool: Any, get_copy: Callable[[], Any], checked: _Checked, identity: object
+) -> dict[str, Any]:
     modules = [f"{kind.__module__}." for kind in type(tool).__mro__]
     for package, build in _FRAMEWORKS:
         if any(module.startswith(f"{package}.") for module in modules) and (replaced := build(tool, checked)):
-            others = {name for name in _list_other_functions(tool) if _is_own(tool, name, f"{package}.", "pydantic.")}
+            framework = (f"{package}.", "pydantic.", "veto.")
+            others = {name for name in _list_other_functions(tool) if _is_own(tool, name, *framework)}
             names = others | replaced.keys()
             arguments = LangChainArguments(tool) if package == "langchain_core" else None
             read = functools.partial(_read_other, langchain=arguments)
-            return {**_check_others(get_copy(), others - replaced.keys(), checked, names, read), **replaced}
+            replaced = {**_check_others(get_copy(), others - replaced.keys(), checked, names, read), **replaced}
+            if arguments is None or not hasattr(tool, "arun"):
+                return replaced
+            _keep_written(get_copy(), identity, arguments)
+            return {name: _pass_written(function) for name, function in replaced.items()}
     return _for_custom_tool(tool, get_copy, checked)
 
 
@@ -1207,7 +1312,8 @@ def wrap_tool_functions(
 
     get_copy = functools.cache(lambda: copy.copy(tool))
     try:
-        replaced = {} if name is None or inspect.isclass(tool) else _replace_functions(tool, get_copy, checked)
+        can_replace = name is not None and not inspect.isclass(tool)
+        replaced = _replace_functions(tool, get_copy, checked, identity) if can_replace else {}
         wrapped = get_copy() if replaced else None
         if "__call__" in replaced:
             _set_on_class(wrapped, "__call__", staticmethod(replaced.pop("__call__")))

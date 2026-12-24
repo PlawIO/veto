@@ -202,6 +202,10 @@ result = await veto.guard("transfer_funds", {"amount": 1500})
 providers often send arguments as JSON text, so parse them first. In strict mode
 Veto refuses a call it can't check and says what to pass.
 
+A `requires` rule doesn't count a call that `guard()` sent for approval. Once
+someone approved it and your program ran the tool, record that with
+`veto.log_tool_execution("transfer_funds", {"amount": 1500})`.
+
 TypeScript equivalent:
 
 ```ts

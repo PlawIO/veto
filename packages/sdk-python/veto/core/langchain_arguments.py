@@ -300,10 +300,13 @@ class LangChainArguments:
             lambda shown, final: self._describe_second_conversion(passed, shown, final),
         )
 
-    def watch_written(self, passed: Any, shown: Any, final: Any) -> Optional[WatchedArguments]:
+    def watch_written(
+        self, passed: Any, shown: Any, final: Any, keep_rest: bool = False
+    ) -> Optional[WatchedArguments]:
         """The same, but rules see what the model wrote and the defaults. None when the tool gets just that.
 
         ``shown`` is what rules saw of what the tool gets, and ``final`` what validators made of it.
+        With ``keep_rest`` they also see the rest of that, such as a default that only the tool's function has.
         """
         if not isinstance(passed, Mapping):
             return None
@@ -316,8 +319,9 @@ class LangChainArguments:
                 "Have the validator change both values."
             ) or None
 
-        written = WatchedArguments(lambda: passed, self.show, find_problem)
-        is_same = all(_is_same(written.shown[name], shown[name]) for name in self.show_given(passed))
+        rest = shown if keep_rest else {}
+        written = WatchedArguments(lambda: passed, lambda now: {**rest, **self.show(now)}, find_problem)
+        is_same = all(_is_same(written.shown[name], shown.get(name, _NOTHING)) for name in self.show_given(passed))
         return None if is_same else written
 
     def _describe_second_conversion(self, passed: Any, shown: Any, final: Any) -> Optional[str]:

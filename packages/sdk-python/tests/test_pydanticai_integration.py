@@ -151,6 +151,27 @@ class TestPydanticAIIntegration:
         await wrap("shadow")(object(), amount=12000)
         assert sent == [12000, 12000]
 
+    async def test_a_handler_that_calls_another_with_the_same_arguments_does_not_skip_its_check(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        _install_fake_pydanticai(monkeypatch)
+        integration = _load_pydanticai_integration()
+        rule = {"id": "keep-accounts", "name": "Keep accounts", "action": "block", "tools": ["delete_account"]}
+        veto = Veto.from_rules(rules=[rule], mode="strict", log_level="silent")
+        deleted: list[str] = []
+
+        async def delete_account(account: str) -> None:
+            deleted.append(account)
+
+        checked_delete = integration.wrap_pydanticai_tool(veto, "delete_account", delete_account)
+
+        async def close(account: str) -> None:
+            await checked_delete(account)
+
+        with pytest.raises(ToolCallDeniedError, match="Keep accounts"):
+            await integration.wrap_pydanticai_tool(veto, "close", close)("ann")
+        assert deleted == []
+
     async def test_shadow_denied_pydanticai_tool_call_does_not_raise(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:

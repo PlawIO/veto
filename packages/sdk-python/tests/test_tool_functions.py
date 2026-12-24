@@ -8,20 +8,34 @@ openai-agents 0.29.0 and pydantic-ai 2.84.0.
 from __future__ import annotations
 
 import asyncio
+import copy
 import functools
 import inspect
 import json
 import logging
+from contextvars import copy_context
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Annotated, Any, Callable, Optional
+from uuid import UUID
 
 import pytest
-from pydantic import AfterValidator, BaseModel, Field, HttpUrl, field_serializer, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    HttpUrl,
+    ValidationError,
+    create_model,
+    field_serializer,
+    field_validator,
+    model_validator,
+)
 
 from veto import ToolCallDeniedError, Veto, protect
 from veto.core.tool_functions import UncheckableToolError
@@ -941,7 +955,9 @@ class Tool(LangChainTool):
     def get_input_schema(self) -> Any:
         return self.args_schema
 
-    def _get_value(self, tool_input: dict[str, Any]) -> Any:
+    def _get_value(self, tool_input: Any) -> Any:
+        if isinstance(tool_input, str):
+            return tool_input
         parses = isinstance(self.args_schema, type)
         [value] = dict(self.args_schema(**tool_input) if parses else tool_input).values()
         return value
@@ -1022,6 +1038,446 @@ async def test_a_validator_can_change_the_only_value_of_a_langchain_tool(
 
     assert seen == [arguments]
     assert sent == [5]
+
+
+class OnlyEnv(BaseModel):
+    """Looks up the ID of an environment, so the tool gets something else than the model wrote."""
+
+    env: str
+
+    @field_validator("env")
+    @classmethod
+    def look_up(cls, value: str) -> str:
+        return {"prod": "env-123", "dev": "env-456"}.get(value, value)
+
+
+class DeployArgs(OnlyEnv):
+    note: str = ""
+
+
+@from_package("langchain_core.tools.structured")
+@dataclass
+class ConvertingTool(LangChainTool):
+    """Converts a call the way LangChain does: after it copied the context in which the function will run."""
+
+    name: str = "deploy"
+    args_schema: Any = DeployArgs
+
+    @property
+    def tool_call_schema(self) -> Any:
+        return self.args_schema
+
+    def get_input_schema(self) -> Any:
+        return self.args_schema
+
+    async def ainvoke(self, input: dict[str, Any]) -> Any:
+        return await (super().ainvoke(input) if self.func is None else asyncio.to_thread(self.invoke, input))
+
+    def run(self, tool_input: dict[str, Any]) -> Any:
+        return copy_context().run(super().run, dict(self.args_schema(**tool_input)))
+
+    async def arun(self, tool_input: dict[str, Any]) -> Any:
+        return await asyncio.create_task(super().arun(dict(self.args_schema(**tool_input))))
+
+
+def deploy_to(ran: list[Any]) -> Callable[..., str]:
+    def deploy(env: Any, note: str = "") -> str:
+        ran.append(env)
+        return "deployed"
+
+    return deploy
+
+
+def deploy_async(ran: list[Any]) -> Callable[..., Any]:
+    async def deploy(env: Any, note: str = "") -> str:
+        return deploy_to(ran)(env)
+
+    return deploy
+
+
+class DeployTool(ConvertingTool):
+    def __init__(self, ran: list[Any]) -> None:
+        super().__init__()
+        self.ran = ran
+
+    def _run(self, env: str, note: str = "", run_manager: Any = None) -> str:
+        return deploy_to(self.ran)(env)
+
+
+Deploy = Callable[[Any, dict[str, Any]], Any]
+WAYS_TO_DEPLOY = pytest.mark.parametrize(
+    ("make", "call"),
+    [
+        (lambda ran: ConvertingTool(deploy_to(ran)), lambda tool, args: tool.invoke(args)),
+        (lambda ran: ConvertingTool(deploy_to(ran)), lambda tool, args: tool.invoke({"type": "tool_call", "args": args})),
+        (lambda ran: ConvertingTool(deploy_to(ran)), lambda tool, args: tool.ainvoke({"type": "tool_call", "args": args})),
+        (lambda ran: ConvertingTool(deploy_to(ran)), lambda tool, args: tool.run(tool_input=args)),
+        (lambda ran: ConvertingTool(coroutine=deploy_async(ran)), lambda tool, args: tool.ainvoke(args)),
+        (lambda ran: ConvertingTool(coroutine=deploy_async(ran)), lambda tool, args: tool.arun(tool_input=args)),
+        (DeployTool, lambda tool, args: tool.invoke(args)),
+        (DeployTool, lambda tool, args: tool.ainvoke(args)),
+    ],
+    ids=[
+        "invoke", "invoke with a tool call", "ainvoke", "run",
+        "ainvoke, async tool", "arun, async tool", "tool class", "tool class, async",
+    ],
+)
+
+
+def block_deploy(name: str, value: Any) -> Veto:
+    condition = {"field": f"arguments.{name}", "operator": "equals", "value": value}
+    rule = {"id": "no-deploy", "name": "No deploy", "action": "block", "tools": ["deploy"], "conditions": [condition]}
+    return Veto.from_rules(rules=[rule], log_level="silent")
+
+
+def look_at(seen: list[Any], get: Callable[[ValidationContext], Any] = lambda context: context.arguments) -> Veto:
+    look = NamedValidator(
+        name="look", validate=lambda context: seen.append(get(context)) or ValidationResult(decision="allow")
+    )
+    return create(validators=[look])
+
+
+@WAYS_TO_DEPLOY
+@pytest.mark.parametrize("env", ["prod", "env-123"], ids=["what the model wrote", "what the tool gets"])
+async def test_a_rule_can_name_what_the_model_wrote_or_what_a_langchain_tool_gets(
+    make: Callable[[list[Any]], Any], call: Deploy, env: str
+) -> None:
+    ran: list[Any] = []
+    [tool] = block_deploy("env", env).wrap([make(ran)])
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        await finish(call(tool, {"env": "prod"}))
+    assert await finish(call(tool, {"env": "test"})) == "deployed"
+
+    assert ran == ["test"]
+
+
+@WAYS_TO_DEPLOY
+async def test_a_langchain_call_is_checked_twice_when_the_schema_changed_it(
+    make: Callable[[list[Any]], Any], call: Deploy
+) -> None:
+    ran: list[Any] = []
+    seen: list[Any] = []
+    [tool] = look_at(seen, lambda context: context.arguments["env"]).wrap([make(ran)])
+
+    for env in ("prod", "test"):
+        await finish(call(tool, {"env": env}))
+
+    assert seen == ["env-123", "prod", "test"]
+    assert ran == ["env-123", "test"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "written"),
+    [
+        (int, "022"),
+        (timedelta, "PT1H"),
+        (Path, "./secrets.txt"),
+        (date, "2026-12-24T00:00:00"),
+        (UUID, "12345678123456781234567812345678"),
+    ],
+)
+async def test_a_rule_can_name_the_form_in_which_the_model_wrote_a_value(kind: Any, written: str) -> None:
+    ran: list[Any] = []
+    tool = ConvertingTool(deploy_to(ran), args_schema=create_model("Args", env=(kind, ...)))
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        block_deploy("env", written).wrap([tool])[0].invoke({"env": written})
+
+    assert ran == []
+
+
+@pytest.mark.parametrize(
+    ("schema", "name"), [(OnlyEnv, "env"), (None, "made_up")], ids=["converted", "under a name that LangChain drops"]
+)
+async def test_a_rule_can_name_what_the_model_wrote_for_the_only_value_of_a_langchain_tool(
+    schema: Any, name: str
+) -> None:
+    ran: list[Any] = []
+    [tool] = block_deploy(name, "prod").wrap([Tool(deploy_to(ran), name="deploy", args_schema=schema)])
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        tool.invoke({name: "prod"})
+    tool.invoke({name: "test"})
+
+    assert ran == ["test"]
+
+
+async def test_plain_text_for_a_langchain_tool_is_checked_once() -> None:
+    seen: list[Any] = []
+    [tool] = look_at(seen).wrap([Tool(deploy_to([]), name="deploy", args_schema=OnlyEnv)])
+
+    tool.run("prod")
+
+    assert seen == [{"env": "prod", "note": ""}]
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+async def test_a_langchain_tool_that_yields_is_checked_with_what_the_model_wrote(is_async: bool) -> None:
+    ran: list[Any] = []
+
+    def deploy(env: str, note: str = "") -> Any:
+        ran.append(env)
+        yield "deployed"
+
+    async def deploy_later(env: str, note: str = "") -> Any:
+        ran.append(env)
+        yield "deployed"
+
+    [tool] = block_deploy("env", "prod").wrap([ConvertingTool(deploy_later if is_async else deploy)])
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        await use_up(tool.invoke({"env": "prod"}))
+    await use_up(tool.invoke({"env": "test"}))
+
+    assert ran == ["test"]
+
+
+async def test_a_rule_can_name_an_argument_that_langchain_drops() -> None:
+    ran: list[Any] = []
+    [tool] = block_deploy("force", True).wrap([ConvertingTool(deploy_to(ran))])
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        tool.invoke({"env": "test", "force": True})
+
+    assert ran == []
+
+
+async def test_both_checks_see_what_the_model_can_not_write() -> None:
+    class ArgsWithState(DeployArgs):
+        state: dict[str, Any]
+        call_id: Annotated[str, InjectedToolCallId]
+
+    class ToolWithState(ConvertingTool):
+        tool_call_schema: Any = DeployArgs
+
+    def deploy(env: str, note: str, state: Any, call_id: str, dry_run: bool = False) -> str:
+        return "deployed"
+
+    seen: list[Any] = []
+    [tool] = look_at(seen).wrap([ToolWithState(deploy, args_schema=ArgsWithState)])
+
+    tool.invoke({"env": "prod", "state": {"user": "ann", "messages": [object()]}, "call_id": "call-1"})
+
+    rest = {"note": "", "state": {"user": "ann"}, "dry_run": False}
+    assert seen == [{"env": "env-123", **rest}, {"env": "prod", **rest}]
+
+
+def rename(*names: str) -> list[NamedValidator]:
+    def validate(context: ValidationContext) -> ValidationResult:
+        env = "test" if context.arguments["env"] in names else context.arguments["env"]
+        return ValidationResult(decision="modify", modified_arguments={**context.arguments, "env": env})
+
+    return [NamedValidator(name="rename", validate=validate)]
+
+
+async def test_a_validator_has_to_change_what_a_langchain_tool_gets() -> None:
+    ran: list[Any] = []
+
+    def deploy(*names: str, mode: str = "strict") -> None:
+        create(mode, validators=rename(*names)).wrap([ConvertingTool(deploy_to(ran))])[0].invoke({"env": "prod"})
+
+    with pytest.raises(ToolCallDeniedError, match="A validator changed env as the model wrote it"):
+        deploy("prod")
+    assert ran == []
+
+    deploy("prod", "env-123")
+    deploy("env-123")
+    assert ran == ["test", "test"]
+
+    for mode in ("log", "shadow"):
+        deploy("prod", mode=mode)
+    assert len(ran) == 4
+
+
+async def test_a_converted_call_of_a_langchain_tool_counts_once() -> None:
+    ran: list[Any] = []
+    [tool] = allow_one_transfer().wrap([ConvertingTool(deploy_to(ran), name="transfer_funds")])
+
+    tool.invoke({"env": "prod"})
+    with pytest.raises(ToolCallDeniedError, match="One transfer per minute"):
+        tool.invoke({"env": "prod"})
+
+    assert ran == ["env-123"]
+
+
+@pytest.mark.parametrize("is_async", [True, False])
+async def test_refuses_a_call_whose_arguments_change_during_the_second_check(is_async: bool) -> None:
+    ran: list[Any] = []
+    order = {"amount": 10}
+
+    def change(context: ValidationContext) -> ValidationResult:
+        if context.arguments["env"] == "prod":
+            order["amount"] = 12000
+        return ValidationResult(decision="allow")
+
+    tool = ConvertingTool(args_schema=create_model("Args", __base__=DeployArgs, note=(Any, ...)))
+    setattr(tool, "coroutine" if is_async else "func", (deploy_async if is_async else deploy_to)(ran))
+    [tool] = create(validators=[NamedValidator(name="change", validate=change)]).wrap([tool])
+
+    with pytest.raises(ToolCallDeniedError, match="changed after Veto checked them"):
+        await tool.ainvoke({"env": "prod", "note": order})
+
+    assert ran == []
+
+
+async def test_what_the_model_wrote_belongs_to_one_call_of_one_tool() -> None:
+    seen: list[Any] = []
+    veto = look_at(seen, lambda context: (context.tool_name, context.arguments["env"]))
+
+    class ArgsThatRunATool(DeployArgs):
+        @field_validator("env", mode="before")
+        @classmethod
+        def find(cls, value: str) -> str:
+            find.func(f"where is {value}?")
+            return value
+
+    def deploy_twice(env: str, note: str = "") -> str:
+        if note == "twice":
+            deploy.func("no model wrote this")
+            deploy.invoke({"env": "dev"})
+        return "deployed"
+
+    [find] = veto.wrap([ConvertingTool(deploy_to([]), name="find")])
+    [deploy] = veto.wrap([ConvertingTool(deploy_twice, args_schema=ArgsThatRunATool)])
+
+    deploy.invoke({"env": "prod", "note": "twice"})
+
+    assert seen == [
+        ("find", "where is prod?"),
+        ("deploy", "env-123"),
+        ("deploy", "prod"),
+        ("deploy", "no model wrote this"),
+        ("find", "where is dev?"),
+        ("deploy", "env-456"),
+        ("deploy", "dev"),
+    ]
+
+
+async def test_a_call_that_langchain_refuses_leaves_nothing_for_the_next_one() -> None:
+    seen: list[Any] = []
+    [tool] = look_at(seen, lambda context: context.arguments["env"]).wrap([ConvertingTool(deploy_to([]))])
+
+    with pytest.raises(ValidationError):
+        tool.invoke({"env": 5})
+    tool.func("test")
+
+    assert seen == ["test"]
+
+
+@pytest.mark.parametrize(
+    "call",
+    [lambda tool, args: tool.ainvoke(args), lambda tool, args: asyncio.to_thread(tool.invoke, args)],
+    ids=["tasks", "threads"],
+)
+async def test_calls_at_the_same_time_keep_what_the_model_wrote_apart(call: Deploy) -> None:
+    seen: dict[Any, list[str]] = {}
+
+    async def look(context: ValidationContext) -> ValidationResult:
+        await asyncio.sleep(0.001)
+        seen.setdefault(context.wrapped_call_id, []).append(context.arguments["env"])
+        return ValidationResult(decision="allow")
+
+    [tool] = create(validators=[NamedValidator(name="look", validate=look)]).wrap([ConvertingTool(deploy_to([]))])
+
+    await asyncio.gather(*(call(tool, {"env": env}) for env in ("prod", "dev") * 5))
+
+    assert sorted(seen.values()) == [["env-123", "prod"]] * 5 + [["env-456", "dev"]] * 5
+
+
+@pytest.mark.parametrize("value", [{}, "text", None])
+async def test_a_model_can_not_skip_the_check_of_what_it_wrote(value: Any) -> None:
+    ran: list[Any] = []
+
+    class AnyArgs(OnlyEnv):
+        model_config = ConfigDict(extra="allow")
+
+    def deploy(env: str, **others: Any) -> str:
+        ran.append((env, others))
+        return "deployed"
+
+    [tool] = block_deploy("env", "prod").wrap([ConvertingTool(deploy, args_schema=AnyArgs)])
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        tool.invoke({"env": "prod", "veto_written": value})
+    tool.invoke({"env": "test", "veto_written": value})
+
+    assert ran == [("test", {"veto_written": value})]
+
+
+async def test_a_langchain_tool_with_an_own_invoke_is_not_checked_a_third_time() -> None:
+    class ToolWithOwnInvoke(DeployTool):
+        def invoke(self, input: dict[str, Any]) -> Any:
+            return super().invoke(input)
+
+    seen: list[Any] = []
+    [tool] = look_at(seen, lambda context: context.arguments["env"]).wrap([ToolWithOwnInvoke([])])
+
+    tool.invoke({"env": "prod"})
+
+    assert seen == ["prod", "env-123"]
+
+
+@pytest.mark.parametrize("copy_it", [copy.copy, copy.deepcopy])
+async def test_a_copy_of_a_wrapped_langchain_tool_is_checked_with_its_own_fields(
+    copy_it: Callable[[Any], Any]
+) -> None:
+    ran: list[Any] = []
+    [tool] = block_deploy("env", "prod").wrap([ConvertingTool(deploy_to(ran))])
+    copied = copy_it(tool)
+
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        copied.invoke({"env": "prod"})
+    copied.args_schema = create_model("Args", env=(str, ...))
+    copied.invoke({"env": "dev"})
+
+    assert ran == ["dev"]
+
+
+@pytest.mark.parametrize("name", ["no-deploy first", "no-deploy last"])
+async def test_each_veto_that_wrapped_a_langchain_tool_sees_what_the_model_wrote(name: str) -> None:
+    ran: list[Any] = []
+    tools = [ConvertingTool(deploy_to(ran))]
+    vetos = [block_deploy("env", "prod"), create()]
+
+    for veto in vetos if name == "no-deploy first" else reversed(vetos):
+        tools = veto.wrap(tools)
+    with pytest.raises(ToolCallDeniedError, match="No deploy"):
+        tools[0].invoke({"env": "prod"})
+
+    assert ran == []
+
+
+async def test_wrapping_a_langchain_tool_does_not_run_the_apps_class_hooks() -> None:
+    listed: list[str] = []
+
+    @from_package("langchain_core.tools.base")
+    class BaseTool(BaseModel):
+        name: str = "deploy"
+
+        def run(self, tool_input: dict[str, Any]) -> Any:
+            return self._run(**tool_input)
+
+        async def arun(self, tool_input: dict[str, Any]) -> Any:
+            return self._run(**tool_input)
+
+    class ListedTool(BaseTool):
+        def __init_subclass__(cls, **kwargs: Any) -> None:
+            listed.append("Python")
+
+        @classmethod
+        def __pydantic_init_subclass__(cls, **kwargs: Any) -> None:
+            listed.append("Pydantic")
+
+    class DeployTool(ListedTool):
+        def _run(self, env: str) -> str:
+            return "deployed"
+
+    [tool] = create().wrap([DeployTool()])
+
+    assert tool.run({"env": "test"}) == "deployed"
+    assert isinstance(tool, DeployTool)
+    assert listed == ["Python", "Pydantic"]
 
 
 async def test_an_argument_called_args_does_not_hide_the_others() -> None:
