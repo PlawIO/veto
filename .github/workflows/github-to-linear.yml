@@ -13,7 +13,7 @@ jobs:
       issues: read
     steps:
       - name: Sync
-        uses: actions/github-script@v8
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
         env:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
         with:

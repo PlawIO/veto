@@ -4,7 +4,8 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 
 const ROOT = process.cwd();
-const RELEASE_WORKFLOW = ".github/workflows/release.yml";
+const WORKFLOW_DIR = ".github/workflows";
+const RELEASE_WORKFLOW = `${WORKFLOW_DIR}/release.yml`;
 const PACKAGE_DIR = "packages";
 const BANNED_INSTALL_HOOKS = new Set(["preinstall", "install", "postinstall"]);
 const EXPECTED_REPOSITORY = "https://github.com/PlawIO/veto";
@@ -58,11 +59,11 @@ function checkReleaseWorkflow() {
   }
 
   const requiredPatterns = [
-    [/runs-on:\s*ubuntu-latest/g, "GitHub-hosted release runners"],
+    [/runs-on:\s*ubuntu-24\.04/g, "GitHub-hosted release runners"],
     [/node-version:\s*24/g, "Node 24 for npm trusted publishing"],
     [/id-token:\s*write/g, "OIDC id-token permission"],
     [/NPM_CONFIG_PROVENANCE:\s*"true"/g, "npm provenance config"],
-    [/pypa\/gh-action-pypi-publish@release\/v1/g, "PyPI publishing action"],
+    [/pypa\/gh-action-pypi-publish@/g, "PyPI publishing action"],
     [/github\.ref == 'refs\/heads\/master'/g, "protected master ref guard"],
     [/smoke:release-artifacts/g, "package smoke installs before release publish"],
   ];
@@ -75,6 +76,18 @@ function checkReleaseWorkflow() {
 
   if (/runs-on:\s*blacksmith-/g.test(workflow)) {
     fail(`${RELEASE_WORKFLOW}: release publishing must not run on non-GitHub-hosted runners.`);
+  }
+}
+
+// A tag can be moved to other code. A commit can't.
+function checkPinnedActions() {
+  for (const name of readdirSync(join(ROOT, WORKFLOW_DIR)).filter((file) => /\.ya?ml$/.test(file))) {
+    const path = `${WORKFLOW_DIR}/${name}`;
+    for (const [, action] of readText(path).matchAll(/^\s*(?:-\s*)?uses:\s*["']?([^\s"'#]+)/gm)) {
+      if (!action.startsWith("./") && !/@[0-9a-f]{40}$/.test(action)) {
+        fail(`${path}: pin ${action} to a full commit SHA.`);
+      }
+    }
   }
 }
 
@@ -134,6 +147,7 @@ function main() {
   }
 
   checkReleaseWorkflow();
+  checkPinnedActions();
 
   for (const path of listWorkspacePackageJsons()) {
     checkPackageManifest(path);
