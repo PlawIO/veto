@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import json
 from typing import Any
 
-from veto.proxy.sse import encode_json_sse_event
+from veto.proxy.sse import encode_json_sse_event, read_event_data
 from veto.utils.tool_arguments import read_tool_arguments
 
 
@@ -34,25 +34,23 @@ class AnthropicSSEBlockResult:
 
 def parse_anthropic_sse_lines(lines: list[str]) -> AnthropicSSEBlockResult:
     event_type: str | None = None
-    data_str: str | None = None
     raw = "\n".join(lines)
 
     for line in lines:
         if line.startswith("event:"):
             event_type = line[6:].strip()
-        elif line.startswith("data:"):
-            data_str = line[5:].strip()
-
-    if data_str is None:
-        return AnthropicSSEBlockResult(line=raw, event_type=event_type)
 
     try:
-        data = json.loads(data_str)
+        data = json.loads(read_event_data(lines))
     except json.JSONDecodeError:
         return AnthropicSSEBlockResult(line=raw, event_type=event_type)
 
     if not isinstance(data, dict):
         return AnthropicSSEBlockResult(line=raw, event_type=event_type)
+
+    # Clients go by the type in the data, and not every provider sends the event: line.
+    if isinstance(data.get("type"), str):
+        event_type = data["type"]
 
     has_tool_use = False
     tool_use_stop = False
@@ -95,7 +93,8 @@ def merge_anthropic_tool_use_delta(
         block_name = block.get("name")
         resolved_id = block_id if isinstance(block_id, str) else ""
         resolved_name = block_name if isinstance(block_name, str) else ""
-        pending[idx] = AnthropicPendingToolUse(
+        # Not every provider numbers its blocks, so a call must not replace an earlier one.
+        pending[max(pending) + 1 if idx in pending else idx] = AnthropicPendingToolUse(
             index=idx,
             id=resolved_id,
             name=resolved_name,
@@ -106,9 +105,9 @@ def merge_anthropic_tool_use_delta(
         delta = data.get("delta")
         if not isinstance(delta, dict) or delta.get("type") != "input_json_delta":
             return
-        existing = pending.get(idx)
-        if existing is not None and isinstance(delta.get("partial_json"), str):
-            existing.input_raw += delta["partial_json"]
+        existing = [call for call in pending.values() if call.index == idx]
+        if existing and isinstance(delta.get("partial_json"), str):
+            existing[-1].input_raw += delta["partial_json"]
 
 
 def finalize_anthropic_tool_use(tool_use: AnthropicPendingToolUse) -> dict[str, Any]:

@@ -11,16 +11,20 @@ from typing import (
     Callable,
     Literal,
     Optional,
+    Sequence,
     TypeVar,
     Union,
     Awaitable,
     Protocol,
     cast,
+    overload,
     runtime_checkable,
 )
 from dataclasses import dataclass, field, replace
+import difflib
 import os
 import inspect
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -30,6 +34,7 @@ from veto.types.config import (
     DecisionExportFormat,
     LogLevel,
     StreamLogMode,
+    ToolCallHistoryEntry,
     Validator,
     NamedValidator,
     ValidationContext,
@@ -44,12 +49,16 @@ from veto.utils.logger import (
     parse_env_log_setting,
 )
 from veto.utils.id import generate_tool_call_id
-from veto.core.validator import ValidationEngine, ValidationEngineOptions
+from veto.core.passed_arguments import PassedArguments, WatchedArguments
+from veto.core.validator import ApprovedResult, ValidationEngine, ValidationEngineOptions
 from veto.core.history import HistoryTracker, HistoryTrackerOptions, HistoryStats
+from veto.core.sequence_memory import SequenceMemory
 from veto.core.tool_functions import (
+    ApprovedCall,
     UncheckableToolError,
     describe_call_problem,
     get_tool_name,
+    is_tool_set,
     wrap_tool_functions,
 )
 from veto.core.interceptor import (
@@ -58,6 +67,7 @@ from veto.core.interceptor import (
     InterceptionResult,
     ToolCallDeniedError,
     DenialDetails,
+    deny_late_change,
 )
 from veto.core.output_validator import (
     OutputValidationResult,
@@ -88,7 +98,7 @@ from veto.receipts import (
     load_last_receipt,
     receipt_summary,
 )
-from veto.deterministic.validator import validate_deterministic
+from veto.deterministic.validator import needs_server, validate_deterministic
 from veto.deterministic.types import LocalValidationResult
 from veto.custom import CustomClient
 from veto.economic import (
@@ -114,14 +124,18 @@ from veto.rules.feed_provider import FeedProvider
 from veto.rules.rule_files import (
     LoadedRuleFiles,
     UnusableConfigError,
+    describe_unapplied_budget,
     display_path,
+    find_config_problems,
     load_rule_files,
+    locate_rules,
     read_config_file,
 )
 from veto.rules.rule_problems import (
     describe_load_error,
     describe_match,
     find_rule_problems,
+    keep_usable_rules,
     report_load_error,
 )
 from veto.utils.plain import to_plain
@@ -134,10 +148,21 @@ ValidationMode = Literal["cloud", "local", "kernel", "custom", "api"]
 # The modes where a server holds the rules, so this machine needs none.
 _SERVER_MODES = ("cloud", "api")
 
+_RULE_VALIDATOR = "veto-rule-validator"
+
 EMPTY_API_KEY_PROBLEM = (
     "api_key was passed, but it's empty. Check the variable it comes from, "
     "or leave api_key out if you don't use Veto Cloud."
 )
+
+_BUNDLE_KEYS = ("rules", "output_rules", "economic", "version", "name", "description")
+
+
+def suggest_name(name: str, known: Sequence[str]) -> str:
+    """Ends a message about a name Veto doesn't know with the one that was probably meant."""
+    closest = difflib.get_close_matches(name, known, n=1)
+    return f'Did you mean "{closest[0]}"?' if closest else f"Use {', '.join(known[:-1])} or {known[-1]}."
+
 
 # Wrapped handler function type
 WrappedHandler = Callable[[dict[str, Any]], Awaitable[Any]]
@@ -196,6 +221,9 @@ class LoadedRulesState:
     economic_policy: Optional[dict[str, Any]] = None
     # One sentence for each rule, file or folder that can't be used.
     problems: list[str] = field(default_factory=list)
+    # The same for veto.config.yaml and for files without output rules.
+    # Veto Cloud holds the rules for calls, so there they don't matter.
+    input_problems: list[str] = field(default_factory=list)
     # The same for rules that only Veto's own engine can't apply.
     local_problems: list[str] = field(default_factory=list)
     # Says why there was no rule file to read. Fine only when a server holds the rules.
@@ -353,6 +381,9 @@ class Veto:
         # Approval preference cache: tool_name -> "approve_all" | "deny_all"
         self._approval_preferences: dict[str, str] = {}
 
+        #: The keys that tools had in a dict of tools, by the tools' own names.
+        self._tool_keys: dict[str, set[str]] = {}
+
         # Resolve tracking options
         self._session_id = options.session_id or os.environ.get("VETO_SESSION_ID")
         self._agent_id = options.agent_id or os.environ.get("VETO_AGENT_ID")
@@ -379,12 +410,21 @@ class Veto:
         default_decision = "allow"
         self._validation_engine = ValidationEngine(
             ValidationEngineOptions(
-                logger=self._logger, default_decision=default_decision
+                logger=self._logger,
+                default_decision=default_decision,
+                rule_validator=_RULE_VALIDATOR,
+                only_records=self._only_records,
+                get_tool_names=self._get_tool_names,
             )
         )
 
+        def with_plain_arguments(ctx: ValidationContext) -> ValidationContext:
+            return replace(ctx, arguments=to_plain(ctx.arguments))
+
         def refuse_first(ctx: ValidationContext) -> ValidationResult:
-            refusal = None if self._only_records else self._refuse_uncheckable(ctx)
+            refusal = (
+                None if self._only_records else self._refuse_uncheckable(with_plain_arguments(ctx))
+            )
             return refusal or ValidationResult(decision="allow")
 
         self._validation_engine.add_validator(
@@ -401,16 +441,14 @@ class Veto:
 
         # Add the primary rule validator based on validation mode.
         async def validate_with_mode(ctx: ValidationContext) -> ValidationResult:
+            ctx = with_plain_arguments(ctx)
             refusal = self._refuse_uncheckable(ctx)
-            if refusal is not None:
+            # In log and shadow mode guard() still gives the answer of the rules that did load.
+            goes_on = self._only_records and self._is_guard_evaluation(ctx)
+            if refusal is not None and not goes_on:
                 return refusal
-            if self._validation_mode == "local":
-                return await self._validate_with_local(ctx)
-            if self._validation_mode == "kernel":
-                return await self._validate_with_kernel(ctx)
-            if self._validation_mode == "custom":
-                return await self._validate_with_custom(ctx)
-            return await self._validate_with_cloud(ctx)
+            result = await self._validate_with_rules(ctx)
+            return refusal if refusal is not None and result.decision == "allow" else result
 
         descriptions = {
             "local": "Validates tool calls via local YAML rules",
@@ -421,7 +459,7 @@ class Veto:
         }
         self._validation_engine.add_validator(
             NamedValidator(
-                name="veto-rule-validator",
+                name=_RULE_VALIDATOR,
                 description=descriptions[self._validation_mode],
                 priority=50,
                 validate=validate_with_mode,
@@ -433,8 +471,14 @@ class Veto:
             self._validation_engine.add_validators(options.validators)
 
         # Initialize history tracker
+        self._sequence_memory = SequenceMemory()
+
+        def remember(entry: ToolCallHistoryEntry) -> None:
+            for named in self._under_every_name([entry]):
+                self._sequence_memory.record(named, self._rules.all_rules, self._feed_provider)
+
         self._history_tracker = HistoryTracker(
-            HistoryTrackerOptions(max_size=100, logger=self._logger)
+            HistoryTrackerOptions(max_size=100, logger=self._logger, on_add=remember)
         )
 
         # Initialize interceptor
@@ -483,6 +527,8 @@ class Veto:
     def _get_rule_problems(self) -> list[str]:
         rules = self._rules
         problems = list(rules.problems)
+        if self._validation_mode != "cloud":
+            problems = [*rules.input_problems, *problems]
         if self._validation_mode == "local":
             problems.extend(rules.local_problems)
         if rules.no_rule_files is not None and self._validation_mode not in _SERVER_MODES:
@@ -492,14 +538,29 @@ class Veto:
     def _report_rules(self) -> None:
         """Says at startup what the state of the rules means for tool calls."""
         problems = self._get_rule_problems()
+        unused = self._rules.input_problems
         if problems:
             report_load_error(problems, self._mode, self._logger)
+        elif unused:
+            self._logger.warn(
+                "Some rules on this machine can't be used. Veto Cloud decides which calls run, "
+                f"so that stops nothing, but fix or delete them: {' '.join(unused)}"
+            )
         elif (
             self._validation_mode not in _SERVER_MODES
             and not self._rules.all_rules
             and not self._output_rules.all_output_rules
         ):
             self._logger.warn("Veto has no active rules, so no rule will stop a tool call.")
+
+    async def _validate_with_rules(self, context: ValidationContext) -> ValidationResult:
+        if self._validation_mode == "local":
+            return await self._validate_with_local(context)
+        if self._validation_mode == "kernel":
+            return await self._validate_with_kernel(context)
+        if self._validation_mode == "custom":
+            return await self._validate_with_custom(context)
+        return await self._validate_with_cloud(context)
 
     def _refuse_uncheckable(self, context: ValidationContext) -> Optional[ValidationResult]:
         """Refuses a call the rules can't be used for, or records that strict mode would."""
@@ -515,9 +576,11 @@ class Veto:
             return None
 
         details = {"tool": context.tool_name, "reason": reason}
-        if self._should_apply_log_mode_override(context):
+        if self._only_records:
             if self._mode == "shadow":
-                return self._apply_shadow_mode_override(context, "deny", reason, metadata)
+                recorded = self._apply_shadow_mode_override(context, "deny", reason, metadata)
+                # Whoever calls guard() acts on its decision, and this call may run.
+                return replace(recorded, decision="allow") if self._is_guard_evaluation(context) else recorded
 
             self._logger.warn(f"Tool call would be blocked because {cause} (log mode)", details)
             return ValidationResult(
@@ -615,10 +678,10 @@ class Veto:
             value = config.get(name)
             return value if isinstance(value, dict) else {}
 
-        rules_directory = section("rules").get("directory")
-        if not isinstance(rules_directory, str) or not rules_directory.strip():
-            rules_directory = "rules"
-        rules_dir = Path(os.path.normpath(config_dir / rules_directory))
+        rules_dir, recursive = locate_rules(config_dir, config)
+        unapplied_budget = describe_unapplied_budget(config, display_path(config_path))
+        if unapplied_budget is not None:
+            logger.warn(unapplied_budget)
 
         validation = config.get("validation")
         api_key = (
@@ -670,12 +733,11 @@ class Veto:
         loaded = (
             LoadedRuleFiles(problems=[problem])
             if problem is not None
-            else load_rule_files(
-                rules_dir, section("rules").get("recursive") is not False, logger
-            )
+            else load_rule_files(rules_dir, recursive, logger)
         )
         rules = cls._index_rules(loaded.rules)
         rules.problems = loaded.problems
+        rules.input_problems = [*find_config_problems(config, config_path), *loaded.input_problems]
         rules.local_problems = loaded.local_problems
         rules.no_rule_files = loaded.no_rule_files
         rules.economic_policy = section("economic") or None
@@ -770,7 +832,8 @@ class Veto:
     ) -> "Veto":
         plain_rules, plain_output_rules = to_plain(rules), to_plain(output_rules)
         found = find_rule_problems(plain_rules, plain_output_rules)
-        indexed_rules = cls._index_rules(plain_rules)
+        usable_rules, usable_output_rules = keep_usable_rules(plain_rules, plain_output_rules)
+        indexed_rules = cls._index_rules(usable_rules)
         indexed_rules.problems = found.problems
         indexed_rules.local_problems = found.local_problems
 
@@ -801,7 +864,7 @@ class Veto:
         )
 
         return cls._with_rules(
-            indexed_rules, cls._index_output_rules(plain_output_rules), veto_options
+            indexed_rules, cls._index_output_rules(usable_output_rules), veto_options
         )
 
     @classmethod
@@ -882,7 +945,8 @@ class Veto:
 
         ``bundle`` is an inline, already-compiled policy bundle represented as
         a Python mapping with optional ``rules``, ``output_rules``, and
-        ``economic`` keys. YAML policy files, cloud validation, and admin APIs
+        ``economic`` keys. Strict mode raises ``TypeError`` for a key that Veto
+        doesn't know. YAML policy files, cloud validation, and admin APIs
         stay out of this constructor so local enforcement can run from the base
         wheel without third-party runtime dependencies.
         """
@@ -898,7 +962,7 @@ class Veto:
 
         resolved_receipt_store = receipt_store if receipt_store is not None else receipts
 
-        return cls.from_rules(
+        veto = cls.from_rules(
             rules=cast(list[dict[str, Any]], rules),
             output_rules=output_rules,
             mode=mode,
@@ -917,6 +981,18 @@ class Veto:
             validation_mode="local",
             receipt_store=str(resolved_receipt_store) if resolved_receipt_store else None,
         )
+        for key in map(str, bundle or ()):
+            if key not in _BUNDLE_KEYS:
+                veto._refuse_setting(
+                    f'Veto.local() doesn\'t know "{key}" in a bundle. {suggest_name(key, _BUNDLE_KEYS)}'
+                )
+        return veto
+
+    def _refuse_setting(self, problem: str) -> None:
+        """Raises for a setting Veto would have to ignore. The modes that only record log it instead."""
+        if not self._only_records:
+            raise TypeError(problem)
+        self._logger.warn(problem)
 
     @staticmethod
     def _extract_local_bundle(
@@ -1289,13 +1365,29 @@ class Veto:
     def _resolve_role(self, context: ValidationContext) -> Optional[str]:
         return context.role if context.role is not None else self._role
 
+    def _get_tool_names(self, tool_name: str) -> list[str]:
+        """Return the names a rule may call a tool by: its own, and its key in a dict of tools."""
+        return [tool_name, *(self._tool_keys.get(tool_name, ()) if isinstance(tool_name, str) else ())]
+
+    def _under_every_name(self, entries: list[ToolCallHistoryEntry]) -> list[ToolCallHistoryEntry]:
+        return [
+            entry if name is entry.tool_name else replace(entry, tool_name=name)
+            for entry in entries
+            for name in self._get_tool_names(entry.tool_name)
+        ]
+
+    def _select_rules(
+        self, tool_name: str, for_all: list[dict[str, Any]], by_tool: dict[str, list[dict[str, Any]]]
+    ) -> list[dict[str, Any]]:
+        named = (rule for name in self._get_tool_names(tool_name) for rule in by_tool.get(name, []))
+        return [*for_all, *{id(rule): rule for rule in named}.values()]
+
     def _get_rules_for_tool(self, tool_name: str) -> list[dict[str, Any]]:
-        tool_specific = self._rules.rules_by_tool.get(tool_name, [])
-        return [*self._rules.global_rules, *tool_specific]
+        return self._select_rules(tool_name, self._rules.global_rules, self._rules.rules_by_tool)
 
     def _get_output_rules_for_tool(self, tool_name: str) -> list[dict[str, Any]]:
-        tool_specific = self._output_rules.output_rules_by_tool.get(tool_name, [])
-        return [*self._output_rules.global_output_rules, *tool_specific]
+        rules = self._output_rules
+        return self._select_rules(tool_name, rules.global_output_rules, rules.output_rules_by_tool)
 
     def validate_output(self, tool_name: str, output: Any) -> OutputValidationResult:
         """Validate and transform tool output against configured output rules."""
@@ -1385,8 +1477,10 @@ class Veto:
 
         return evaluate_sequence_constraints(
             rule=rule,
-            call_history=context.call_history,
+            call_history=self._under_every_name(context.call_history),
             now=context.timestamp,
+            feed_provider=self._feed_provider,
+            last_met=self._sequence_memory.last_met,
         )
 
     async def _validate_with_local(
@@ -1403,6 +1497,8 @@ class Veto:
 
         local_context = self._build_local_evaluation_context(context)
         first_allow_rule: Optional[dict[str, Any]] = None
+        approval: Optional[ValidationResult] = None
+        passed_payment: Optional[ValidationResult] = None
 
         for rule in rules:
             if not self._matches_local_rule(rule, context, local_context):
@@ -1413,7 +1509,13 @@ class Veto:
             action = rule.get("action")
 
             if action == "require_payment":
-                return self._validate_require_payment_rule(rule, context, metadata)
+                payment = self._validate_require_payment_rule(rule, context, metadata)
+                if payment.decision == "deny":
+                    return self._block_or_record(
+                        context, payment.reason or "Payment required", payment.metadata or metadata
+                    )
+                passed_payment = passed_payment or payment
+                continue
 
             if action == "require_approval":
                 if self._should_apply_log_mode_override(context):
@@ -1441,11 +1543,13 @@ class Veto:
                     )
 
                 if self._is_guard_evaluation(context):
-                    return ValidationResult(
+                    # A block rule further down wins over the approval.
+                    approval = approval or ValidationResult(
                         decision="require_approval",
                         reason=reason,
                         metadata=metadata,
                     )
+                    continue
 
                 self._logger.warn(
                     "Tool call blocked by local approval rule (no approval flow configured)",
@@ -1462,46 +1566,7 @@ class Veto:
                 )
 
             if action == "block":
-                if self._should_apply_log_mode_override(context):
-                    if self._mode == "shadow":
-                        return self._apply_shadow_mode_override(
-                            context,
-                            "deny",
-                            reason,
-                            metadata,
-                            cast(Optional[str], rule.get("id")),
-                        )
-
-                    self._logger.warn(
-                        "Tool call would be blocked locally (log mode)",
-                        {
-                            "tool": context.tool_name,
-                            "rule_id": rule.get("id"),
-                            "reason": reason,
-                        },
-                    )
-                    return ValidationResult(
-                        decision="allow",
-                        reason=f"[LOG MODE] Would block: {reason}",
-                        metadata={**metadata, "blocked_in_strict_mode": True},
-                    )
-
-                # The validator always emits this warn; the StreamLogger
-                # filters it locally so it doesn't duplicate the deny row.
-                # Other loggers (Console, Memory, custom) see it normally.
-                self._logger.warn(
-                    "Tool call blocked by local rule",
-                    {
-                        "tool": context.tool_name,
-                        "rule_id": rule.get("id"),
-                        "reason": reason,
-                    },
-                )
-                return ValidationResult(
-                    decision="deny",
-                    reason=reason,
-                    metadata=metadata,
-                )
+                return self._block_or_record(context, reason, metadata)
 
             if action == "allow" and first_allow_rule is None:
                 first_allow_rule = rule
@@ -1516,6 +1581,9 @@ class Veto:
                     },
                 )
 
+        if approval is not None or passed_payment is not None:
+            return cast(ValidationResult, approval or passed_payment)
+
         if first_allow_rule:
             first_allow_reason = (
                 first_allow_rule.get("description")
@@ -1529,6 +1597,29 @@ class Veto:
             )
 
         return ValidationResult(decision="allow")
+
+    def _block_or_record(
+        self, context: ValidationContext, reason: str, metadata: dict[str, Any]
+    ) -> ValidationResult:
+        """Refuses a call a local rule stops, or records that strict mode would."""
+        rule_id = cast(Optional[str], metadata.get("rule_id"))
+        details = {"tool": context.tool_name, "rule_id": rule_id, "reason": reason}
+        if self._should_apply_log_mode_override(context):
+            if self._mode == "shadow":
+                return self._apply_shadow_mode_override(context, "deny", reason, metadata, rule_id)
+
+            self._logger.warn("Tool call would be blocked locally (log mode)", details)
+            return ValidationResult(
+                decision="allow",
+                reason=f"[LOG MODE] Would block: {reason}",
+                metadata={**metadata, "blocked_in_strict_mode": True},
+            )
+
+        # The validator always emits this warn; the StreamLogger
+        # filters it locally so it doesn't duplicate the deny row.
+        # Other loggers (Console, Memory, custom) see it normally.
+        self._logger.warn("Tool call blocked by local rule", details)
+        return ValidationResult(decision="deny", reason=reason, metadata=metadata)
 
     async def _get_kernel_client(self) -> Any:
         if self._kernel_client is not None:
@@ -1787,6 +1878,11 @@ class Veto:
     def _try_local_deterministic(
         self, context: ValidationContext
     ) -> Optional[LocalValidationResult]:
+        """The refusal that a cached policy already gives, or None when the server has to decide.
+
+        A cached policy never allows a call. The server also knows limits this
+        code doesn't, project policies and whether the agent was stopped.
+        """
         policy = self._policy_cache.get(context.tool_name)
         if policy is None:
             return None
@@ -1796,9 +1892,17 @@ class Veto:
         if policy.has_session_constraints or policy.has_rate_limits:
             return None
 
-        result = validate_deterministic(
-            context.tool_name, context.arguments, policy.constraints
-        )
+        result: Optional[LocalValidationResult] = None
+        for constraint in policy.constraints:
+            checked = validate_deterministic(context.tool_name, context.arguments, [constraint])
+            if checked.decision == "allow":
+                continue
+            if needs_server(constraint, context.arguments.get(constraint.argument_name)):
+                return None
+            result = result or checked
+        if result is None:
+            return None
+
         shadow_context = (
             {
                 "shadow": True,
@@ -1833,16 +1937,9 @@ class Veto:
         self, context: ValidationContext
     ) -> ValidationResult:
         """Validate a tool call with the Veto Cloud API."""
-        # Fast path: try client-side deterministic validation
+        # Fast path: refuse without a request when the cached policy already does
         local_result = self._try_local_deterministic(context)
         if local_result is not None:
-            if local_result.decision == "allow":
-                self._logger.debug(
-                    "Local deterministic validation allowed",
-                    {"tool": context.tool_name, "latency_ms": local_result.latency_ms},
-                )
-                return ValidationResult(decision="allow", reason=local_result.reason)
-
             if self._should_apply_log_mode_override(context):
                 if self._mode == "shadow":
                     return self._apply_shadow_mode_override(
@@ -2038,7 +2135,7 @@ class Veto:
                                 "approval_id": response.approval_id,
                             },
                         )
-                        return ValidationResult(
+                        return ApprovedResult(
                             decision="allow",
                             reason=f"Approved by human: {approval_data.resolved_by or 'unknown'}",
                             metadata=metadata if metadata else None,
@@ -2123,7 +2220,13 @@ class Veto:
                     metadata=metadata if metadata else None,
                 )
 
-    def wrap(self, tools: list[T]) -> list[T]:
+    @overload
+    def wrap(self, tools: Mapping[str, T]) -> dict[str, T]: ...
+
+    @overload
+    def wrap(self, tools: list[T]) -> list[T]: ...
+
+    def wrap(self, tools: Any) -> Any:
         """
         Wrap tools with Veto validation.
 
@@ -2132,10 +2235,11 @@ class Veto:
         2. Wraps each tool to intercept calls and validate against configured policies
 
         Args:
-            tools: Array of tools to wrap (LangChain, custom, plain functions, etc.)
+            tools: Array of tools to wrap (LangChain, custom, plain functions, etc.),
+                or a dict of them under the names your app calls them by
 
         Returns:
-            The same tools with Veto validation injected
+            The same tools with Veto validation injected, in a dict if they came in one
 
         Example:
             >>> from langchain.tools import tool
@@ -2150,16 +2254,20 @@ class Veto:
         """
         import asyncio
 
+        tool_list = list(tools.values() if isinstance(tools, Mapping) else tools)
+
         # Register tools with cloud (fire and forget, don't block wrapping)
         if self._validation_mode == "cloud":
             try:
                 asyncio.get_running_loop()
-                asyncio.create_task(self._register_tools_with_cloud(tools))
+                asyncio.create_task(self._register_tools_with_cloud(tool_list))
             except RuntimeError:
                 # No running event loop — run synchronously
-                asyncio.run(self._register_tools_with_cloud(tools))
+                asyncio.run(self._register_tools_with_cloud(tool_list))
 
-        return [self.wrap_tool(tool) for tool in tools]
+        if isinstance(tools, Mapping):
+            return self.wrap_tool(tools)
+        return [self.wrap_tool(tool) for tool in tool_list]
 
     def wrap_tool(self, tool: T) -> T:
         """
@@ -2167,7 +2275,8 @@ class Veto:
 
         Args:
             tool: A tool from an agent framework, an object of your own with a
-                name and a function such as handler or run, or a plain function
+                name and a function such as handler or run, a plain function, or
+                a dict of those
 
         Returns:
             The same tool with Veto validation injected
@@ -2176,33 +2285,59 @@ class Veto:
             UncheckableToolError: In strict mode, if the tool has no name or Veto
                 doesn't know which function runs it. Log and shadow modes warn.
         """
+        if not is_tool_set(tool):
+            return self._wrap_functions(tool)
+
+        wrapped = {}
+        for key, item in cast(Mapping[str, Any], tool).items():
+            name = get_tool_name(item)
+            if name is not None and name != key:
+                self._tool_keys.setdefault(name, set()).add(key)
+            wrapped[key] = None if item is None else self._wrap_functions(item, key)
+        return cast(T, wrapped)
+
+    def _wrap_functions(self, tool: T, key: Optional[str] = None) -> T:
         try:
             wrapped = wrap_tool_functions(
                 tool,
                 approve=self._approve_call,
                 release=self._validate_output_or_throw,
+                key=key,
             )
         except UncheckableToolError as error:
             if error.runs_here and not self._only_records:
                 raise
             self._logger.warn(str(error))
             return tool
-        self._logger.debug("Tool wrapped", {"name": get_tool_name(tool)})
+        self._logger.debug("Tool wrapped", {"name": get_tool_name(tool) or key})
         return wrapped
 
-    async def _approve_call(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Return the arguments the tool may run with, or raise when the call isn't allowed."""
+    async def _approve_call(
+        self, tool_name: str, arguments: dict[str, Any], passed: Optional[PassedArguments] = None
+    ) -> ApprovedCall:
+        """Return the call the tool may run, or raise when it isn't allowed."""
         result = await self.validate_tool_call(
-            ToolCall(id=generate_tool_call_id(), name=tool_name, arguments=arguments)
+            ToolCall(id=generate_tool_call_id(), name=tool_name, arguments=arguments), passed
         )
+        call_id = result.original_call.id or ""
         if not result.allowed:
             raise ToolCallDeniedError(
                 tool_name,
-                result.original_call.id or "",
+                call_id,
                 result.validation_result,
                 self._extract_denial(result),
             )
-        return result.final_arguments
+
+        def confirm() -> None:
+            if not result.aggregated_result.is_current():
+                self._logger.warn(
+                    "Tool call denied because its arguments changed after the check",
+                    {"tool_name": tool_name, "call_id": call_id},
+                )
+                raise deny_late_change(tool_name, call_id)
+
+        confirm()
+        return ApprovedCall(result.final_arguments, confirm)
 
     def wrap_mcp_tools(
         self,
@@ -2241,23 +2376,7 @@ class Veto:
                 raise ValueError("MCP tool call requires a non-empty name")
             call_args = call_args_raw if isinstance(call_args_raw, dict) else {}
 
-            result = await self.validate_tool_call(
-                ToolCall(
-                    id=generate_tool_call_id(),
-                    name=tool_name_raw,
-                    arguments=call_args,
-                )
-            )
-
-            if not result.allowed:
-                raise ToolCallDeniedError(
-                    tool_name_raw,
-                    result.original_call.id or "",
-                    result.validation_result,
-                    self._extract_denial(result),
-                )
-
-            final_args = result.final_arguments
+            final_args = (await self._approve_call(tool_name_raw, call_args)).arguments
             mcp_call = MCPToolCallArgs(name=tool_name_raw, arguments=final_args)
 
             if hasattr(server_client, "call_tool") and callable(
@@ -2281,12 +2400,18 @@ class Veto:
         self._logger.debug("MCP tools wrapped", {"count": len(tools)})
         return WrappedMCPTools(tools=tools, call_tool=call_tool)
 
-    async def validate_tool_call(self, call: ToolCall) -> InterceptionResult:
+    async def validate_tool_call(
+        self, call: ToolCall, passed: Optional[PassedArguments] = None
+    ) -> InterceptionResult:
         """Validate a tool call through the interceptor pipeline.
 
         Used internally by ``wrap()`` and by framework integrations
         (LangChain) to validate tool calls against configured rules
         and policies.
+
+        If the program changes ``call.arguments`` in the meantime, the call is
+        checked again, or refused when someone had already approved it. Pass
+        ``passed`` when ``call`` holds a copy of what the program can change.
         """
         normalized_call = ToolCall(
             id=call.id or generate_tool_call_id(),
@@ -2295,7 +2420,9 @@ class Veto:
             raw_arguments=call.raw_arguments,
         )
 
-        return await self._interceptor.intercept(normalized_call)
+        return await self._interceptor.intercept(
+            normalized_call, passed or WatchedArguments(lambda: call.arguments)
+        )
 
     def _extract_metadata_string(
         self, metadata: Optional[dict[str, Any]], keys: list[str]
@@ -2521,6 +2648,48 @@ class Veto:
             return economic
         return EconomicContext.from_mapping(economic)
 
+    def _check_cost(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        economic: Optional[EconomicContext | Mapping[str, Any]],
+    ) -> tuple[Optional[EconomicContext], Optional[GuardResult]]:
+        """What a call costs, and the answer when the budget or the payer settings stop it."""
+        evaluator = self._economic_evaluator
+        if evaluator is None:
+            return None, None
+
+        problem: Optional[str] = None
+        if economic is not None:
+            economic_context = self._normalize_economic_context(economic)
+        else:
+            if not self._only_records:
+                problem = evaluator.describe_unreadable_cost(tool_name, args)
+            cost = evaluator.resolve_cost(tool_name, args) if problem is None else math.nan
+            if not cost:
+                return None, None
+            economic_context = EconomicContext(cost=cost, currency="USD", protocol="custom")
+
+        econ_result = evaluator.evaluate(economic_context)
+        if econ_result.decision == "allow":
+            return economic_context, None
+        refusal = self._economic_result_to_guard_result(econ_result)
+        refusal.reason = problem or refusal.reason
+        return economic_context, refusal
+
+    def _refuse_cost(self, tool_name: str, args: dict[str, Any], refusal: GuardResult) -> GuardResult:
+        self._history_tracker.record(
+            tool_name,
+            args,
+            ValidationResult(
+                decision=refusal.decision,
+                reason=refusal.reason,
+                metadata=self._economic_metadata(refusal.economic_denial),
+            ),
+            None,
+        )
+        return refusal
+
     def _economic_result_to_guard_result(
         self,
         econ_result: Any,
@@ -2548,6 +2717,7 @@ class Veto:
             decision = "require_approval"
 
         metadata = result.metadata
+        shadow_decision = self._extract_metadata_string(metadata, ["shadow_decision"]) or decision
         economic_denial = None
         if metadata:
             raw_denial = metadata.get("economic_denial") or metadata.get("economicDenial")
@@ -2591,7 +2761,7 @@ class Veto:
                 metadata, ["approvalId", "approval_id"]
             ),
             shadow=True if self._mode == "shadow" else None,
-            shadow_decision=decision if self._mode == "shadow" and decision != "allow" else None,
+            shadow_decision=shadow_decision if self._mode == "shadow" and shadow_decision != "allow" else None,
             economic_denial=economic_denial,
             receipt=receipt,
         )
@@ -2670,6 +2840,48 @@ class Veto:
         append_receipt(self._receipt_store, receipt)
         return receipt_summary(receipt)
 
+    def log_tool_execution(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        result: Any = None,
+        *,
+        error: Optional[Any] = None,
+        tool_call_id: Optional[str] = None,
+        session_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+    ) -> None:
+        """Record that a tool ran, for an app that asks guard() and runs its tools itself.
+
+        A ``requires`` rule doesn't count a call that guard() sent for approval.
+        Call this once someone approved it and the tool ran.
+        """
+        metadata: dict[str, Any] = {"source": "tool_execution"}
+        for name, value in (
+            ("tool_call_id", tool_call_id),
+            ("session_id", session_id),
+            ("agent_id", agent_id),
+            ("execution_result", result),
+        ):
+            if value is not None:
+                metadata[name] = value
+        if error is not None:
+            metadata["execution_error"] = (
+                {"name": type(error).__name__, "message": str(error)}
+                if isinstance(error, BaseException)
+                else str(error)
+            )
+
+        self._history_tracker.record(
+            tool_name,
+            to_plain(arguments),
+            ValidationResult(
+                decision="allow",
+                reason="Tool execution completed" if error is None else "Tool execution failed",
+                metadata=metadata,
+            ),
+        )
+
     async def guard(
         self,
         tool_name: str,
@@ -2685,52 +2897,15 @@ class Veto:
         portfolio: Optional[dict[str, Any]] = None,
         economic: Optional[EconomicContext | Mapping[str, Any]] = None,
     ) -> GuardResult:
-        """Run a standalone guard check without wrapping or executing a tool."""
-        args = to_plain(args)
-        explicit_economic_context: Optional[EconomicContext] = None
-        implicit_economic_context: Optional[EconomicContext] = None
+        """Run a standalone guard check without wrapping or executing a tool.
 
-        if self._economic_evaluator is not None and economic is not None:
-            explicit_economic_context = self._normalize_economic_context(economic)
-            econ_result = self._economic_evaluator.evaluate(explicit_economic_context)
-            if econ_result.decision != "allow":
-                guard_result = self._economic_result_to_guard_result(econ_result)
-                self._history_tracker.record(
-                    tool_name,
-                    args,
-                    ValidationResult(
-                        decision=guard_result.decision,
-                        reason=guard_result.reason,
-                        metadata=self._economic_metadata(econ_result.denial),
-                    ),
-                    None,
-                )
-                return guard_result
-
-        if self._economic_evaluator is not None and explicit_economic_context is None:
-            resolved_cost = self._economic_evaluator.resolve_cost(tool_name, args)
-            if resolved_cost is not None and resolved_cost > 0:
-                implicit_economic_context = EconomicContext(
-                    cost=resolved_cost,
-                    currency="USD",
-                    protocol="custom",
-                )
-                econ_result = self._economic_evaluator.evaluate(
-                    implicit_economic_context
-                )
-                if econ_result.decision != "allow":
-                    guard_result = self._economic_result_to_guard_result(econ_result)
-                    self._history_tracker.record(
-                        tool_name,
-                        args,
-                        ValidationResult(
-                            decision=guard_result.decision,
-                            reason=guard_result.reason,
-                            metadata=self._economic_metadata(econ_result.denial),
-                        ),
-                        None,
-                    )
-                    return guard_result
+        A validator that writes to ``context.arguments`` changes ``args`` itself.
+        """
+        given_args = args
+        args = to_plain(given_args)
+        economic_context, refusal = self._check_cost(tool_name, args, economic)
+        if refusal is not None:
+            return self._refuse_cost(tool_name, args, refusal)
 
         custom_context: dict[str, Any] = dict(custom or {})
         if market is not None:
@@ -2742,7 +2917,7 @@ class Veto:
 
         context = ValidationContext(
             tool_name=tool_name,
-            arguments=args,
+            arguments=given_args,
             call_id=generate_tool_call_id(),
             timestamp=datetime.now(),
             call_history=self._history_tracker.get_all(),
@@ -2758,17 +2933,43 @@ class Veto:
         validation_result = aggregated_result.final_result
         behavioral_result = self._to_guard_result(validation_result)
 
-        effective_economic_context = explicit_economic_context or implicit_economic_context
+        checked_args, args = args, to_plain(given_args)
+        context = replace(context, arguments=args)
+        if args != checked_args and behavioral_result.decision != "deny":
+            economic_context, refusal = self._check_cost(tool_name, args, economic)
+            if refusal is not None:
+                return self._refuse_cost(tool_name, args, refusal)
+
+        if (
+            self._only_records
+            and behavioral_result.decision == "allow"
+            and self._economic_evaluator is not None
+            and economic is None
+        ):
+            problem = self._economic_evaluator.describe_unreadable_cost(tool_name, args)
+            if problem is not None:
+                self._logger.warn(
+                    f"Tool call would be blocked because its cost can't be read ({self._mode} mode)",
+                    {"tool": tool_name, "reason": problem},
+                )
+                validation_result = replace(
+                    validation_result,
+                    reason=problem if self._mode == "shadow" else f"[LOG MODE] Would block: {problem}",
+                    metadata={**(validation_result.metadata or {}), "blocked_in_strict_mode": True},
+                )
+                behavioral_result = self._to_guard_result(validation_result)
+                behavioral_result.shadow_decision = "deny" if self._mode == "shadow" else None
+
         if (
             behavioral_result.decision == "allow"
             and self._economic_evaluator is not None
-            and effective_economic_context is not None
-            and effective_economic_context.cost > 0
+            and economic_context is not None
+            and economic_context.cost > 0
             and self._mode != "shadow"
         ):
             reserve_result = self._economic_evaluator.reserve_budget(
-                effective_economic_context.cost,
-                effective_economic_context.currency,
+                economic_context.cost,
+                economic_context.currency,
             )
             if reserve_result.decision != "allow":
                 validation_result = ValidationResult(
@@ -2932,6 +3133,7 @@ class Veto:
     def clear_history(self) -> None:
         """Clear call history."""
         self._history_tracker.clear()
+        self._sequence_memory.clear()
 
     def get_economic_budget_status(
         self,

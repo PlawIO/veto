@@ -107,7 +107,17 @@ name the file and say what to fix, and `veto.rules_load_error` holds the same
 text. In `log` and `shadow` mode your tools keep running and the startup log
 shows the problem.
 
-A project that only sets a budget needs a rule file too. This one is enough:
+The same happens when `veto.config.yaml` has a setting that looks like rules but
+isn't read there, such as `packs`, or a list under `rules`. With Veto Cloud, a
+rule file that can't be used only gives a warning, because the server decides
+which calls run. A file with `output_rules` is the exception: those run on your
+machine.
+
+The Python SDK doesn't apply `budget` and `costs`, neither from
+`veto.config.yaml` nor from `protect()`, and warns about them at startup. To stop
+a large payment, write a rule that limits the amount.
+
+A project without rules needs a rule file too. This one is enough:
 
 ```yaml
 # veto/rules/none.yaml
@@ -171,6 +181,10 @@ const safeTools = await protect(tools, {
   mode: "strict",
 });
 ```
+
+Pass `validators=[...]` to check calls with your own functions as well. In strict
+mode `protect()` raises `TypeError` for an option it doesn't know, so a typo
+can't switch your rules off.
 
 ### Advanced: `Veto.init()` + `.wrap()`
 

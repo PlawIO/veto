@@ -20,6 +20,8 @@ class ArgumentConstraint:
     max_items: Optional[int] = None
     required: Optional[bool] = None
     not_null: Optional[bool] = None
+    #: True when Veto Cloud may still allow a call that breaks the limit, for example after an approval.
+    ask_server: bool = False
 
 
 @dataclass

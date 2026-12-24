@@ -6,6 +6,7 @@ import math
 from collections.abc import Mapping
 from typing import Any, Optional, cast
 
+from veto.deterministic.numbers import read_number
 from veto.economic.types import (
     BudgetEngine,
     BudgetScope,
@@ -15,6 +16,7 @@ from veto.economic.types import (
     EconomicEvaluationResult,
 )
 from veto.rules.condition_evaluator import resolve_field_path
+from veto.rules.rule_problems import describe_unreadable_number
 from veto.utils.logger import Logger
 
 
@@ -156,32 +158,33 @@ class EconomicEvaluator:
         return EconomicEvaluationResult(decision="allow")
 
     def resolve_cost(self, tool_name: str, args: Mapping[str, Any]) -> Optional[float]:
+        _, value = self._find_cost(tool_name, args)
+        cost = read_number(value)
+        return float(cost) if cost is not None and cost >= 0 else None
+
+    def describe_unreadable_cost(self, tool_name: str, args: Mapping[str, Any]) -> Optional[str]:
+        """Say which argument was sent as a cost that isn't a number, or return None when none was."""
+        path, value = self._find_cost(tool_name, args)
+        problem = describe_unreadable_number(value)
+        if problem is None:
+            return None
+        return (
+            f"{path} {problem}, so the budget can't count it. "
+            "Send a number without separators or symbols, such as 6000."
+        )
+
+    def _find_cost(self, tool_name: str, args: Mapping[str, Any]) -> tuple[Optional[str], Any]:
+        """The path of the argument that holds the cost of a call, and what was sent there."""
         extraction = self._policy.get("cost_extraction")
         if not isinstance(extraction, Mapping):
-            return None
+            return None, None
 
-        path = None
         overrides = extraction.get("overrides")
-        if isinstance(overrides, Mapping):
-            override = overrides.get(tool_name)
-            if isinstance(override, str) and override:
-                path = override
-
-        if path is None:
-            default = extraction.get("default")
-            if isinstance(default, str) and default:
-                path = default
-
-        if path is None:
-            return None
-
-        value = resolve_field_path(path, {"arguments": dict(args)})
-        if isinstance(value, (int, float)) and not isinstance(value, bool):
-            numeric = float(value)
-            if math.isfinite(numeric) and numeric >= 0:
-                return numeric
-
-        return None
+        override = overrides.get(tool_name) if isinstance(overrides, Mapping) else None
+        for path in (override, extraction.get("default")):
+            if isinstance(path, str) and path:
+                return path, resolve_field_path(path, {"arguments": dict(args)})
+        return None, None
 
     # TypeScript-style alias for callers translating examples directly.
     def resolveCost(self, tool_name: str, args: Mapping[str, Any]) -> Optional[float]:

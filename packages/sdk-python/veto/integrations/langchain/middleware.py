@@ -12,7 +12,9 @@ import inspect
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
-from veto.core.interceptor import ToolCallDeniedError
+from veto.core.interceptor import ToolCallDeniedError, deny_late_change
+from veto.core.langchain_arguments import LangChainArguments
+from veto.core.passed_arguments import copy_data
 from veto.types.tool import ToolCall
 from veto.utils.blocking import run_blocking
 from veto.utils.id import generate_tool_call_id
@@ -95,16 +97,30 @@ class VetoMiddleware(_Base):  # type: ignore[misc]
     async def _check(self, request: Any) -> tuple[Any, Any]:
         """Return the request to run, and the message to answer with when it's denied."""
         tc = request["tool_call"] if isinstance(request, dict) else request.tool_call
+        tool = request.get("tool") if isinstance(request, dict) else getattr(request, "tool", None)
         args = tc["args"]
         call_id = tc.get("id") or generate_tool_call_id()
         tool_name = tc["name"]
+        arguments = LangChainArguments(tool)
+        passed = arguments.watch(args)
 
         result = await self._veto.validate_tool_call(
-            ToolCall(id=call_id, name=tool_name, arguments=args)
+            ToolCall(id=call_id, name=tool_name, arguments=passed.shown), passed
         )
 
-        if not result.allowed:
-            reason = result.validation_result.reason or "Policy violation"
+        late_change = None
+        if result.allowed:
+            logger.info("ALLOWED %s", tool_name)
+            if self._on_allow is not None:
+                ret = self._on_allow(tool_name, args)
+                if inspect.isawaitable(ret):
+                    await ret
+            if not result.aggregated_result.is_current():
+                late_change = deny_late_change(tool_name, call_id)
+
+        if not result.allowed or late_change:
+            denial = late_change.validation_result if late_change else result.validation_result
+            reason = denial.reason or "Policy violation"
             logger.info("BLOCKED %s: %s", tool_name, reason)
 
             if self._on_deny is not None:
@@ -113,26 +129,17 @@ class VetoMiddleware(_Base):  # type: ignore[misc]
                     await ret
 
             if self._throw_on_deny:
-                raise ToolCallDeniedError(
-                    tool_name,
-                    call_id,
-                    result.validation_result,
-                )
+                raise late_change or ToolCallDeniedError(tool_name, call_id, denial)
 
             return request, create_denial_message(call_id, tool_name, reason)
 
-        logger.info("ALLOWED %s", tool_name)
-        if self._on_allow is not None:
-            ret = self._on_allow(tool_name, args)
-            if inspect.isawaitable(ret):
-                await ret
-
-        if result.final_arguments == result.original_call.arguments:
-            return request, None
-        changed = {**tc, "args": result.final_arguments}
+        if result.final_arguments != passed.shown:
+            args = arguments.restore(args, passed.shown, result.final_arguments)
+        # LangChain runs the app's callbacks before the tool. They can't change this copy.
+        checked = {**tc, "args": copy_data(args)}
         if isinstance(request, dict):
-            return {**request, "tool_call": changed}, None
-        return request.override(tool_call=changed), None
+            return {**request, "tool_call": checked}, None
+        return request.override(tool_call=checked), None
 
 
 def create_denial_message(call_id: str, tool_name: str, reason: str) -> Any:

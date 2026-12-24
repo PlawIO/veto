@@ -7,13 +7,15 @@ from __future__ import annotations
 import asyncio
 import codecs
 import json
-from collections.abc import Iterable
-from typing import Any
+import re
+from collections.abc import Callable, Iterable
+from typing import Any, Literal
 
 import aiohttp
 from aiohttp import ClientConnectionError, ClientResponse, web
 from yarl import URL
 
+from veto.core.tool_functions import describe_call_problem
 from veto.core.veto import Veto, VetoOptions
 from veto.proxy.anthropic_interceptor import (
     AnthropicPendingToolUse,
@@ -25,11 +27,13 @@ from veto.proxy.anthropic_interceptor import (
 from veto.proxy.interceptor import (
     PendingToolCall,
     finalize_tool_call,
+    list_pending_calls,
     list_tool_calls,
     merge_tool_call_deltas,
     parse_sse_line,
     synth_blocked_event,
 )
+from veto.proxy.sse import read_event_data, read_events, read_lines
 from veto.proxy.types import ProxyConfig, ResolvedProxyFormat
 from veto.utils.tool_arguments import read_tool_arguments
 
@@ -45,6 +49,42 @@ HOP_BY_HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+#: Files are sent as they are, and a provider doesn't look for tools in them.
+UPLOAD_CONTENT_TYPE = re.compile(r"\s*(multipart/|audio/|image/|video/|application/(octet-stream|pdf))", re.IGNORECASE)
+
+ToolCall = tuple[Any, Any]
+
+
+def _list_openai_calls(answer: dict[str, Any]) -> list[ToolCall]:
+    choices = answer.get("choices")
+    return [
+        (call.name, {"input": call.input} if call.is_custom else read_tool_arguments(call.input))
+        for choice in (choices if isinstance(choices, list) else [])
+        if isinstance(choice, dict)
+        for call in list_tool_calls(choice.get("message"))
+    ]
+
+
+def _block_openai_answer(answer: dict[str, Any], reason: str) -> dict[str, Any]:
+    message = {"role": "assistant", "content": f"[BLOCKED by veto] {reason}"}
+    return {**answer, "choices": [{"index": 0, "message": message, "finish_reason": "stop"}]}
+
+
+def _list_anthropic_calls(message: dict[str, Any]) -> list[ToolCall]:
+    content = message.get("content")
+    return [
+        (block.get("name"), read_tool_arguments(block.get("input")))
+        for block in (content if isinstance(content, list) else [])
+        if isinstance(block, dict) and block.get("type") == "tool_use"
+    ]
+
+
+def _block_anthropic_message(message: dict[str, Any], reason: str) -> dict[str, Any]:
+    return {
+        **message,
+        "content": [{"type": "text", "text": f"[BLOCKED by veto] {reason}"}],
+        "stop_reason": "end_turn",
+    }
 
 
 class ProxyServer:
@@ -225,9 +265,11 @@ class ProxyServer:
 
     @staticmethod
     def _is_intercept_target(path: str, fmt: ResolvedProxyFormat) -> bool:
-        if fmt == "anthropic":
-            return path == "/v1/messages"
-        return path.endswith("/chat/completions")
+        if fmt == "openai":
+            return "/chat/completions" in path
+        if "/v1/messages/batches" in path:
+            return path.rstrip("/").endswith("/results")
+        return "/v1/messages" in path
 
     async def _track_request_start(self) -> bool:
         if self._stopping:
@@ -252,10 +294,13 @@ class ProxyServer:
             chunks.append(chunk)
         return b"".join(chunks)
 
-    async def _find_refusal(self, calls: Iterable[tuple[Any, Any]]) -> str | None:
+    async def _find_refusal(self, calls: Iterable[ToolCall]) -> str | None:
         """Ask Veto about each call, and say why the first one it refuses can't run."""
         veto, _ = self._require_runtime()
         for name, arguments in calls:
+            if self._only_records and not isinstance(arguments, dict):
+                self._warn(f"[veto intercept] {describe_call_problem(name, arguments)}")
+                arguments = {}
             try:
                 result = await veto.guard(name, arguments)
             except Exception as exc:
@@ -266,12 +311,19 @@ class ProxyServer:
                 return result.reason or f"Tool call '{name}' blocked"
         return None
 
-    @staticmethod
-    def _asks_for_tools(body: dict[str, Any] | None) -> bool:
-        """Say whether a request can get tool calls back. A stored prompt can bring its own tools."""
-        if body is None:
+    @classmethod
+    def _asks_for_tools(cls, body: Any) -> bool:
+        """Say whether a request can get tool calls back. A stored prompt or assistant can bring its own tools."""
+        if not isinstance(body, dict):
             return False
-        return bool(body.get("tools") or body.get("functions")) or isinstance(body.get("prompt"), dict)
+        requests = body.get("requests")
+        return (
+            bool(body.get("tools") or body.get("functions"))
+            or isinstance(body.get("prompt"), dict)
+            or isinstance(body.get("assistant_id"), str)
+            or isinstance(requests, list)
+            and any(cls._asks_for_tools(item.get("params")) for item in requests if isinstance(item, dict))
+        )
 
     @staticmethod
     def _refuse_request(reason: str) -> web.Response:
@@ -300,223 +352,109 @@ class ProxyServer:
         await response.write_eof()
         return response
 
-    async def _intercept_openai_non_stream_response(
+    def _answer(self, upstream: ClientResponse, body: bytes, status: int | None = None) -> web.Response:
+        """Answer with the provider's headers and a body that can have another length."""
+        headers = self._sanitize_response_headers(upstream.headers, streaming=False, content_length=len(body))
+        return web.Response(status=status or upstream.status, headers=headers, body=body)
+
+    async def _intercept_non_stream_response(
         self,
         upstream: ClientResponse,
+        start: bytes,
+        fmt: ResolvedProxyFormat,
     ) -> web.Response:
-        raw_body = await upstream.read()
-        response_body = raw_body.decode("utf-8", errors="replace")
+        body = start + await upstream.content.read()
         try:
-            parsed = json.loads(response_body)
+            parsed = json.loads(body.decode("utf-8-sig", errors="replace"))
         except json.JSONDecodeError:
-            return web.Response(
-                status=upstream.status,
-                headers=self._sanitize_response_headers(
-                    upstream.headers,
-                    streaming=False,
-                    content_length=len(raw_body),
-                ),
-                body=raw_body,
-            )
+            # An error page or an empty answer doesn't have to be JSON.
+            if not body or upstream.status >= 400 or self._only_records:
+                return self._answer(upstream, body)
+            return self._refuse_request("veto intercept can't check this answer, because it isn't JSON it can read.")
 
-        choices = parsed.get("choices") if isinstance(parsed, dict) else None
+        answer = parsed if isinstance(parsed, dict) else {}
+        is_anthropic = fmt == "anthropic"
         refusal = await self._find_refusal(
-            (call.name, {"input": call.input} if call.is_custom else read_tool_arguments(call.input))
-            for choice in (choices if isinstance(choices, list) else [])
-            if isinstance(choice, dict)
-            for call in list_tool_calls(choice.get("message"))
+            _list_anthropic_calls(answer) if is_anthropic else _list_openai_calls(answer)
         )
+        if refusal is None:
+            return self._answer(upstream, body)
+        block = _block_anthropic_message if is_anthropic else _block_openai_answer
+        return self._answer(upstream, json.dumps(block(answer, refusal)).encode("utf-8"), status=200)
 
-        if refusal is not None:
-            blocked_response = {
-                **parsed,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {
-                            "role": "assistant",
-                            "content": f"[BLOCKED by veto] {refusal}",
-                        },
-                        "finish_reason": "stop",
-                    }
-                ],
-            }
-            body = json.dumps(blocked_response).encode("utf-8")
-            return web.Response(
-                status=200,
-                headers=self._sanitize_response_headers(
-                    upstream.headers,
-                    streaming=False,
-                    content_length=len(body),
-                ),
-                body=body,
-            )
-
-        return web.Response(
-            status=upstream.status,
-            headers=self._sanitize_response_headers(
-                upstream.headers,
-                streaming=False,
-                content_length=len(raw_body),
-            ),
-            body=raw_body,
-        )
-
-    async def _intercept_anthropic_non_stream_response(
-        self,
-        upstream: ClientResponse,
-    ) -> web.Response:
-        raw_body = await upstream.read()
-        response_body = raw_body.decode("utf-8", errors="replace")
-        try:
-            parsed = json.loads(response_body)
-        except json.JSONDecodeError:
-            return web.Response(
-                status=upstream.status,
-                headers=self._sanitize_response_headers(
-                    upstream.headers,
-                    streaming=False,
-                    content_length=len(raw_body),
-                ),
-                body=raw_body,
-            )
-
-        content = parsed.get("content") if isinstance(parsed, dict) else None
-        refusal = await self._find_refusal(
-            (block.get("name"), read_tool_arguments(block.get("input")))
-            for block in (content if isinstance(content, list) else [])
-            if isinstance(block, dict) and block.get("type") == "tool_use"
-        )
-
-        if refusal is not None:
-            blocked_response = {
-                **parsed,
-                "content": [{"type": "text", "text": f"[BLOCKED by veto] {refusal}"}],
-                "stop_reason": "end_turn",
-            }
-            body = json.dumps(blocked_response).encode("utf-8")
-            return web.Response(
-                status=200,
-                headers=self._sanitize_response_headers(
-                    upstream.headers,
-                    streaming=False,
-                    content_length=len(body),
-                ),
-                body=body,
-            )
-
-        return web.Response(
-            status=upstream.status,
-            headers=self._sanitize_response_headers(
-                upstream.headers,
-                streaming=False,
-                content_length=len(raw_body),
-            ),
-            body=raw_body,
-        )
-
-    async def _intercept_openai_sse_stream(
-        self,
-        request: web.Request,
-        upstream: ClientResponse,
-    ) -> web.StreamResponse:
+    async def _start_stream(self, request: web.Request, upstream: ClientResponse) -> web.StreamResponse:
         response = web.StreamResponse(
             status=upstream.status,
             headers=self._sanitize_response_headers(upstream.headers, streaming=True),
         )
         await response.prepare(request)
+        return response
 
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        partial = ""
-        pending_tool_calls: dict[int, PendingToolCall] = {}
-        buffered_lines: list[str] = []
-        buffered_bytes = 0
-        mode = "passthrough"
+    async def _check_batch_result(self, line: str) -> str:
+        """Return what the client may see of one result of an Anthropic batch."""
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            return line
+        result = entry.get("result") if isinstance(entry, dict) else None
+        if not isinstance(result, dict) or not isinstance(result.get("message"), dict):
+            return line
+        message = result["message"]
+        refusal = await self._find_refusal(_list_anthropic_calls(message))
+        if refusal is None:
+            return line
+        return json.dumps({**entry, "result": {**result, "message": _block_anthropic_message(message, refusal)}})
 
-        async def write_line(line: str) -> None:
-            await response.write((line + "\n").encode("utf-8"))
+    async def _intercept_anthropic_batch_results(
+        self,
+        request: web.Request,
+        upstream: ClientResponse,
+    ) -> web.StreamResponse:
+        """Check the results of an Anthropic batch, which come as one JSON object on each line."""
+        response = await self._start_stream(request, upstream)
+        async for line in read_lines(b"", upstream.content):
+            await response.write(f"{await self._check_batch_result(line)}\n".encode("utf-8"))
+        await response.write_eof()
+        return response
 
-        async def flush_buffer() -> None:
-            nonlocal buffered_lines, buffered_bytes
-            for line in buffered_lines:
-                await write_line(line)
-            buffered_lines = []
-            buffered_bytes = 0
+    async def _intercept_openai_sse_stream(
+        self,
+        request: web.Request,
+        upstream: ClientResponse,
+        start: bytes,
+    ) -> web.StreamResponse:
+        response = await self._start_stream(request, upstream)
+        stream = _HeldStream(self, response, synth_blocked_event)
+        pending: dict[int, PendingToolCall] = {}
+        finished_choices: set[int] = set()
 
-        async def block_stream(reason: str) -> None:
-            nonlocal mode, buffered_lines, buffered_bytes
-            buffered_lines = []
-            buffered_bytes = 0
-            mode = "blocked"
-            await response.write(synth_blocked_event(reason).encode("utf-8"))
+        async def settle() -> None:
+            calls = [finalize_tool_call(call) for call in list_pending_calls(pending, "arguments_raw")]
+            pending.clear()
+            await stream.settle([(call["name"], call["arguments"]) for call in calls])
 
-        async def settle() -> bool:
-            """Check the calls that are held back, and return whether they were let through."""
-            nonlocal mode
-            calls = [finalize_tool_call(tool_call) for tool_call in pending_tool_calls.values()]
-            pending_tool_calls.clear()
-            refusal = await self._find_refusal((call["name"], call["arguments"]) for call in calls)
-            if refusal is not None:
-                await block_stream(refusal)
-                return False
-            await flush_buffer()
-            mode = "passthrough"
-            return True
+        async for lines, text in read_events(start, upstream.content):
+            if stream.mode == "blocked":
+                continue
 
-        async def process_line(raw_line: str) -> None:
-            nonlocal mode, buffered_bytes, buffered_lines
-            line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-            parsed = parse_sse_line(line)
-
-            if mode == "blocked":
-                return
-
-            if parsed.done:
-                # Some providers end a tool call without finish_reason "tool_calls".
-                if mode != "buffer" or await settle():
-                    await response.write(b"data: [DONE]\n\n")
-                return
-
-            if mode == "overflow":
-                await write_line(line)
-                return
-
-            if mode == "passthrough":
-                if parsed.has_tool_calls:
-                    mode = "buffer"
-                else:
-                    await write_line(line)
-                    return
+            parsed = parse_sse_line(f"data: {read_event_data(lines)}")
+            if stream.mode == "passthrough" and not parsed.has_tool_calls:
+                await stream.send(text)
+                continue
 
             if parsed.data is not None:
-                merge_tool_call_deltas(pending_tool_calls, parsed.data)
-
-            buffered_lines.append(line)
-            buffered_bytes += len(line.encode("utf-8"))
-
-            if buffered_bytes > self.config.max_buffer_bytes:
-                self._warn("[veto intercept] Buffer limit exceeded — blocking stream")
-                await block_stream(self._describe_over_limit())
-                return
-
-            if parsed.finish_reason_tool_calls:
+                merge_tool_call_deltas(pending, parsed.data)
+            finished_choices.update(parsed.finished_choices)
+            # Some providers end a tool call without finish_reason "tool_calls".
+            is_finished = parsed.done or (
+                parsed.finish_reason_tool_calls
+                and all(call.choice in finished_choices for call in pending.values())
+            )
+            if await stream.hold(text) and is_finished:
                 await settle()
 
-        async for raw_chunk in upstream.content.iter_chunked(65536):
-            partial += decoder.decode(raw_chunk)
-            lines = partial.split("\n")
-            partial = lines.pop() if lines else ""
-
-            for raw_line in lines:
-                await process_line(raw_line)
-
-        partial += decoder.decode(b"", final=True)
-        if partial:
-            await process_line(partial)
-
-        if mode == "buffer":
+        if stream.mode == "buffer":
             await settle()
-
         await response.write_eof()
         return response
 
@@ -524,134 +462,37 @@ class ProxyServer:
         self,
         request: web.Request,
         upstream: ClientResponse,
+        start: bytes,
     ) -> web.StreamResponse:
-        response = web.StreamResponse(
-            status=upstream.status,
-            headers=self._sanitize_response_headers(upstream.headers, streaming=True),
-        )
-        await response.prepare(request)
-
-        decoder = codecs.getincrementaldecoder("utf-8")()
-        partial = ""
-        pending_tool_uses: dict[int, AnthropicPendingToolUse] = {}
-        buffered_chunks: list[str] = []
-        buffered_bytes = 0
-        mode = "passthrough"
-        tool_use_indexes: set[int] = set()
+        response = await self._start_stream(request, upstream)
         first_index = 0
-        event_line_buffer: list[str] = []
-
-        async def flush_buffer() -> None:
-            nonlocal buffered_chunks, buffered_bytes
-            for chunk in buffered_chunks:
-                await response.write(chunk.encode("utf-8"))
-            buffered_chunks = []
-            buffered_bytes = 0
-
-        async def block_stream(reason: str) -> None:
-            nonlocal mode, buffered_chunks, buffered_bytes
-            buffered_chunks = []
-            buffered_bytes = 0
-            mode = "blocked"
-            await response.write(synth_anthropic_blocked_event(reason, first_index).encode("utf-8"))
+        stream = _HeldStream(self, response, lambda reason: synth_anthropic_blocked_event(reason, first_index))
+        pending: dict[int, AnthropicPendingToolUse] = {}
 
         async def settle() -> None:
-            """Check the calls that are held back, then let them through or block them."""
-            nonlocal mode
-            calls = [finalize_anthropic_tool_use(tool_use) for tool_use in pending_tool_uses.values()]
-            pending_tool_uses.clear()
-            tool_use_indexes.clear()
-            refusal = await self._find_refusal((call["name"], call["arguments"]) for call in calls)
-            if refusal is not None:
-                await block_stream(refusal)
-                return
-            await flush_buffer()
-            mode = "passthrough"
+            calls = [finalize_anthropic_tool_use(call) for call in list_pending_calls(pending, "input_raw")]
+            pending.clear()
+            await stream.settle([(call["name"], call["arguments"]) for call in calls])
 
-        async def process_event_lines(lines: list[str]) -> None:
-            nonlocal mode, buffered_bytes, buffered_chunks, event_line_buffer, first_index
-            if not lines:
-                if mode == "passthrough":
-                    await response.write(b"\n")
-                return
+        async for lines, text in read_events(start, upstream.content):
+            if stream.mode == "blocked":
+                continue
 
-            if mode == "blocked":
-                return
-
-            sse_block = "\n".join(lines) + "\n\n"
             parsed = parse_anthropic_sse_lines(lines)
-
-            if parsed.event_type == "content_block_start" and parsed.data is not None:
-                block = parsed.data.get("content_block")
-                index = parsed.data.get("index")
-                if (
-                    isinstance(block, dict)
-                    and block.get("type") == "tool_use"
-                    and isinstance(index, int)
-                ):
-                    tool_use_indexes.add(index)
-
-            event_index = parsed.data.get("index") if isinstance(parsed.data, dict) else None
-            is_tool_use_event = parsed.has_tool_use or (
-                parsed.tool_use_stop
-                and isinstance(event_index, int)
-                and event_index in tool_use_indexes
-            )
-
-            if mode == "overflow":
-                await response.write(sse_block.encode("utf-8"))
-                return
-
-            if mode == "passthrough":
-                if is_tool_use_event:
-                    mode = "buffer"
-                    first_index = event_index if isinstance(event_index, int) else 0
-                else:
-                    await response.write(sse_block.encode("utf-8"))
-                    return
+            if stream.mode == "passthrough" and not parsed.has_tool_use:
+                await stream.send(text)
+                continue
 
             if parsed.data is not None and parsed.event_type is not None:
-                merge_anthropic_tool_use_delta(
-                    pending_tool_uses,
-                    parsed.data,
-                    parsed.event_type,
-                )
-
-            buffered_chunks.append(sse_block)
-            buffered_bytes += len(sse_block.encode("utf-8"))
-
-            if buffered_bytes > self.config.max_buffer_bytes:
-                self._warn("[veto intercept] Buffer limit exceeded — blocking stream")
-                await block_stream(self._describe_over_limit())
-                return
-
-            if parsed.message_stop:
+                index = parsed.data.get("index")
+                if stream.mode == "passthrough" and isinstance(index, int):
+                    first_index = index
+                merge_anthropic_tool_use_delta(pending, parsed.data, parsed.event_type)
+            if await stream.hold(text) and parsed.message_stop:
                 await settle()
 
-        async for raw_chunk in upstream.content.iter_chunked(65536):
-            partial += decoder.decode(raw_chunk)
-            lines = partial.split("\n")
-            partial = lines.pop() if lines else ""
-
-            for raw_line in lines:
-                line = raw_line[:-1] if raw_line.endswith("\r") else raw_line
-                if line != "":
-                    event_line_buffer.append(line)
-                    continue
-
-                await process_event_lines(event_line_buffer)
-                event_line_buffer = []
-
-        partial += decoder.decode(b"", final=True)
-        if partial:
-            event_line_buffer.append(partial[:-1] if partial.endswith("\r") else partial)
-        if event_line_buffer:
-            await process_event_lines(event_line_buffer)
-            event_line_buffer = []
-
-        if mode == "buffer":
+        if stream.mode == "buffer":
             await settle()
-
         await response.write_eof()
         return response
 
@@ -671,14 +512,20 @@ class ProxyServer:
             parsed_body: dict[str, Any] | None = None
             try:
                 loaded = json.loads(body.decode("utf-8"))
+                is_unreadable = False
                 if isinstance(loaded, dict):
                     parsed_body = loaded
             except (UnicodeDecodeError, json.JSONDecodeError):
-                parsed_body = None
+                is_unreadable = bool(body) and not UPLOAD_CONTENT_TYPE.match(request.content_type)
 
-            if not is_intercept_target and self._asks_for_tools(parsed_body):
+            if not is_intercept_target and (is_unreadable or self._asks_for_tools(parsed_body)):
                 checked = "/v1/messages" if fmt == "anthropic" else "/chat/completions"
                 problem = f"veto intercept can't check tool calls from {request.path}, only from {checked}."
+                if is_unreadable:
+                    problem += (
+                        " It can't tell whether this request asks for any, "
+                        "because the request isn't JSON it can read."
+                    )
                 if not self._only_records:
                     return self._refuse_request(problem)
                 self._warn(f"[veto intercept] {problem}")
@@ -707,17 +554,22 @@ class ProxyServer:
                 if not is_intercept_target or encoding != "identity":
                     return await self._proxy_passthrough(request, upstream)
 
-                is_stream = (
-                    parsed_body is not None and parsed_body.get("stream") is True
-                ) or "text/event-stream" in upstream.headers.get("Content-Type", "")
-                if fmt == "anthropic":
-                    if is_stream:
-                        return await self._intercept_anthropic_sse_stream(request, upstream)
-                    return await self._intercept_anthropic_non_stream_response(upstream)
+                if fmt == "anthropic" and request.path.rstrip("/").endswith("/results"):
+                    return await self._intercept_anthropic_batch_results(request, upstream)
 
-                if is_stream:
-                    return await self._intercept_openai_sse_stream(request, upstream)
-                return await self._intercept_openai_non_stream_response(upstream)
+                # How an answer starts tells more than its label and the request do: some providers
+                # answer a stream request with plain JSON, and some label a stream as JSON.
+                start = await _read_start(upstream.content)
+                is_json = _skip_blanks(start)[:1] in (b"{", b"[")
+                is_stream = not is_json and (
+                    (parsed_body is not None and parsed_body.get("stream") is True)
+                    or "text/event-stream" in upstream.headers.get("Content-Type", "")
+                )
+                if not is_stream:
+                    return await self._intercept_non_stream_response(upstream, start, fmt)
+                if fmt == "anthropic":
+                    return await self._intercept_anthropic_sse_stream(request, upstream, start)
+                return await self._intercept_openai_sse_stream(request, upstream, start)
         except ClientConnectionError as exc:
             self._error(f"[veto intercept] Upstream connection error: {exc}")
             return web.Response(status=502, text="Bad Gateway", content_type="text/plain")
@@ -726,6 +578,66 @@ class ProxyServer:
             return web.Response(status=500, text="Internal proxy error", content_type="text/plain")
         finally:
             self._track_request_finish()
+
+
+def _skip_blanks(start: bytes) -> bytes:
+    return start.removeprefix(codecs.BOM_UTF8).lstrip()
+
+
+async def _read_start(content: aiohttp.StreamReader) -> bytes:
+    """Read an answer up to the first piece that has more than blanks and a byte order mark."""
+    start = await content.readany()
+    while not content.at_eof() and (codecs.BOM_UTF8.startswith(start) or not _skip_blanks(start)):
+        start += await content.readany()
+    return start
+
+
+class _HeldStream:
+    """Holds back the part of a stream that has tool calls until Veto has checked them."""
+
+    def __init__(
+        self,
+        proxy: ProxyServer,
+        response: web.StreamResponse,
+        describe_block: Callable[[str], str],
+    ) -> None:
+        self.mode: Literal["passthrough", "buffer", "blocked"] = "passthrough"
+        self._proxy = proxy
+        self._response = response
+        self._describe_block = describe_block
+        self._held: list[str] = []
+        self._held_bytes = 0
+
+    async def send(self, text: str) -> None:
+        await self._response.write(text.encode("utf-8"))
+
+    async def hold(self, text: str) -> bool:
+        """Keep text back, or return False when that goes over the limit and blocks the stream."""
+        self.mode = "buffer"
+        self._held.append(text)
+        self._held_bytes += len(text.encode("utf-8"))
+        if self._held_bytes <= self._proxy.config.max_buffer_bytes:
+            return True
+        self._proxy._warn("[veto intercept] Buffer limit exceeded — blocking stream")
+        await self._block(self._proxy._describe_over_limit())
+        return False
+
+    async def settle(self, calls: list[ToolCall]) -> None:
+        """Check the calls that are held back, then let them through or block them."""
+        refusal = await self._proxy._find_refusal(calls)
+        if refusal is not None:
+            await self._block(refusal)
+            return
+        for text in self._held:
+            await self.send(text)
+        self._held = []
+        self._held_bytes = 0
+        self.mode = "passthrough"
+
+    async def _block(self, reason: str) -> None:
+        self._held = []
+        self.mode = "blocked"
+        await self.send(self._describe_block(reason))
 
 
 async def start_proxy_server(config: ProxyConfig) -> ProxyServer:

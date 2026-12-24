@@ -82,6 +82,17 @@ async def test_lets_them_run_in_modes_that_only_record(mode: str) -> None:
     call = ToolCall(id="call_1", name="transfer_funds", arguments='{"amount":12000}')  # type: ignore[arg-type]
     assert (await create(mode).validate_tool_call(call)).allowed
 
+    result = await create(mode).guard("another_tool", '{"amount":12000}')  # type: ignore[arg-type]
+    assert result.decision == "allow"
+    assert result.shadow_decision == ("deny" if mode == "shadow" else None)
+    assert "its arguments are text instead of a dict" in (result.reason or "")
+
+
+@pytest.mark.parametrize("mode", ["log", "shadow"])
+async def test_guard_still_denies_what_a_rule_cannot_be_applied_to(mode: str) -> None:
+    result = await create(mode).guard("transfer_funds", '{"amount":12000}')  # type: ignore[arg-type]
+    assert result.decision == "deny"
+
 
 async def test_a_validator_that_runs_first_cannot_let_one_through() -> None:
     seen: list[Any] = []

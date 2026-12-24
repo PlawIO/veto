@@ -11,12 +11,13 @@ from enum import Enum
 from typing import Any
 
 
-def to_plain(value: Any) -> Any:
+def to_plain(value: Any, by_alias: bool = False) -> Any:
     """Return ``value`` as the text, numbers, lists and dicts it stands for.
 
     Frameworks hand a tool the types its signature asks for, such as ``Decimal``,
     an enum, a URL object or a Pydantic model. A rule on ``arguments.amount`` only
     matches a number, so without this it would miss ``Decimal("12000")``.
+    ``by_alias`` names the fields of a Pydantic model as in its JSON schema.
     """
     if isinstance(value, Enum):
         return to_plain(value.value)
@@ -24,11 +25,11 @@ def to_plain(value: Any) -> Any:
         return value
     if isinstance(value, Mapping):
         return {
-            key if isinstance(key, str) else str(to_plain(key)): to_plain(item)
+            key if isinstance(key, str) else str(to_plain(key)): to_plain(item, by_alias)
             for key, item in value.items()
         }
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [to_plain(item) for item in value]
+        return [to_plain(item, by_alias) for item in value]
     if isinstance(value, numbers.Integral):
         return int(value)
     if isinstance(value, (Decimal, numbers.Real)):
@@ -37,8 +38,8 @@ def to_plain(value: Any) -> Any:
     if isinstance(value, (date, time)):
         return value.isoformat()
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {item.name: to_plain(getattr(value, item.name)) for item in dataclasses.fields(value)}
+        return {item.name: to_plain(getattr(value, item.name), by_alias) for item in dataclasses.fields(value)}
     model_dump = getattr(type(value), "model_dump", None)
     if callable(model_dump):
-        return to_plain(model_dump(value))
+        return to_plain(model_dump(value, by_alias=True) if by_alias else model_dump(value))
     return str(value)

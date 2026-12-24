@@ -6,12 +6,12 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any, Literal, Optional, Protocol, TypeVar, Union, cast, overload, runtime_checkable
+from typing import Any, Literal, Optional, Protocol, TypeVar, cast, overload, runtime_checkable
 
-from veto.core.tool_functions import get_tool_name
-from veto.core.veto import EMPTY_API_KEY_PROBLEM, Veto, VetoOptions
-from veto.rules.policy_packs import load_policy_pack
-from veto.rules.rule_files import parse_rule_yaml
+from veto.core.tool_functions import get_tool_name, is_tool_set
+from veto.core.veto import EMPTY_API_KEY_PROBLEM, Veto, VetoOptions, suggest_name
+from veto.rules.policy_packs import get_built_in_policy_pack_names, load_policy_pack
+from veto.rules.rule_files import describe_unapplied_budget, parse_rule_yaml
 from veto.types.config import LogLevel, StreamLogMode
 
 ProtectMode = Literal["strict", "log", "shadow"]
@@ -149,8 +149,30 @@ ProtectInitSource = Literal[
 ]
 
 
-_default_instance: Optional[tuple[Veto, ProtectInitSource, Path]] = None
-_instance_cache: dict[str, Veto] = {}
+_OPTIONS = (
+    "rules",
+    "pack",
+    "config_dir",
+    "api_key",
+    "endpoint",
+    "validators",
+    "mode",
+    "log_level",
+    "stream",
+    "stream_mode",
+    "session_id",
+    "agent_id",
+    "user_id",
+    "role",
+    "on_approval_required",
+    "receipt_store",
+    "safe_fallback",
+    "budget",
+    "costs",
+)
+
+#: Each instance with the validators it got, which have to stay alive because their ids are part of the key.
+_instance_cache: dict[str, tuple[Veto, Optional[list[Any]]]] = {}
 
 
 def _to_serializable(value: Any) -> Any:
@@ -177,18 +199,23 @@ def _stable_serialize(value: Any) -> str:
     )
 
 
-def _to_tools_list(tools: Union[T, list[T]]) -> list[T]:
+def _to_tools_list(tools: Any) -> list[Any]:
     if isinstance(tools, (list, tuple)):
         return list(tools)
+    if is_tool_set(tools):
+        return [tool for tool in tools.values() if tool is not None]
     return [tools]
 
 
-def _collect_heuristic_packs(tools: list[T]) -> list[str]:
+def _list_tool_names(tools: Any) -> list[str]:
+    names = [get_tool_name(tool) or "" for tool in _to_tools_list(tools)]
+    return [*names, *map(str, tools)] if is_tool_set(tools) else names
+
+
+def _collect_heuristic_packs(tool_names: list[str]) -> list[str]:
     packs: set[str] = set()
 
-    for tool in tools:
-        name = (get_tool_name(tool) or "").lower()
-
+    for name in map(str.lower, tool_names):
         for heuristic in TOOL_PACK_HEURISTICS:
             patterns = heuristic["patterns"]
             if any(pattern in name for pattern in patterns):
@@ -219,7 +246,7 @@ def _load_inline_rules_from_packs(
 
 
 def _build_init_decision(
-    tools: list[T],
+    tool_names: list[str],
     options: dict[str, Any],
 ) -> tuple[ProtectInitSource, list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     rules = options.get("rules")
@@ -244,7 +271,7 @@ def _build_init_decision(
     if _has_local_policy_project():
         return "local", [], [], []
 
-    heuristic_packs = _collect_heuristic_packs(tools)
+    heuristic_packs = _collect_heuristic_packs(tool_names)
     if heuristic_packs:
         rules_from_pack, output_rules_from_pack, normalized_packs = _load_inline_rules_from_packs(heuristic_packs)
         return "heuristic", rules_from_pack, output_rules_from_pack, normalized_packs
@@ -253,12 +280,34 @@ def _build_init_decision(
     return "safe_defaults", rules_from_pack, output_rules_from_pack, normalized_packs
 
 
+def _shorten_pack_name(name: str) -> str:
+    return name[len("@veto/") :] if name.startswith("@veto/") else name
+
+
+def _find_option_problems(options: dict[str, Any]) -> list[str]:
+    problems = [
+        f'protect() doesn\'t know the option "{name}". {suggest_name(name, _OPTIONS)}'
+        for name in options
+        if name not in _OPTIONS
+    ]
+    pack = options.get("pack")
+    if pack is not None and not isinstance(pack, str):
+        first = pack[0] if isinstance(pack, (list, tuple)) and pack else pack
+        short_names = [_shorten_pack_name(name) for name in get_built_in_policy_pack_names()]
+        problems.append(
+            f"The pack option takes the name of one pack. It's {pack!r}. "
+            f"{suggest_name(_shorten_pack_name(str(first)), short_names)}"
+        )
+    return problems
+
+
 def _resolve_protect_mode(options: dict[str, Any], source: ProtectInitSource) -> Optional[ProtectMode]:
     raw_mode = options.get("mode")
     if raw_mode in ("strict", "log", "shadow"):
         return cast(ProtectMode, raw_mode)
 
-    if source == "safe_defaults":
+    # These rules only warn. An option that wasn't understood may have held the real ones.
+    if source == "safe_defaults" and not options.get("validators") and not _find_option_problems(options):
         return "log"
 
     return None
@@ -316,9 +365,13 @@ def _create_cache_key(
     output_rules: list[dict[str, Any]],
     packs: list[str],
 ) -> str:
+    reads_config = source in ("endpoint", "api_key", "config_dir", "local")
     payload = {
         "source": source,
-        "config_dir": options.get("config_dir"),
+        "config_dir": str(Path(options.get("config_dir") or "./veto").resolve()) if reads_config else None,
+        "validators": [id(validator) for validator in options.get("validators") or ()],
+        "problems": _find_option_problems(options),
+        "environment": {name: value for name, value in os.environ.items() if name.startswith("VETO_")},
         "pack": options.get("pack"),
         "api_key": options.get("api_key"),
         "endpoint": options.get("endpoint"),
@@ -384,10 +437,10 @@ def _emit_auto_applied_pack_message(
 
 
 async def _initialize_veto(
-    tools: list[T],
+    tool_names: list[str],
     options: dict[str, Any],
 ) -> tuple[Veto, ProtectInitSource, list[dict[str, Any]], list[str], bool]:
-    source, inline_rules, inline_output_rules, packs = _build_init_decision(tools, options)
+    source, inline_rules, inline_output_rules, packs = _build_init_decision(tool_names, options)
     cache_key = _create_cache_key(
         options,
         source,
@@ -398,7 +451,7 @@ async def _initialize_veto(
 
     cached = _instance_cache.get(cache_key)
     if cached is not None:
-        return cached, source, inline_rules, packs, True
+        return cached[0], source, inline_rules, packs, True
 
     try:
         if source == "empty_api_key":
@@ -412,6 +465,7 @@ async def _initialize_veto(
                     agent_id=options.get("agent_id"),
                     user_id=options.get("user_id"),
                     role=options.get("role"),
+                    validators=options.get("validators"),
                     receipt_store=options.get("receipt_store"),
                 ),
             )
@@ -426,6 +480,7 @@ async def _initialize_veto(
                 agent_id=options.get("agent_id"),
                 user_id=options.get("user_id"),
                 role=options.get("role"),
+                validators=options.get("validators"),
                 api_key=options.get("api_key"),
                 endpoint=options.get("endpoint"),
                 on_approval_required=options.get("on_approval_required"),
@@ -442,6 +497,7 @@ async def _initialize_veto(
                     agent_id=options.get("agent_id"),
                     user_id=options.get("user_id"),
                     role=options.get("role"),
+                    validators=options.get("validators"),
                     api_key=options.get("api_key"),
                     base_url=options.get("endpoint"),
                     on_approval_required=options.get("on_approval_required"),
@@ -469,7 +525,13 @@ async def _initialize_veto(
         else:
             raise
 
-    _instance_cache[cache_key] = instance
+    for problem in _find_option_problems(options):
+        instance._refuse_setting(problem)
+    unapplied_budget = describe_unapplied_budget(options, "protect()")
+    if unapplied_budget is not None:
+        instance._logger.warn(unapplied_budget)
+
+    _instance_cache[cache_key] = (instance, options.get("validators"))
     return instance, source, inline_rules, packs, False
 
 
@@ -486,23 +548,22 @@ async def protect(tools: T, **kwargs: Any) -> T:
 async def protect(tools: Any, **kwargs: Any) -> Any:
     """Wrap tools with Veto in one call.
 
-    Supported kwargs mirror TypeScript ProtectOptions. `budget` and `costs`
-    are accepted for API parity and are currently no-op in Python.
+    Takes a list of tools, one tool, or a dict of tools under the names your app
+    calls them by, and returns them in the same shape.
+
+    Supported kwargs mirror TypeScript ProtectOptions, plus `validators`. Strict
+    mode raises `TypeError` for one that Veto doesn't know. The Python SDK doesn't
+    apply `budget` and `costs`, and says so in the startup log.
     """
 
-    global _default_instance
-
-    if not kwargs and _default_instance is not None:
-        default_instance, default_source, default_cwd = _default_instance
-        if default_source == "local" and default_cwd == Path.cwd():
-            if isinstance(tools, (list, tuple)):
-                return default_instance.wrap(list(tools))
-            return default_instance.wrap_tool(tools)
-
     normalized_options = dict(kwargs)
+    if normalized_options.get("validators") is not None:
+        normalized_options["validators"] = list(normalized_options["validators"])
 
     tool_list = _to_tools_list(tools)
-    instance, source, inline_rules, packs, from_cache = await _initialize_veto(tool_list, normalized_options)
+    instance, source, inline_rules, packs, from_cache = await _initialize_veto(
+        _list_tool_names(tools), normalized_options
+    )
 
     if not from_cache:
         _emit_auto_applied_pack_message(
@@ -513,18 +574,15 @@ async def protect(tools: Any, **kwargs: Any) -> Any:
             log_level=_resolve_protect_log_level(normalized_options),
         )
 
-    if not kwargs:
-        _default_instance = (instance, source, Path.cwd())
-
     if isinstance(tools, (list, tuple)):
         return instance.wrap(tool_list)
+    if is_tool_set(tools):
+        return instance.wrap(tools)
 
     return instance.wrap_tool(tools)
 
 
 def _reset_protect_cache_for_tests() -> None:
-    global _default_instance
-    _default_instance = None
     _instance_cache.clear()
 
 

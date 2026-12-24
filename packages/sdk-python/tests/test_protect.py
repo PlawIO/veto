@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import importlib
+import json
 from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from veto import ToolCallDeniedError, protect
+from veto import ToolCallDeniedError, Veto, protect
+from veto.types.config import NamedValidator, ValidationContext, ValidationResult
 
 protect_module = importlib.import_module("veto.core.protect")
 
@@ -205,6 +208,15 @@ async def test_protect_heuristics_detect_financial_pack(isolated_cwd):
         await wrapped[0].handler({"amount": 15000, "currency": "USD"})
 
 
+async def test_protect_picks_packs_by_the_names_in_a_dict(isolated_cwd):
+    _ = isolated_cwd
+
+    safe = await protect({"transfer_funds": lambda amount: "sent"}, log_level="silent")
+
+    with pytest.raises(ToolCallDeniedError):
+        safe["transfer_funds"](amount=15000)
+
+
 async def test_protect_heuristics_detect_browser_pack(isolated_cwd):
     _ = isolated_cwd
     tool = MockTool("navigate")
@@ -328,3 +340,166 @@ async def test_protect_accepts_budget_and_costs_kwargs(isolated_cwd):
     )
 
     assert await wrapped[0].handler({}) == "ok"
+
+
+BLOCK_SEND = {"id": "stop-send", "name": "Stop send", "action": "block", "tools": ["send"]}
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"mode": "strict"},
+        {"config_dir": "./veto"},
+        {"config_dir": Path("veto")},
+        {"config_dir": "veto/../veto"},
+        {"api_key": "k"},
+        {"endpoint": "http://127.0.0.1:1"},
+    ],
+    ids=str,
+)
+async def test_protect_uses_the_rules_of_the_folder_it_is_called_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, Any]
+) -> None:
+    for name, rules in (("open", []), ("closed", [BLOCK_SEND])):
+        (tmp_path / name / "veto" / "rules").mkdir(parents=True)
+        (tmp_path / name / "veto" / "veto.config.yaml").write_text("validation: {mode: local}\n")
+        (tmp_path / name / "veto" / "rules" / "send.yaml").write_text(json.dumps({"version": "1.0", "rules": rules}))
+
+    async def runs_in(name: str) -> bool:
+        monkeypatch.chdir(tmp_path / name)
+        tool = MockTool("send")
+        [checked] = await protect([tool], log_level="silent", **options)
+        try:
+            await checked.handler({})
+        except ToolCallDeniedError:
+            pass
+        return tool.calls == 1
+
+    assert [await runs_in(name) for name in ("open", "closed", "open")] == [True, False, True]
+
+
+@pytest.mark.parametrize("in_project", [True, False])
+async def test_protect_follows_the_environment(
+    isolated_cwd: Path, monkeypatch: pytest.MonkeyPatch, in_project: bool
+) -> None:
+    rule = {**BLOCK_SEND, "agents": ["intern"]}
+    (isolated_cwd / "veto" / "rules").mkdir(parents=True)
+    (isolated_cwd / "veto" / "veto.config.yaml").write_text("validation: {mode: local}\n")
+    (isolated_cwd / "veto" / "rules" / "send.yaml").write_text(json.dumps({"version": "1.0", "rules": [rule]}))
+    options: dict[str, Any] = {} if in_project else {"rules": [rule], "log_level": "silent"}
+
+    async def runs(**environment: str) -> bool:
+        for name, value in environment.items():
+            monkeypatch.setenv(name, value)
+        tool = MockTool("send")
+        [checked] = await protect([tool], **options)
+        try:
+            await checked.handler({})
+        except ToolCallDeniedError:
+            pass
+        return tool.calls == 1
+
+    assert await runs(VETO_AGENT_ID="intern", VETO_MODE="log")
+    assert not await runs(VETO_MODE="strict")
+    assert await runs(VETO_AGENT_ID="manager")
+
+
+UNKNOWN_OPTIONS: dict[str, tuple[dict[str, Any], str]] = {
+    "misspelled": ({"rule": [BLOCK_SEND]}, 'doesn\'t know the option "rule". Did you mean "rules"?'),
+    "TypeScript name": ({"configDir": "./veto"}, 'doesn\'t know the option "configDir". Did you mean "config_dir"?'),
+    "next to rules": ({"rules": [], "output_rules": [{}]}, 'doesn\'t know the option "output_rules"'),
+    "nothing like it": ({"zzz": 1}, "Use rules, pack, config_dir"),
+    "pack in a list": ({"pack": ["@veto/financal"]}, 'It\'s [\'@veto/financal\']. Did you mean "financial"?'),
+    "unknown pack in a list": ({"pack": ["@veto/zzz"]}, "Use safe-defaults, coding-agent"),
+}
+
+
+@pytest.mark.parametrize("case", UNKNOWN_OPTIONS)
+async def test_protect_refuses_an_option_it_does_not_know(isolated_cwd: Path, case: str) -> None:
+    options, says = UNKNOWN_OPTIONS[case]
+    await protect([MockTool("send")], rules=[], log_level="silent")
+    for _ in range(2):
+        with pytest.raises(TypeError) as refused:
+            await protect([MockTool("send")], log_level="silent", **options)
+        assert says in str(refused.value)
+
+
+@pytest.mark.parametrize("chosen_in", ["option", "environment"])
+@pytest.mark.parametrize("mode", ["log", "shadow"])
+@pytest.mark.parametrize("case", UNKNOWN_OPTIONS)
+async def test_protect_only_warns_about_it_in_the_modes_that_never_stop_a_tool(
+    isolated_cwd: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+    mode: str,
+    chosen_in: str,
+) -> None:
+    options, says = UNKNOWN_OPTIONS[case]
+    if chosen_in == "option":
+        options = {**options, "mode": mode}
+    else:
+        monkeypatch.setenv("VETO_MODE", mode)
+
+    [checked] = await protect([MockTool("send")], log_level="warn", **options)
+
+    assert await checked.handler({}) == "ok"
+    assert "".join(capsys.readouterr()).count(says) == 1
+
+
+def _answer(decision: str) -> Any:
+    def validate(context: ValidationContext) -> ValidationResult:
+        return ValidationResult(decision=decision, reason="the validator said so")  # type: ignore[arg-type]
+
+    return validate
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"rules": []}, {}, {"pack": "coding-agent"}, {"config_dir": "./veto"}, {"mode": "strict"}],
+    ids=str,
+)
+@pytest.mark.parametrize("named", [True, False])
+async def test_protect_runs_the_validators_it_gets(isolated_cwd: Path, options: dict[str, Any], named: bool) -> None:
+    if "config_dir" in options:
+        (isolated_cwd / "veto" / "rules").mkdir(parents=True)
+        (isolated_cwd / "veto" / "veto.config.yaml").write_text("validation: {mode: local}\n")
+        (isolated_cwd / "veto" / "rules" / "none.yaml").write_text('version: "1.0"\nrules: []\n')
+
+    async def run(decision: str) -> str:
+        validate = _answer(decision)
+        validators = [NamedValidator(name="mine", validate=validate)] if named else [validate]
+        [checked] = await protect([MockTool("send")], log_level="silent", validators=iter(validators), **options)
+        return await checked.handler({})
+
+    assert await run("allow") == "ok"
+    with pytest.raises(ToolCallDeniedError, match="the validator said so"):
+        await run("deny")
+    assert await run("allow") == "ok"
+
+
+@pytest.mark.parametrize(
+    ("bundle", "says"),
+    [
+        ({"rule": [BLOCK_SEND], "output_rules": []}, 'doesn\'t know "rule" in a bundle. Did you mean "rules"?'),
+        ({"rule": []}, 'doesn\'t know "rule" in a bundle'),
+        ({"outputRules": [], "rules": []}, 'Did you mean "output_rules"?'),
+        ({"extends": "@veto/financial", "rules": []}, 'doesn\'t know "extends" in a bundle. Use rules, output_rules'),
+    ],
+)
+async def test_local_refuses_a_bundle_key_it_does_not_know(
+    capsys: pytest.CaptureFixture[str], bundle: dict[str, Any], says: str
+) -> None:
+    with pytest.raises(TypeError) as refused:
+        Veto.local(bundle=bundle, log_level="silent")
+    assert says in str(refused.value)
+
+    for mode in ("log", "shadow"):
+        Veto.local(bundle=bundle, mode=mode, log_level="warn")  # type: ignore[arg-type]
+        assert says in "".join(capsys.readouterr())
+
+
+async def test_local_reads_a_bundle_with_the_fields_of_a_rule_file() -> None:
+    bundle = {"version": "1.0", "name": "mine", "description": "No emails", "rules": [BLOCK_SEND], "economic": {}}
+    assert (await Veto.local(bundle=bundle, log_level="silent").guard("send", {})).decision == "deny"

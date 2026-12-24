@@ -14,6 +14,7 @@ import yaml
 from veto import ToolCallDeniedError, Veto, VetoOptions, protect
 from veto.cli import main
 from veto.core.protect import _reset_protect_cache_for_tests
+from veto.integrations.pydanticai import wrap_pydanticai_tool
 from veto.rules.policy_packs import get_built_in_policy_pack_names
 from veto.types.config import NamedValidator, ValidationResult
 
@@ -174,7 +175,7 @@ UNUSABLE_FILES: dict[str, tuple[str, list[str]]] = {
     ),
     "a pattern Veto rejects as unsafe": (with_condition("matches", "'(a+)+$'"), [RULE_ID, "(a+)+$"]),
     "a pattern with a syntax error": (with_condition("matches", "'(aaa'"), [RULE_ID, "(aaa"]),
-    "a limit in quotes": (with_condition("greater_than", '"1000"', "arguments.amount"), [RULE_ID, "number", '"1000"']),
+    "a limit with a comma": (with_condition("greater_than", '"1,000"', "arguments.amount"), [RULE_ID, "number", '"1,000"']),
     "a star in place of a tool name": (
         VALID.replace("tools: [transfer_funds]", 'tools: ["*"]'),
         [RULE_ID, '"tools[0]" is "*"', "leave tools out"],
@@ -285,9 +286,12 @@ class TestRulesThatFailToLoad:
         assert await veto.wrap([tool])[0].handler(LARGE_TRANSFER) == "sent"
 
         (record,) = yaml.safe_load(veto.export_decisions("json"))
+        result = await veto.guard("a_tool_no_rule_mentions", LARGE_TRANSFER)
+        assert result.decision == "allow"
+        assert result.shadow_decision == ("deny" if mode == "shadow" else None)
         for phrase in says:
             assert phrase in record["reason"]
-        assert (await veto.guard("transfer_funds", LARGE_TRANSFER)).decision == "deny"
+            assert phrase in (result.reason or "")
 
     @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
     async def test_names_a_file_it_has_no_permission_to_read(self, project: Project) -> None:
@@ -329,6 +333,60 @@ class TestRulesThatFailToLoad:
         await assert_refuses(await init(validators=[ask]), [FILE])
 
 
+@pytest.mark.parametrize("mode", ["log", "shadow"])
+class TestARuleThatWorksNextToOneThatDoesNot:
+    PATTERN_IN_TOOLS = OTHER_TOOL.replace('version: "1.0"\nrules:\n', "").replace("delete_file", '"delete_*"')
+
+    @pytest.mark.parametrize("place", ["in two files", "in one file", "from code"])
+    async def test_guard_still_goes_by_the_rule_that_works(self, place: str, mode: str, project: Project) -> None:
+        if place == "from code":
+            rules = [rule_in_code({}), {**rule_in_code({"action": "deny"}), "id": "refunds", "tools": ["refund"]}]
+            veto = Veto.from_rules(rules=rules, mode=mode, log_level="silent")  # type: ignore[arg-type]
+        else:
+            project.config(local_config(mode))
+            if place == "in one file":
+                project.rules(transfers=VALID + self.PATTERN_IN_TOOLS)
+            else:
+                project.rules(transfers=VALID, deletes="rules: []\n")
+            veto = await init()
+
+        large = await veto.guard("transfer_funds", LARGE_TRANSFER)
+        assert (large.decision, large.rule_id) == ("deny", RULE_ID)
+        small = await veto.guard("transfer_funds", SMALL_TRANSFER)
+        assert small.decision == "allow"
+        assert "Veto couldn't load its rules" in (small.reason or "")
+
+    @pytest.mark.parametrize("place", ["in one file", "from code"])
+    async def test_outputs_are_still_redacted_and_blocked(self, place: str, mode: str, project: Project) -> None:
+        def output_rule(name: str, action: str, operator: str, value: str) -> dict[str, Any]:
+            conditions = [{"field": "output", "operator": operator, "value": value}]
+            return {"id": name, "name": name, "action": action, "tools": ["read_file"], "output_conditions": conditions}
+
+        output_rules = [
+            output_rule("hide-keys", "redact", "matches", "KEY-[0-9]+"),
+            output_rule("block-secrets", "block", "contains", "SECRET"),
+            output_rule("unsafe", "redact", "matches", "(a+)+$"),
+        ]
+        if place == "from code":
+            veto = Veto.from_rules(rules=[], output_rules=output_rules, mode=mode, log_level="silent")  # type: ignore[arg-type]
+        else:
+            project.config(local_config(mode))
+            project.rules(outputs=yaml.safe_dump({"version": "1.0", "rules": [], "output_rules": output_rules}))
+            veto = await init()
+
+        assert veto.rules_load_error is not None
+        assert veto.validate_output("read_file", "my KEY-42").output == "my [REDACTED]"
+        assert veto.validate_output("read_file", "a SECRET").decision == "block"
+
+    async def test_the_ready_made_helpers_let_calls_run(self, mode: str, project: Project) -> None:
+        async def transfer_funds(amount: int, memo: str) -> str:
+            return f"sent {amount}"
+
+        project.config(local_config(mode))
+
+        assert await wrap_pydanticai_tool(await init(), "transfer_funds", transfer_funds)(**LARGE_TRANSFER) == "sent 12000"
+
+
 class TestRulesThatLoad:
     @pytest.mark.parametrize(
         "content",
@@ -337,8 +395,9 @@ class TestRulesThatLoad:
             VALID.replace('version: "1.0"\nrules:\n', ""),
             VALID.replace("value: 1000", "value: 1_000"),
             VALID.replace("value: 1000", "value: 1e3"),
+            VALID.replace("value: 1000", 'value: "1000"'),
         ],
-        ids=["a full file", "a bare list", "1_000", "1e3"],
+        ids=["a full file", "a bare list", "1_000", "1e3", "a limit in quotes"],
     )
     async def test_enforces_the_limit(self, content: str, project: Project) -> None:
         project.config(local_config())
@@ -430,7 +489,7 @@ UNUSABLE_IN_CODE: dict[str, tuple[Any, list[str]]] = {
     "an action Veto does not know": ({"action": "deny"}, ['"action"', '"deny"']),
     "an action without a value": ({"action": None}, ['"action"', "missing"]),
     "an operator Veto does not know": ({"operator": "gt"}, ['"gt"', "greater_than"]),
-    "a limit in quotes": ({"value": "1000"}, ["number", '"1000"']),
+    "a limit with a comma": ({"value": "1,000"}, ["number", '"1,000"']),
     "a misspelled operator field": ({"op": "greater_than", "operator": ...}, ['operator" is missing']),
     "text where in needs a list": ({"operator": "in", "value": "US"}, ["list"]),
     "an unsafe pattern": ({"operator": "matches", "value": "(a+)+$"}, ["(a+)+$"]),
@@ -481,10 +540,11 @@ class TestRulesFromCode:
             {},
             {"action": ...},
             {"value": Decimal("1000")},
+            {"value": "1000"},
             {"tools": ("transfer_funds",)},
             {"tools": {"transfer_funds"}},
         ],
-        ids=["as written", "no action means block", "a Decimal", "a tuple", "a set"],
+        ids=["as written", "no action means block", "a Decimal", "a limit in quotes", "a tuple", "a set"],
     )
     async def test_enforces_rules_written_in_python(self, changes: dict[str, Any], project: Project) -> None:
         rules = [rule_in_code(changes)]
@@ -513,7 +573,7 @@ class TestRulesFromCode:
 
 
 class TestNothingSetUp:
-    @pytest.mark.parametrize("options", [{}, {"bundle": {}}, {"bundle": {"rule": []}}], ids=str)
+    @pytest.mark.parametrize("options", [{}, {"bundle": {}}], ids=str)
     async def test_local_without_rules_refuses(self, options: dict[str, Any], project: Project) -> None:
         await assert_refuses(Veto.local(log_level="silent", **options), ['"rules" is missing', "empty list"])
 
@@ -591,7 +651,7 @@ class TestNothingSetUp:
 def test_validate_policy_agrees_with_the_loader(
     project: Project, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    project.rules(transfers=with_condition("greater_than", '"1000"', "arguments.amount"))
+    project.rules(transfers=with_condition("greater_than", '"1,000"', "arguments.amount"))
     assert main(["validate-policy", FILE, "--json"]) == 1
     assert RULE_ID in capsys.readouterr().out
 

@@ -295,8 +295,6 @@ def _cmd_init(args: argparse.Namespace) -> int:
             else:
                 config["mode"] = "strict"
                 config["validation"] = {"mode": args.mode}
-            if args.pack:
-                config["packs"] = [args.pack]
             if _write_yaml(config_path, config, force=args.force):
                 created.append(str(config_path.relative_to(workspace)))
             rules = dict(DEFAULT_RULES)

@@ -12,7 +12,7 @@ from pydantic import BaseModel, create_model
 
 from veto import Veto
 from veto.integrations.browser_use import integration, wrap_browser_use
-from veto.types.config import NamedValidator, ValidationResult
+from veto.types.config import NamedValidator, ValidationContext, ValidationResult
 
 RULES = [
     {
@@ -129,6 +129,48 @@ async def test_runs_the_action_with_the_arguments_a_validator_changed() -> None:
     await tools.act(action(transfer_funds={"amount": 10}), browser_session=None)
 
     assert tools.ran == [("transfer_funds", {"amount": 5})]
+
+
+class TransferParams(BaseModel):
+    to: str
+    amount: int = 12000
+    note: Optional[str] = None
+
+
+class TransferAction(BaseModel):
+    transfer_funds: Optional[TransferParams] = None
+
+
+async def test_rules_see_a_default_the_model_left_out() -> None:
+    tools = await wrap()
+
+    result = await tools.act(TransferAction(transfer_funds={"to": "EXT-1"}), browser_session=None)
+
+    assert "Limit transfers" in result.error
+    assert tools.ran == []
+
+
+async def test_a_validator_sees_the_defaults_and_can_change_them() -> None:
+    seen = []
+
+    def lower(context: ValidationContext) -> ValidationResult:
+        seen.append(context.arguments)
+        return ValidationResult(decision="modify", modified_arguments={**context.arguments, "amount": 5})
+
+    tools = await wrap(validators=[NamedValidator(name="lower", priority=10, validate=lower)])
+
+    await tools.act(TransferAction(transfer_funds={"to": "EXT-1"}), browser_session=None)
+
+    assert seen[0] == {"to": "EXT-1", "amount": 12000}
+    assert tools.ran == [("transfer_funds", {"to": "EXT-1", "amount": 5})]
+
+
+async def test_an_allowed_action_only_gets_what_the_model_wrote() -> None:
+    tools = await wrap()
+
+    await tools.act(TransferAction(transfer_funds={"to": "EXT-1", "amount": 10}), browser_session=None)
+
+    assert tools.ran == [("transfer_funds", {"to": "EXT-1", "amount": 10})]
 
 
 @pytest.mark.parametrize(

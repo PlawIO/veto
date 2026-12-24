@@ -28,6 +28,9 @@ import logging
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, Callable, Optional
 
+from veto.core.interceptor import InterceptionResult
+from veto.core.langchain_arguments import LangChainArguments
+from veto.core.passed_arguments import copy_data, describe_change
 from veto.integrations.langchain.middleware import create_denial_message
 from veto.types.tool import ToolCall
 from veto.utils.id import generate_tool_call_id
@@ -68,22 +71,29 @@ def create_veto_tool_node(
     async def validated_tool_node(state: Any) -> Any:
         tool_calls, with_calls = _find_calls(state, messages_key)
 
-        # Validate ALL tool calls before running any.
-        approved: list[Any] = []
         denials: list[Any] = []
+
+        async def deny(tc: Any, call_id: str, reason: str) -> None:
+            logger.info("BLOCKED %s: %s", tc["name"], reason)
+            denials.append(create_denial_message(call_id, tc["name"], reason))
+            if on_deny is not None:
+                ret = on_deny(tc["name"], tc["args"], reason)
+                if inspect.isawaitable(ret):
+                    await ret
+
+        # Validate ALL tool calls before running any.
+        allowed: list[tuple[Any, str, InterceptionResult]] = []
         for tc in tool_calls:
             name, args = tc["name"], tc["args"]
             call_id = tc.get("id") or generate_tool_call_id()
-            validation = await veto.validate_tool_call(ToolCall(id=call_id, name=name, arguments=args))
+            arguments = LangChainArguments(getattr(tool_node, "tools_by_name", {}).get(name))
+            passed = arguments.watch(args)
+            validation = await veto.validate_tool_call(
+                ToolCall(id=call_id, name=name, arguments=passed.shown), passed
+            )
 
             if not validation.allowed:
-                reason = validation.validation_result.reason or "Policy violation"
-                logger.info("BLOCKED %s: %s", name, reason)
-                denials.append(create_denial_message(call_id, name, reason))
-                if on_deny is not None:
-                    ret = on_deny(name, args, reason)
-                    if inspect.isawaitable(ret):
-                        await ret
+                await deny(tc, call_id, validation.validation_result.reason or "Policy violation")
                 continue
 
             logger.info("ALLOWED %s", name)
@@ -91,16 +101,22 @@ def create_veto_tool_node(
                 ret = on_allow(name, args)
                 if inspect.isawaitable(ret):
                     await ret
-            changed = validation.final_arguments != validation.original_call.arguments
-            approved.append({**tc, "args": validation.final_arguments} if changed else tc)
+            if validation.final_arguments != passed.shown:
+                tc = {**tc, "args": arguments.restore(args, passed.shown, validation.final_arguments)}
+            allowed.append((tc, call_id, validation))
 
-        if approved == tool_calls:
-            return await tool_node.ainvoke(state)
+        # While one call waited for an approval, the arguments of another may have changed.
+        while late := [item for item in allowed if not item[2].aggregated_result.is_current()]:
+            allowed = [item for item in allowed if all(item is not other for other in late)]
+            for tc, call_id, _ in late:
+                await deny(tc, call_id, describe_change(tc["name"]))
 
         denied = denials if _is_message_list(state) else {messages_key: denials}
-        if not approved:
+        if denials and not allowed:
             return denied
-        return _add_denials(denied, await tool_node.ainvoke(with_calls(approved)))
+        # LangGraph runs the app's callbacks before a tool. They can't change these copies.
+        result = await tool_node.ainvoke(with_calls([{**tc, "args": copy_data(tc["args"])} for tc, _, _ in allowed]))
+        return _add_denials(denied, result) if denials else result
 
     return validated_tool_node
 

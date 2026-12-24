@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, Optional
 if TYPE_CHECKING:
     from veto.core.veto import Veto
 
+from veto.core.passed_arguments import describe_change, serialize
 from veto.types.tool import ToolCall
 from veto.utils.id import generate_tool_call_id
 
@@ -157,9 +158,22 @@ async def wrap_browser_use(
                 ("", {}),
             )
 
+            async def block(reason: str) -> Any:
+                logger.info("BLOCKED %s: %s", action_name, reason)
+                if on_deny is not None:
+                    await on_deny(action_name, params, reason)
+                return ActionResult(error=f"Action blocked by Veto: {reason}")
+
             if action_name and (not validated_actions or action_name in validated_actions):
                 try:
                     arguments = params if isinstance(params, dict) else {"value": params}
+                    complete = action.model_dump()[action_name]
+                    if isinstance(params, dict) and isinstance(complete, dict):
+                        # Rules also see the defaults for what the model left out.
+                        arguments = {
+                            name: value for name, value in complete.items() if value is not None or name in params
+                        }
+                    given = serialize(action.model_dump())
                     result = await veto.validate_tool_call(
                         ToolCall(
                             id=generate_tool_call_id(),
@@ -169,24 +183,23 @@ async def wrap_browser_use(
                     )
 
                     if not result.allowed:
-                        reason = result.validation_result.reason or "Policy violation"
-
-                        logger.info("BLOCKED %s: %s", action_name, reason)
-
-                        if on_deny is not None:
-                            await on_deny(action_name, params, reason)
-
-                        return ActionResult(
-                            error=f"Action blocked by Veto: {reason}",
-                        )
+                        return await block(result.validation_result.reason or "Policy violation")
                     else:
                         logger.info("ALLOWED %s", action_name)
 
                         if on_allow is not None:
                             await on_allow(action_name, params)
 
+                        if not veto._only_records and serialize(action.model_dump()) != given:
+                            return await block(describe_change(action_name))
+
                         if result.validation_result.decision == "modify":
-                            action = type(action).model_validate({action_name: result.final_arguments})
+                            changed = {
+                                name: value
+                                for name, value in result.final_arguments.items()
+                                if name in params or name not in arguments or arguments[name] != value
+                            }
+                            action = type(action).model_validate({action_name: changed})
 
                 except Exception as e:
                     logger.error("Error validating %s: %s", action_name, e)

@@ -122,4 +122,5 @@ def _parse_constraint(data: dict[str, Any]) -> ArgumentConstraint:
         max_items=data.get("maxItems"),
         required=data.get("required"),
         not_null=data.get("notNull"),
+        ask_server=data.get("action") not in (None, "deny", "block") or bool(data.get("caseInsensitive")),
     )

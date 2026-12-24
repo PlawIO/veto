@@ -1,6 +1,11 @@
+import json
+import time
 from datetime import datetime, timedelta, timezone
-from typing import Literal
+from typing import Any, Literal
 
+import pytest
+
+from veto import FeedSnapshot, InMemoryFeedProvider, Veto
 from veto.rules import (
     evaluate_agent_scope,
     evaluate_condition_collections,
@@ -224,3 +229,172 @@ def test_history_size_limit_effect() -> None:
 
     assert not evaluate_sequence_constraints(rule, full_history, now=now)
     assert evaluate_sequence_constraints(rule, retained_history, now=now)
+
+
+def _block(tool: str, **constraints: Any) -> dict[str, Any]:
+    return {"id": f"stop-{tool}", "name": f"Stop {tool}", "action": "block", "tools": [tool], **constraints}
+
+
+def _create(*rules: dict[str, Any], **options: Any) -> Veto:
+    return Veto.from_rules(rules=list(rules), log_level="silent", **options)
+
+
+async def _decide(veto: Veto, tool: str, **arguments: Any) -> str:
+    return (await veto.guard(tool, arguments)).decision
+
+
+AFTER_SECRETS = _block(
+    "send_email",
+    blocked_by=[
+        {
+            "tool": "read_file",
+            "conditions": [{"field": "arguments.path", "operator": "starts_with", "value": "/etc/secrets"}],
+        }
+    ],
+)
+AFTER_LOGIN = _block("transfer", requires=[{"tool": "login"}])
+
+
+async def test_blocked_by_holds_for_longer_than_the_call_history() -> None:
+    veto = _create(AFTER_SECRETS)
+
+    await veto.guard("read_file", {"path": "/tmp/public"})
+    assert await _decide(veto, "send_email") == "allow"
+    await veto.guard("read_file", {"path": "/etc/secrets/token"})
+    for _ in range(150):
+        await veto.guard("noop", {})
+    await veto.guard("read_file", {"path": "/tmp/public"})
+
+    assert await _decide(veto, "send_email") == "deny"
+
+
+async def test_requires_looks_only_at_the_calls_the_history_still_has() -> None:
+    veto = _create(AFTER_LOGIN)
+
+    assert await _decide(veto, "transfer") == "deny"
+    await veto.guard("login", {})
+    for _ in range(99):
+        await veto.guard("noop", {})
+
+    assert await _decide(veto, "transfer") == "allow"
+    assert await _decide(veto, "transfer") == "deny"
+
+
+async def test_clear_history_forgets_which_calls_met_a_constraint() -> None:
+    veto = _create(AFTER_LOGIN, AFTER_SECRETS)
+    await veto.guard("login", {})
+    await veto.guard("read_file", {"path": "/etc/secrets/token"})
+
+    veto.clear_history()
+
+    assert await _decide(veto, "transfer") == "deny"
+    assert await _decide(veto, "send_email") == "allow"
+
+
+@pytest.mark.parametrize(("age", "in_time"), [(299, True), (301, False)])
+def test_within_applies_to_calls_the_history_no_longer_has(age: int, in_time: bool) -> None:
+    from veto.core.sequence_memory import SequenceMemory
+
+    now = datetime.now()
+    rule = {"blocked_by": [{"tool": "login", "within": 300}]}
+    memory = SequenceMemory()
+    memory.record(_entry("login", {}, now - timedelta(seconds=age)), [rule])
+
+    assert evaluate_sequence_constraints(rule, [], now, last_met=memory.last_met) == in_time
+
+
+def test_a_constraint_keeps_its_memory_when_the_rules_are_read_again() -> None:
+    from veto.core.sequence_memory import SequenceMemory
+
+    now = datetime.now()
+    memory = SequenceMemory()
+    memory.record(_entry("read_file", {"path": "/etc/secrets/token"}, now), [AFTER_SECRETS])
+    read_again = json.loads(json.dumps(AFTER_SECRETS, sort_keys=True))
+    other = _block("send_email", blocked_by=[{"tool": "read_file"}])
+
+    assert evaluate_sequence_constraints(read_again, [], now, last_met=memory.last_met)
+    assert not evaluate_sequence_constraints(other, [], now, last_met=memory.last_met)
+
+
+async def test_a_call_that_waits_for_an_approval_blocks_later_calls_but_satisfies_nothing() -> None:
+    ask = {"id": "ask", "name": "Ask", "action": "require_approval", "tools": ["login", "read_file"]}
+    veto = _create(ask, AFTER_LOGIN, AFTER_SECRETS)
+
+    assert await _decide(veto, "login") == "require_approval"
+    assert await _decide(veto, "read_file", path="/etc/secrets/token") == "require_approval"
+
+    assert await _decide(veto, "transfer") == "deny"
+    assert await _decide(veto, "send_email") == "deny"
+
+
+async def test_an_approved_call_satisfies_requires_once_the_app_says_the_tool_ran() -> None:
+    ask = {"id": "ask", "name": "Ask", "action": "require_approval", "tools": ["login"]}
+    veto = _create(ask, AFTER_LOGIN)
+    await veto.guard("login", {"user": "ada"})
+
+    veto.log_tool_execution("login", {"user": "ada"}, {"ok": True})
+
+    assert await _decide(veto, "transfer") == "allow"
+
+
+def test_log_tool_execution_records_whether_the_tool_failed() -> None:
+    veto = _create()
+
+    veto.log_tool_execution("login", {"user": "ada"}, "welcome", tool_call_id="call-1")
+    veto.log_tool_execution("login", {"user": "ada"}, error=RuntimeError("wrong password"))
+
+    recorded = json.loads(veto.export_decisions("json"))
+    assert [(entry["decision"], entry["reason"]) for entry in recorded] == [
+        ("allow", "Tool execution completed"),
+        ("allow", "Tool execution failed"),
+    ]
+
+
+def _visited(fallback: str) -> dict[str, Any]:
+    bad_sites = {"kind": "feed", "feed_id": "bad", "version": "1", "max_staleness_sec": 60, "fallback": fallback}
+    return {"tool": "browse", "conditions": [{"field": "arguments.url", "operator": "in", "value": bad_sites}]}
+
+
+@pytest.mark.parametrize("fallback", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize(("url", "listed"), [("bad.example", True), ("good.example", False)])
+async def test_conditions_on_earlier_calls_read_the_feed(fallback: str, url: str, listed: bool) -> None:
+    feed = InMemoryFeedProvider()
+    feed.put("bad", FeedSnapshot(data=["bad.example"], refreshed_at_ms=time.time() * 1000))
+    veto = _create(
+        _block("send", blocked_by=[_visited(fallback)]),
+        _block("report", requires=[_visited(fallback)]),
+        feed_provider=feed,
+    )
+
+    await veto.guard("browse", {"url": url})
+
+    assert await _decide(veto, "send") == ("deny" if listed else "allow")
+    assert await _decide(veto, "report") == ("allow" if listed else "deny")
+
+
+@pytest.mark.parametrize(("fallback", "after_visit"), [("fail_open", "allow"), ("fail_closed", "deny")])
+async def test_a_feed_that_cannot_be_read_satisfies_no_requirement(fallback: str, after_visit: str) -> None:
+    veto = _create(
+        _block("send", blocked_by=[_visited(fallback)]),
+        _block("report", requires=[_visited(fallback)]),
+        feed_provider=InMemoryFeedProvider(),
+    )
+
+    await veto.guard("browse", {"url": "any.example"})
+
+    assert await _decide(veto, "send") == after_visit
+    assert await _decide(veto, "report") == "deny"
+
+
+def test_within_counts_real_time_when_the_clocks_go_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TZ", "Europe/Berlin")
+    time.tzset()
+    try:
+        before = datetime(2026, 10, 25, 2, 59)
+        two_minutes_later = datetime(2026, 10, 25, 2, 1, fold=1)
+        rule = {"blocked_by": [{"tool": "read_file", "within": 300}]}
+
+        assert evaluate_sequence_constraints(rule, [_entry("read_file", {}, before)], now=two_minutes_later)
+    finally:
+        monkeypatch.undo()
+        time.tzset()

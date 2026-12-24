@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +20,7 @@ from veto.rules.rule_problems import (
     find_policy_problems,
     find_rule_problems,
     find_unapplied_settings,
+    keep_usable_rules,
 )
 from veto.utils.logger import Logger
 
@@ -26,6 +28,8 @@ _HOW_TO_HAVE_NO_RULES = (
     'If you want none, add a .yaml file there with version: "1.0" and rules: [].'
 )
 _YAML_SUFFIXES = (".yaml", ".yml")
+#: What ``veto init`` writes next to the rules folder. The rules can be in that same folder.
+_SETTINGS_FILES = ("veto.config.yaml", "mcp.config.yaml")
 _SWITCHES = {"yes": True, "on": True, "no": False, "off": False}
 
 
@@ -35,14 +39,24 @@ class UnusableConfigError(ValueError):
 
 @dataclass
 class RuleFile(RuleProblems):
+    """Has only the rules that can be used."""
+
     rules: list[Any] = field(default_factory=list)
     output_rules: list[Any] = field(default_factory=list)
+    #: False only when the file surely has none.
+    may_have_output_rules: bool = True
+    #: True for a file that holds policy tests and no rules.
+    is_test_file: bool = False
 
 
 @dataclass
-class LoadedRuleFiles(RuleFile):
+class LoadedRuleFiles(RuleProblems):
     """Has one sentence for each file or folder that can't be used."""
 
+    rules: list[Any] = field(default_factory=list)
+    output_rules: list[Any] = field(default_factory=list)
+    #: The same for files without output rules. Veto Cloud holds the rules for calls, so there they don't matter.
+    input_problems: list[str] = field(default_factory=list)
     #: Says why there was no rule file to read. Fine only when a server holds the rules.
     no_rule_files: Optional[str] = None
 
@@ -174,6 +188,54 @@ def read_config_file(path: Path) -> Optional[dict[str, Any]]:
     return config
 
 
+def find_config_problems(config: Mapping[str, Any], path: Path) -> list[str]:
+    """Say which settings in veto.config.yaml look like rules but aren't read, so the rules in them wouldn't apply."""
+    name = display_path(path)
+    rules = config.get("rules")
+    problems: list[str] = []
+
+    if isinstance(rules, list):
+        problems.append(f'{name}: "rules" can\'t be a list here. Move the rules to a .yaml file in the rules folder.')
+    elif isinstance(rules, dict):
+        problems.extend(
+            f'{name}: "rules.{key}" isn\'t a setting. Veto reads rules.directory and rules.recursive.'
+            for key in rules
+            if key not in ("directory", "recursive")
+        )
+    elif rules is not None:
+        problems.append(f'{name}: "rules" has to be a group of settings, such as directory: "./rules".')
+
+    problems.extend(
+        f'{name}: "{key}" isn\'t read here. '
+        'Add a file with version: "1.0" and extends: "@veto/..." to the rules folder.'
+        for key in ("packs", "pack", "extends")
+        if config.get(key) is not None
+    )
+    return problems
+
+
+def describe_unapplied_budget(settings: Mapping[str, Any], place: str) -> Optional[str]:
+    """Say that a budget written for the TypeScript SDK limits nothing here, or return None without one."""
+    names = [f'"{name}"' for name in ("budget", "costs") if settings.get(name) is not None]
+    if not names:
+        return None
+    return (
+        f"The Python SDK doesn't apply {' and '.join(names)} from {place}, so your tools can spend any amount. "
+        "To stop a large payment, write a rule that limits the amount."
+    )
+
+
+def locate_rules(config_dir: Path, config: Mapping[str, Any]) -> tuple[Path, bool]:
+    """The folder that holds the rule files, and whether to look in the folders inside it."""
+    settings = config.get("rules")
+    if not isinstance(settings, dict):
+        settings = {}
+    directory = settings.get("directory")
+    if not isinstance(directory, str) or not directory.strip():
+        directory = "rules"
+    return Path(os.path.normpath(config_dir / directory)), settings.get("recursive") is not False
+
+
 def _find_rule_files(rules_dir: Path, recursive: bool) -> tuple[list[Path], list[str], list[str]]:
     rule_files: list[Path] = []
     other_files: list[str] = []
@@ -194,7 +256,7 @@ def _find_rule_files(rules_dir: Path, recursive: bool) -> tuple[list[Path], list
         for entry in entries:
             # Emacs leaves `.#name` links next to a file that is being edited, and
             # macOS leaves `._name` files next to one it copied.
-            if entry.startswith((".#", "._")) or entry == "veto.config.yaml":
+            if entry.startswith((".#", "._")) or entry in _SETTINGS_FILES:
                 continue
             path = folder / entry
             suffix = path.suffix.lower()
@@ -240,12 +302,15 @@ def read_rule_file(path: Path, logger: Logger) -> RuleFile:
     def in_file(problems: list[str]) -> list[str]:
         return [f"{name}: {problem}" for problem in problems]
 
-    def checked(rules: Any, output_rules: Any, found: RuleProblems) -> RuleFile:
+    def checked(rules: Any, output_rules: Any, found: RuleProblems, **more: bool) -> RuleFile:
+        usable = ([], []) if found.is_malformed else keep_usable_rules(rules, output_rules)
         return RuleFile(
             problems=in_file(found.problems),
             local_problems=in_file(found.local_problems),
-            rules=rules if isinstance(rules, list) else [],
-            output_rules=output_rules if isinstance(output_rules, list) else [],
+            is_malformed=found.is_malformed,
+            rules=usable[0],
+            output_rules=usable[1],
+            **more,
         )
 
     try:
@@ -258,22 +323,26 @@ def read_rule_file(path: Path, logger: Logger) -> RuleFile:
     except ModuleNotFoundError as error:
         return RuleFile(problems=[f"{name} can't be read. {error}"])
     except Exception as error:
-        return RuleFile(problems=[f"{name} {_describe_yaml_error(error)}"])
+        return RuleFile(
+            problems=[f"{name} {_describe_yaml_error(error)}"],
+            may_have_output_rules="output_rules" in content,
+        )
 
-    if parsed is None:
+    if not isinstance(parsed, (dict, list)):
         return RuleFile(
             problems=in_file(
                 ['The file is empty. Add your rules, or write version: "1.0" and rules: [] if you want none.']
-            )
+                if parsed is None
+                else ["This isn't a list of rules."]
+            ),
+            may_have_output_rules=False,
         )
-    if not isinstance(parsed, (dict, list)):
-        return RuleFile(problems=in_file(["This isn't a list of rules."]))
 
     if isinstance(parsed, dict) and "id" in parsed and not {"rules", "output_rules"} & parsed.keys():
         parsed = [parsed]
     if isinstance(parsed, list):
         _read_switches(parsed)
-        return checked(parsed, [], find_rule_problems(parsed))
+        return checked(parsed, [], find_rule_problems(parsed), may_have_output_rules=False)
 
     _read_switches(parsed.get("rules"))
     _read_switches(parsed.get("output_rules"))
@@ -289,7 +358,14 @@ def read_rule_file(path: Path, logger: Logger) -> RuleFile:
     for warning in from_pack:
         logger.warn(warning)
     found.problems.extend(own)
-    return checked(policy.get("rules"), policy.get("output_rules"), found)
+    has_rules = any(key in parsed for key in ("rules", "output_rules", "extends"))
+    return checked(
+        policy.get("rules"),
+        policy.get("output_rules"),
+        found,
+        may_have_output_rules=bool(policy.get("output_rules")) if "extends" in parsed else "output_rules" in parsed,
+        is_test_file=isinstance(parsed.get("suite"), str) and isinstance(parsed.get("tests"), list) and not has_rules,
+    )
 
 
 def _summarize(problems: list[str]) -> list[str]:
@@ -300,7 +376,7 @@ def _summarize(problems: list[str]) -> list[str]:
 
 
 def load_rule_files(rules_dir: Path, recursive: bool, logger: Logger) -> LoadedRuleFiles:
-    """Read every rule file in the folder. Rules come only from files that aren't rejected."""
+    """Read every rule file in the folder. Rules that can't be used are left out."""
     loaded = LoadedRuleFiles()
     try:
         rules_dir.stat()
@@ -314,16 +390,16 @@ def load_rule_files(rules_dir: Path, recursive: bool, logger: Logger) -> LoadedR
         loaded.problems.append(_describe_read_error(rules_dir, error))
         return loaded
 
-    rule_files, other_files, loaded.problems = _find_rule_files(rules_dir, recursive)
-    if not rule_files and not loaded.problems:
+    paths, other_files, loaded.problems = _find_rule_files(rules_dir, recursive)
+    files = [file for file in (read_rule_file(path, logger) for path in paths) if not file.is_test_file]
+    if not files and not loaded.problems:
         loaded.no_rule_files = _describe_no_rule_files(rules_dir, other_files)
 
-    for path in rule_files:
-        file = read_rule_file(path, logger)
-        loaded.problems.extend(_summarize(file.problems))
+    for file in files:
+        problems = loaded.problems if file.may_have_output_rules else loaded.input_problems
+        problems.extend(_summarize(file.problems))
         loaded.local_problems.extend(_summarize(file.local_problems))
-        if not file.problems:
-            loaded.rules.extend(file.rules)
-            loaded.output_rules.extend(file.output_rules)
+        loaded.rules.extend(file.rules)
+        loaded.output_rules.extend(file.output_rules)
 
     return loaded

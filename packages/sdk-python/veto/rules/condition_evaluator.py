@@ -6,10 +6,10 @@ import sys
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from operator import ge, gt, le, lt
-from typing import Any, Optional, cast
+from typing import Any, Literal, Optional, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from veto.deterministic.numbers import is_unreadable_number, read_number
+from veto.deterministic.numbers import exceeds_percent_of, is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
 from veto.rules.feed_provider import FeedProvider, is_condition_value_ref, resolve_feed_ref
 
@@ -276,14 +276,6 @@ def _length_comparable_size(value: Any) -> Optional[int]:
     return None
 
 
-def _is_finite_number(value: Any) -> bool:
-    return (
-        isinstance(value, (int, float))
-        and not isinstance(value, bool)
-        and float("-inf") < float(value) < float("inf")
-    )
-
-
 def _list_contains(value: list[Any], expected: Any) -> bool:
     if isinstance(expected, str):
         expected_lower = expected.lower()
@@ -356,12 +348,12 @@ def evaluate_legacy_condition(
             return False
         return regex.search(field_value) is not None
     if operator in _COMPARISONS:
-        if not _is_finite_number(expected):
+        number, limit = read_number(field_value), read_number(expected)
+        if limit is None:
             return False
-        number = read_number(field_value)
         if number is None:
             return unreadable_number_matches and is_unreadable_number(field_value)
-        return _COMPARISONS[operator](number, expected)
+        return _COMPARISONS[operator](number, limit)
     if operator == "length_greater_than":
         size = _length_comparable_size(field_value)
         if size is None:
@@ -403,8 +395,13 @@ def evaluate_condition(
     now: Optional[datetime] = None,
     feed_provider: Optional[FeedProvider] = None,
     unreadable_number_matches: bool = False,
+    unreadable_feed_matches: bool = True,
 ) -> bool:
-    """Evaluate a condition supporting expression-based and legacy forms."""
+    """Evaluate a condition supporting expression-based and legacy forms.
+
+    ``unreadable_feed_matches`` is False for a requirement: a ``fail_closed`` list
+    that can't be read must not satisfy it.
+    """
     expression = condition.get("expression")
     if isinstance(expression, str):
         if evaluate_expression is None:
@@ -425,24 +422,19 @@ def evaluate_condition(
                 now.timestamp() * 1000 if now is not None else None,
             )
             if "fallback" in outcome:
-                return bool(outcome["fallback"] == "fail_closed")
+                return unreadable_feed_matches and outcome["fallback"] == "fail_closed"
             expected = outcome["resolved"]
 
         if operator == "percent_of":
             reference = condition.get("reference")
             if not isinstance(reference, str):
                 return False
-            whole = read_number(_resolve_field_path_raw(reference, context, built_in_context))
-            if not whole or not _is_finite_number(expected):
-                return False
-            number = None if field_value is _MISSING else read_number(field_value)
-            if number is None:
-                return (
-                    unreadable_number_matches
-                    and field_value is not _MISSING
-                    and is_unreadable_number(field_value)
-                )
-            return bool((number / whole) * 100 > cast(float, expected))
+            return exceeds_percent_of(
+                None if field_value is _MISSING else field_value,
+                expected,
+                resolve_field_path(reference, context, built_in_context),
+                unreadable_number_matches,
+            )
 
         return bool(
             evaluate_legacy_condition(field_value, operator, expected, unreadable_number_matches)
@@ -459,6 +451,7 @@ def evaluate_condition_collections(
     now: Optional[datetime] = None,
     feed_provider: Optional[FeedProvider] = None,
     unreadable_number_matches: bool = False,
+    unreadable_feed_matches: bool = True,
 ) -> bool:
     """
     Evaluate a rule-like condition collection.
@@ -477,6 +470,7 @@ def evaluate_condition_collections(
                 now=evaluation_time,
                 feed_provider=feed_provider,
                 unreadable_number_matches=unreadable_number_matches,
+                unreadable_feed_matches=unreadable_feed_matches,
             )
             for condition in conditions
         )
@@ -491,6 +485,7 @@ def evaluate_condition_collections(
                     now=evaluation_time,
                     feed_provider=feed_provider,
                     unreadable_number_matches=unreadable_number_matches,
+                    unreadable_feed_matches=unreadable_feed_matches,
                 )
                 for condition in group
             )
@@ -572,21 +567,43 @@ def _build_history_context(entry: Any) -> Mapping[str, Any]:
     return context
 
 
+SequenceKind = Literal["blocked_by", "requires"]
+
+
+def get_sequence_constraints(rule: Mapping[str, Any], kind: SequenceKind) -> list[Mapping[str, Any]]:
+    constraints = rule.get(kind)
+    return (
+        [item for item in constraints if isinstance(item, Mapping)]
+        if isinstance(constraints, list)
+        else []
+    )
+
+
+def _is_within(within: Any, timestamp: datetime, now: datetime) -> bool:
+    if not isinstance(within, (int, float)):
+        return True
+    # In UTC, because local times repeat when the clocks go back.
+    age = now.astimezone(timezone.utc) - timestamp.astimezone(timezone.utc)
+    return 0 <= age.total_seconds() <= max(0.0, float(within))
+
+
 def has_matching_history_entry(
     constraint: Mapping[str, Any],
     call_history: list[Any],
     now: datetime,
     evaluate_expression: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
     unreadable_number_matches: bool = False,
+    feed_provider: Optional[FeedProvider] = None,
+    unreadable_feed_matches: bool = True,
+    waiting_counts: bool = True,
 ) -> bool:
+    """Whether an earlier call meets a constraint.
+
+    ``waiting_counts`` decides about calls that still wait for an approval.
+    """
     required_tool = constraint.get("tool")
     if not isinstance(required_tool, str) or not required_tool:
         return False
-
-    within_raw = constraint.get("within")
-    within_seconds: Optional[float] = None
-    if isinstance(within_raw, (int, float)):
-        within_seconds = max(0.0, float(within_raw))
 
     for entry in call_history:
         tool_name = _get_history_field(entry, "tool_name")
@@ -594,17 +611,12 @@ def has_matching_history_entry(
             continue
 
         decision = _get_history_decision(entry)
-        if decision == "deny":
+        if decision == "deny" or (decision == "require_approval" and not waiting_counts):
             continue
 
         timestamp = _coerce_timestamp(_get_history_field(entry, "timestamp"))
-        if timestamp is None:
+        if timestamp is None or not _is_within(constraint.get("within"), timestamp, now):
             continue
-
-        if within_seconds is not None:
-            age_seconds = (now - timestamp).total_seconds()
-            if age_seconds < 0 or age_seconds > within_seconds:
-                continue
 
         if not evaluate_condition_collections(
             conditions=constraint.get("conditions")
@@ -616,7 +628,9 @@ def has_matching_history_entry(
             context=_build_history_context(entry),
             evaluate_expression=evaluate_expression,
             now=timestamp,
+            feed_provider=feed_provider,
             unreadable_number_matches=unreadable_number_matches,
+            unreadable_feed_matches=unreadable_feed_matches,
         ):
             continue
 
@@ -625,48 +639,63 @@ def has_matching_history_entry(
     return False
 
 
+def meets_sequence_constraint(
+    kind: SequenceKind,
+    constraint: Mapping[str, Any],
+    call_history: list[Any],
+    now: datetime,
+    evaluate_expression: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
+    feed_provider: Optional[FeedProvider] = None,
+) -> bool:
+    """Whether an earlier call meets a ``blocked_by`` or ``requires`` constraint.
+
+    A call that still waits for an approval may have run. That's enough to block
+    a later call, but not to satisfy a requirement. The same goes for a call whose
+    arguments can't be compared.
+    """
+    return has_matching_history_entry(
+        constraint=constraint,
+        call_history=call_history,
+        now=now,
+        evaluate_expression=evaluate_expression,
+        unreadable_number_matches=kind == "blocked_by",
+        feed_provider=feed_provider,
+        unreadable_feed_matches=kind == "blocked_by",
+        waiting_counts=kind == "blocked_by",
+    )
+
+
 def evaluate_sequence_constraints(
     rule: Mapping[str, Any],
     call_history: list[Any],
     now: Optional[datetime] = None,
     evaluate_expression: Optional[Callable[[str, Mapping[str, Any]], bool]] = None,
+    feed_provider: Optional[FeedProvider] = None,
+    last_met: Optional[Callable[[Mapping[str, Any]], Optional[datetime]]] = None,
 ) -> bool:
-    blocked_by_raw = rule.get("blocked_by")
-    requires_raw = rule.get("requires")
+    """Whether the earlier calls let a rule apply.
 
-    blocked_by = (
-        [item for item in blocked_by_raw if isinstance(item, Mapping)]
-        if isinstance(blocked_by_raw, list)
-        else []
-    )
-    requires = (
-        [item for item in requires_raw if isinstance(item, Mapping)]
-        if isinstance(requires_raw, list)
-        else []
-    )
+    ``last_met`` says when a call last met a ``blocked_by`` constraint, also for calls
+    that ``call_history`` no longer has. ``requires`` looks only at ``call_history``.
+    """
+    blocked_by = get_sequence_constraints(rule, "blocked_by")
+    requires = get_sequence_constraints(rule, "requires")
 
     if not blocked_by and not requires:
         return True
 
     evaluation_time = now or datetime.now()
-    blocked_by_matched = any(
-        has_matching_history_entry(
-            constraint=constraint,
-            call_history=call_history,
-            now=evaluation_time,
-            evaluate_expression=evaluate_expression,
-            unreadable_number_matches=True,
+
+    def is_met(kind: SequenceKind, constraint: Mapping[str, Any]) -> bool:
+        return meets_sequence_constraint(
+            kind, constraint, call_history, evaluation_time, evaluate_expression, feed_provider
         )
-        for constraint in blocked_by
-    )
-    missing_requirement = any(
-        not has_matching_history_entry(
-            constraint=constraint,
-            call_history=call_history,
-            now=evaluation_time,
-            evaluate_expression=evaluate_expression,
-        )
-        for constraint in requires
-    )
+
+    def is_remembered(constraint: Mapping[str, Any]) -> bool:
+        remembered = last_met(constraint) if last_met is not None else None
+        return remembered is not None and _is_within(constraint.get("within"), remembered, evaluation_time)
+
+    blocked_by_matched = any(is_remembered(item) or is_met("blocked_by", item) for item in blocked_by)
+    missing_requirement = any(not is_met("requires", item) for item in requires)
 
     return blocked_by_matched or missing_requirement

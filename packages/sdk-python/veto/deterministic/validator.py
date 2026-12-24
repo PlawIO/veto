@@ -19,6 +19,21 @@ _NUMBER_LIMITS = (
     "minimum",
     "maximum",
 )
+_TEXT_LIMITS = ("min_length", "max_length", "regex", "enum")
+
+
+def _has_limit(constraint: ArgumentConstraint, limits: tuple[str, ...]) -> bool:
+    return any(getattr(constraint, limit) is not None for limit in limits)
+
+
+def needs_server(constraint: ArgumentConstraint, value: Any) -> bool:
+    """Whether Veto Cloud may still allow a call that breaks this limit here.
+
+    It can ask for an approval instead, ignore upper and lower case, or compare a
+    number or a list with an ``enum`` in its own way.
+    """
+    is_other_kind = value is not None and not isinstance(value, str)
+    return constraint.ask_server or (is_other_kind and _has_limit(constraint, _TEXT_LIMITS))
 
 
 def validate_deterministic(
@@ -87,18 +102,19 @@ def _elapsed_ms(start: float) -> float:
 
 
 def _check_constraints(value: Any, constraint: ArgumentConstraint) -> ConstraintCheckResult:
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return _check_number_constraints(value, constraint)
+    is_number = isinstance(value, (int, float)) and not isinstance(value, bool)
+    if is_number or _has_limit(constraint, _NUMBER_LIMITS):
+        number = value if is_number else read_number(value)
+        if number is None and is_unreadable_number(value):
+            return ConstraintCheckResult(passed=False, reason="value is not a number")
+        if number is not None:
+            result = _check_number_constraints(number, constraint)
+            if not result.passed:
+                return result
     if isinstance(value, str):
-        if any(getattr(constraint, limit) is not None for limit in _NUMBER_LIMITS):
-            if is_unreadable_number(value):
-                return ConstraintCheckResult(passed=False, reason="value is not a number")
-            number = read_number(value)
-            if number is not None:
-                result = _check_number_constraints(number, constraint)
-                if not result.passed:
-                    return result
         return _check_string_constraints(value, constraint)
+    if _has_limit(constraint, _TEXT_LIMITS):
+        return ConstraintCheckResult(passed=False, reason="value is not text")
     if isinstance(value, list):
         return _check_array_constraints(value, constraint)
     return ConstraintCheckResult(passed=True)

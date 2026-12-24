@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Any, Optional, Union
 from zoneinfo import available_timezones
 
-from veto.deterministic.numbers import is_unreadable_number
+from veto.deterministic.numbers import is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
 from veto.rules.condition_evaluator import (
     create_safe_regex,
@@ -46,6 +46,8 @@ class RuleProblems:
     #: What Veto's own engine can't apply. A server or a model that gets the
     #: rules may still understand them.
     local_problems: list[str] = field(default_factory=list)
+    #: True when something isn't written the way the schema says.
+    is_malformed: bool = False
 
 
 @dataclass
@@ -290,7 +292,7 @@ def _check_condition_value(operator: Any, value: Any) -> Optional[str]:
             else f"can only be a feed when the operator is {_one_of(_FEED_OPERATORS)}."
         )
     if operator in _NUMBER_OPERATORS:
-        return None if _is_number(value) else f"must be a number, without quotes, {for_operator}"
+        return None if read_number(value) is not None else f"must be a number {for_operator}"
     if operator in _LIST_OPERATORS:
         return None if isinstance(value, list) else f"must be a list {for_operator}"
     if operator in ("starts_with", "ends_with"):
@@ -428,17 +430,23 @@ def describe_match(rule: Mapping[str, Any], context: Mapping[str, Any]) -> str:
     for condition in conditions:
         if not isinstance(condition, Mapping) or condition.get("operator") not in _NUMBER_OPERATORS:
             continue
-        field_name = str(condition.get("field"))
-        value = resolve_field_path(field_name, context)
-        if not is_unreadable_number(value):
-            continue
-        problem = (
-            f"is {_show(value)}, which Veto can't read as a number"
-            if isinstance(value, str)
-            else "isn't a number"
-        )
-        return f"{reason} ({field_name} {problem})"
+        compared = [condition.get("field")]
+        if condition.get("operator") == "percent_of":
+            compared.append(condition.get("reference"))
+        for field_name in map(str, compared):
+            problem = describe_unreadable_number(resolve_field_path(field_name, context))
+            if problem is not None:
+                return f"{reason} ({field_name} {problem})"
     return reason
+
+
+def describe_unreadable_number(value: Any) -> Optional[str]:
+    """Why a value that was sent can't be compared with a limit, or None when it can."""
+    if not is_unreadable_number(value):
+        return None
+    if isinstance(value, str):
+        return f"is {_show(value)}, which Veto can't read as a number"
+    return "isn't a number"
 
 
 def describe_load_error(problems: Sequence[str]) -> Optional[str]:
@@ -496,6 +504,7 @@ def _with_meaning(policy: Mapping[str, Any], found: list[_Problem]) -> RuleProbl
     return RuleProblems(
         problems=[_describe(problem, policy) for problem in problems],
         local_problems=[_describe(problem, policy) for problem in check_list("rules", _check_meaning)],
+        is_malformed=bool(found),
     )
 
 
@@ -513,6 +522,22 @@ def find_rule_problems(rules: Any, output_rules: Any = None) -> RuleProblems:
             *_check_unversioned("rules", policy["rules"], _DEFINITIONS["Rule"]),
             *_check_unversioned("output_rules", policy["output_rules"], _DEFINITIONS["OutputRule"]),
         ],
+    )
+
+
+def keep_usable_rules(rules: Any, output_rules: Any) -> tuple[list[Any], list[Any]]:
+    """Leaves out the rules that have a problem of their own.
+
+    Strict mode refuses every call while there is one. Log and shadow modes go
+    on, and there one unusable rule mustn't switch off the rules next to it.
+    """
+
+    def keep(items: Any, find: Callable[[Any], RuleProblems]) -> list[Any]:
+        return [item for item in items if not find(item).problems] if isinstance(items, list) else []
+
+    return (
+        keep(rules, lambda rule: find_rule_problems([rule])),
+        keep(output_rules, lambda rule: find_rule_problems([], [rule])),
     )
 
 

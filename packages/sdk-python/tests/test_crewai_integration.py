@@ -15,6 +15,7 @@ import pytest
 
 from veto import Veto
 from veto.core.interceptor import ToolCallDeniedError
+from veto.core.tool_functions import UncheckableToolError
 
 MODULE_PATH = "veto.integrations.crewai.integration"
 PACKAGE_PATH = "veto.integrations.crewai"
@@ -174,6 +175,61 @@ class TestCrewAIIntegration:
         getattr(wrap("log"), function)(amount=12000)
         getattr(wrap("shadow"), function)(amount=12000)
         assert sent == [12000, 12000]
+
+    async def test_checks_tools_that_are_not_a_base_tool(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        _install_fake_crewai(monkeypatch)
+        integration = _load_crewai_integration()
+        sent: list[int] = []
+
+        class CrewStructuredTool:
+            name = "transfer_funds"
+
+            def __init__(self) -> None:
+                self.func = lambda amount: sent.append(amount)
+
+            def invoke(self, input: dict[str, int]) -> None:
+                self.func(**input)
+
+        def transfer_funds(amount: int) -> None:
+            sent.append(amount)
+
+        CrewStructuredTool.__module__ = "crewai.tools.structured_tool"
+        veto = Veto.from_rules(rules=[APPROVAL_RULE], mode="strict", log_level="silent")
+        tool, function = integration.wrap_crewai_tools(veto, [CrewStructuredTool(), transfer_funds])
+
+        with pytest.raises(ToolCallDeniedError, match="Approval required"):
+            tool.invoke({"amount": 12000})
+        with pytest.raises(ToolCallDeniedError, match="Approval required"):
+            function(amount=12000)
+        assert sent == []
+
+        tool.invoke({"amount": 10})
+        function(amount=20)
+        assert sent == [10, 20]
+
+    def test_strict_mode_refuses_a_tool_it_cannot_check(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        _install_fake_crewai(monkeypatch)
+        integration = _load_crewai_integration()
+        definition = {"name": "ask_user", "input_schema": {}}
+
+        class Mailer:
+            name = "send_email"
+
+            def deliver(self) -> None: ...
+
+        mailer = Mailer()
+
+        def wrap(mode: str, tool: object) -> object:
+            veto = Veto.from_rules(rules=[APPROVAL_RULE], mode=mode, log_level="silent")
+            return integration.wrap_crewai_tools(veto, [tool])[0]
+
+        with pytest.raises(UncheckableToolError, match="can't check send_email"):
+            wrap("strict", mailer)
+        assert wrap("log", mailer) is mailer
+        assert "can't check send_email" in caplog.text
+        assert wrap("strict", definition) is definition
 
     async def test_shadow_denied_crewai_tool_call_does_not_raise(
         self, monkeypatch: pytest.MonkeyPatch

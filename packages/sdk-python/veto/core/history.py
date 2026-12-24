@@ -5,6 +5,7 @@ This module manages the history of tool calls for a Veto instance,
 providing context to validators about previous calls.
 """
 
+from collections.abc import Callable
 from typing import Any, Optional
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,6 +29,8 @@ class HistoryTrackerOptions:
 
     max_size: int
     logger: Logger
+    #: Called with every entry, also the ones that will be removed again.
+    on_add: Optional[Callable[[ToolCallHistoryEntry], None]] = None
 
 
 @dataclass
@@ -48,6 +51,7 @@ class HistoryTracker:
         self._entries: list[ToolCallHistoryEntry] = []
         self._max_size = options.max_size
         self._logger = options.logger
+        self._on_add = options.on_add
 
     def add(self, entry: ToolCallHistoryEntry) -> None:
         """
@@ -66,6 +70,8 @@ class HistoryTracker:
             duration_ms=entry.duration_ms,
         )
         self._entries.append(snapshot)
+        if self._on_add is not None:
+            self._on_add(snapshot)
 
         # Remove oldest entries if we exceed max size
         while len(self._entries) > self._max_size:

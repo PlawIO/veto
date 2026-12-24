@@ -15,6 +15,7 @@ from veto.types.tool import ToolCall, ToolResult, ExecutableTool
 from veto.types.config import ValidationContext, ValidationResult
 from veto.utils.logger import Logger
 from veto.utils.id import generate_tool_call_id
+from veto.core.passed_arguments import PassedArguments, describe_change
 from veto.core.validator import ValidationEngine, AggregatedValidationResult
 from veto.core.history import HistoryTracker
 from veto.core.output_validator import OutputValidationResult
@@ -167,6 +168,13 @@ class ToolCallDeniedError(Exception):
         return "\n".join(lines)
 
 
+def deny_late_change(tool_name: str, call_id: str) -> ToolCallDeniedError:
+    """Refuse a call whose arguments changed between the check and the moment the tool would run."""
+    return ToolCallDeniedError(
+        tool_name, call_id, ValidationResult(decision="deny", reason=describe_change(tool_name))
+    )
+
+
 class Interceptor:
     """Tool call interceptor that routes calls through validation."""
 
@@ -190,12 +198,16 @@ class Interceptor:
         self._output_validator = options.output_validator
         self._only_records = options.only_records
 
-    async def intercept(self, call: ToolCall) -> InterceptionResult:
+    async def intercept(
+        self, call: ToolCall, passed: Optional[PassedArguments] = None
+    ) -> InterceptionResult:
         """
         Intercept and validate a tool call.
 
         Args:
             call: The tool call to intercept
+            passed: The arguments as the program passes them, when ``call``
+                holds a copy
 
         Returns:
             The interception result
@@ -242,7 +254,7 @@ class Interceptor:
                 )
 
         # Run validation
-        aggregated_result = await self._validation_engine.validate(context)
+        aggregated_result = await self._validation_engine.validate(context, passed)
         final_arguments = aggregated_result.final_arguments
         validation_result = (
             aggregated_result.final_result
@@ -451,6 +463,14 @@ class Interceptor:
                     "error": "Tool not found",
                     "message": f'No tool named "{call.name}" is registered',
                 },
+                is_error=True,
+            )
+
+        if not result.aggregated_result.is_current():
+            return ToolResult(
+                tool_call_id=call.id or generate_tool_call_id(),
+                tool_name=call.name,
+                content={"error": "Tool call denied", "reason": describe_change(call.name)},
                 is_error=True,
             )
 

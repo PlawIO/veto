@@ -6,12 +6,20 @@ loaded from policy YAML files (no LLM, no network).
 """
 
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import yaml
 
 from veto.rules.condition_evaluator import evaluate_condition_collections
-from veto.rules.rule_files import load_rule_files, read_rule_file
+from veto.rules.rule_files import (
+    LoadedRuleFiles,
+    RuleFile,
+    find_config_problems,
+    load_rule_files,
+    locate_rules,
+    read_config_file,
+    read_rule_file,
+)
 from veto.testing.types import (
     TestExpect,
     VetoTestCase,
@@ -92,16 +100,22 @@ def load_rules(policy_path: str) -> List[Dict[str, Any]]:
     """
     path = Path(policy_path).resolve()
     logger = create_logger("warn")
+    loaded: Union[RuleFile, LoadedRuleFiles]
+    problems: List[str] = []
     if path.is_file():
         loaded = read_rule_file(path, logger)
     else:
-        rules_dir = path / "rules"
-        folder = load_rule_files(rules_dir if rules_dir.is_dir() else path, True, logger)
-        if folder.no_rule_files is not None:
-            folder.problems.append(folder.no_rule_files)
-        loaded = folder
+        config_path = path / "veto.config.yaml"
+        config = read_config_file(config_path) or {}
+        rules_dir, recursive = locate_rules(path, config)
+        if rules_dir == path / "rules" and not rules_dir.is_dir():
+            rules_dir = path
+        loaded = load_rule_files(rules_dir, recursive, logger)
+        problems = [*find_config_problems(config, config_path), *loaded.input_problems]
+        if loaded.no_rule_files is not None:
+            problems.append(loaded.no_rule_files)
 
-    problems = [*loaded.problems, *loaded.local_problems]
+    problems.extend([*loaded.problems, *loaded.local_problems])
     if problems:
         raise ValueError("\n".join(problems))
     return loaded.rules

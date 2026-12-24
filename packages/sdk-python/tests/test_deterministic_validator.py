@@ -1,3 +1,7 @@
+from decimal import Decimal
+
+import pytest
+
 from veto.deterministic.types import ArgumentConstraint
 from veto.deterministic.validator import validate_deterministic
 
@@ -117,6 +121,38 @@ class TestDisabledConstraints:
         assert validate_deterministic("tool", {"val": 999}, constraints).decision == "allow"
 
 
+class TestValuesOfAnotherKind:
+    @pytest.mark.parametrize("value", [[5000], [], {"value": 5000}, True, "5,000"])
+    @pytest.mark.parametrize("limit", ["minimum", "maximum", "greater_than", "less_than_or_equal"])
+    def test_deny_what_is_not_a_number_when_a_number_is_limited(self, limit, value):
+        constraints = [make_constraint(argument_name="val", **{limit: 1000})]
+        result = validate_deterministic("tool", {"val": value}, constraints)
+        assert (result.decision, result.reason) == (
+            "deny",
+            "Argument 'val' failed: value is not a number",
+        )
+
+    @pytest.mark.parametrize(("value", "decision"), [("5000", "deny"), ("500", "allow")])
+    def test_compare_a_decimal_as_a_number(self, value, decision):
+        constraints = [make_constraint(argument_name="val", maximum=1000)]
+        assert validate_deterministic("tool", {"val": Decimal(value)}, constraints).decision == decision
+
+    @pytest.mark.parametrize("value", [5, ["prod"], {"name": "prod"}, True])
+    @pytest.mark.parametrize("limit", [{"enum": ["prod", "5"]}, {"regex": "."}, {"min_length": 0}, {"max_length": 99}])
+    def test_deny_what_is_not_text_when_text_is_limited(self, limit, value):
+        constraints = [make_constraint(argument_name="val", **limit)]
+        result = validate_deterministic("tool", {"val": value}, constraints)
+        assert (result.decision, result.reason) == (
+            "deny",
+            "Argument 'val' failed: value is not text",
+        )
+
+    @pytest.mark.parametrize("arguments", [{}, {"val": None}])
+    def test_allow_a_call_without_the_argument(self, arguments):
+        constraints = [make_constraint(argument_name="val", maximum=5, enum=["prod"])]
+        assert validate_deterministic("tool", arguments, constraints).decision == "allow"
+
+
 class TestMultipleConstraints:
     def test_short_circuit_on_first_failure(self):
         constraints = [
@@ -164,8 +200,8 @@ class TestEdgeCases:
 
     def test_pass_through_unknown_types(self):
         constraints = [make_constraint(argument_name="val", minimum=5)]
-        assert validate_deterministic("tool", {"val": True}, constraints).decision == "allow"
-        assert validate_deterministic("tool", {"val": {"nested": 1}}, constraints).decision == "allow"
+        assert validate_deterministic("tool", {"val": True}, constraints).decision == "deny"
+        assert validate_deterministic("tool", {"val": {"nested": 1}}, constraints).decision == "deny"
 
     def test_deny_invalid_regex_combined_with_other_string_constraints(self):
         constraints = [make_constraint(argument_name="val", regex="[bad", min_length=3)]
