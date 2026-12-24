@@ -125,7 +125,8 @@ describe('OpenAI Adapter', () => {
 
       expect(result.id).toBe('call_xyz');
       expect(result.name).toBe('broken_tool');
-      expect(result.arguments).toEqual({});
+      // veto.guard() refuses text. An empty object would look like a call without arguments.
+      expect(result.arguments).toBe('not valid json');
     });
   });
 

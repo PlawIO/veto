@@ -128,13 +128,11 @@ describe('log and shadow modes', () => {
   ];
 
   it.each([
-    ['log', 'transfer_funds', /^\[LOG MODE\] Would block: /],
-    ['log', 'refund', /^\[LOG MODE\] Would require approval: /],
-    ['shadow', 'transfer_funds', /Block transfers over/],
-    ['shadow', 'refund', /Approve refunds/],
-  ] as const)('%s mode runs %s and records what strict would do', async (mode, name, reason) => {
+    ['transfer_funds', /Block transfers over/],
+    ['refund', /Approve refunds/],
+  ] as const)('shadow mode runs %s and records what strict would do', async (name, reason) => {
     const decisions: Array<{ reason?: string }> = [];
-    const veto = Veto.fromRules({ rules, mode, logLevel: 'silent', onDecisionMade: (result) => { decisions.push(result); } });
+    const veto = Veto.fromRules({ rules, mode: 'shadow', logLevel: 'silent', onDecisionMade: (result) => { decisions.push(result); } });
     const tool = { name, handler: vi.fn(async () => 'done') };
 
     await expect(veto.wrapTool(tool).handler(LARGE_TRANSFER)).resolves.toBe('done');
@@ -149,8 +147,8 @@ describe('log and shadow modes', () => {
     expect((await veto.guard('refund', {})).decision).toBe('require_approval');
   });
 
-  it('strict mode still stops both', async () => {
-    const veto = Veto.fromRules({ rules, logLevel: 'silent' });
+  it.each(['strict', 'log'] as const)('%s mode stops both', async (mode) => {
+    const veto = Veto.fromRules({ rules, mode, logLevel: 'silent' });
 
     for (const name of ['transfer_funds', 'refund']) {
       const tool = { name, handler: vi.fn(async () => 'done') };

@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { protect, __resetProtectCacheForTests } from '../../src/core/protect.js';
+import { Veto } from '../../src/core/veto.js';
 import {
   protect as protectInBrowser,
   __resetProtectCacheForTests as resetBrowserCache,
 } from '../../src/browser/protect.js';
-import type { Rule } from '../../src/rules/types.js';
+import { Veto as BrowserVeto } from '../../src/browser/veto.js';
+import type { OutputRule, Rule } from '../../src/rules/types.js';
 
 type ToolFunction = (...passed: unknown[]) => unknown;
 type Tool = Record<string, unknown>;
@@ -69,6 +74,11 @@ const FRAMEWORKS: Array<[string, () => Tool, (tool: Tool, amount: number) => unk
     () => ({ ...NAME, handler: run }),
     (tool, amount) => (tool.handler as ToolFunction)({ amount }, { signal: {} }),
   ],
+  [
+    'Google ADK',
+    () => ({ ...NAME, execute: vi.fn(), runAsync: async ({ args }: { args: { amount: number } }) => run(args) }),
+    (tool, amount) => (tool.runAsync as ToolFunction)({ args: { amount }, toolContext: {} }),
+  ],
 ];
 
 const BUILDS = [
@@ -84,7 +94,7 @@ beforeEach(() => {
 
 afterEach(() => vi.restoreAllMocks());
 
-describe.each(BUILDS)('protect() in the %s build', (_build, protectTools) => {
+describe.each(BUILDS)('protect() in the %s build', (build, protectTools) => {
   const options = { rules: RULES, logLevel: 'silent' };
 
   it.each(FRAMEWORKS)('checks the arguments of %s', async (_framework, makeTool, call) => {
@@ -105,6 +115,7 @@ describe.each(BUILDS)('protect() in the %s build', (_build, protectTools) => {
     ['invoke', 'execute'],
     ['invoke', 'func'],
     ['call', '_call'],
+    ['execute', 'runAsync'],
   ])('checks both %s and %s on one tool', async (first, second) => {
     const safe: Tool = await protectTools({ ...NAME, [first]: run, [second]: run }, options);
 
@@ -121,6 +132,151 @@ describe.each(BUILDS)('protect() in the %s build', (_build, protectTools) => {
     await (safe.execute as ToolFunction)({ amount: 10 }, { toolCallId: 'c1' }, 'third');
 
     expect(run).toHaveBeenCalledWith({ amount: 10 }, { toolCallId: 'c1' }, 'third');
+  });
+
+  describe('a tool called without argument names', () => {
+    const echo = vi.fn(async (...passed: unknown[]) => passed);
+
+    beforeEach(() => echo.mockClear());
+
+    it('reads arguments sent as JSON text, and gives the tool the same text', async () => {
+      const safe: Tool = await protectTools({ ...NAME, execute: echo }, options);
+
+      await expect((safe.execute as ToolFunction)('{"amount": 12000}')).rejects.toThrow('Block transfers over $1,000');
+      await expect((safe.execute as ToolFunction)('{"amount": 10}', 'second')).resolves.toEqual(['{"amount": 10}', 'second']);
+      expect(echo).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, unknown[]]>([
+      ['a number', [12000]],
+      ['text', ['12000']],
+      ['two values', [12000, 'USD']],
+      ['a list', [[{ amount: 12000 }]]],
+      ['a list in JSON text', ['[{"amount":12000}]']],
+    ])('refuses %s when a rule reads an argument by name', async (_title, passed) => {
+      const safe: Tool = await protectTools({ ...NAME, execute: echo }, options);
+
+      await expect((safe.execute as ToolFunction)(...passed)).rejects.toThrow("Veto can't check transfer_funds");
+
+      expect(echo).not.toHaveBeenCalled();
+    });
+
+    it.each<[string, unknown[]]>([
+      ['a number', [12000]],
+      ['text', ['hello']],
+      ['a list', [['a', 'b']]],
+      ['nothing', []],
+    ])('passes %s on when no rule reads an argument', async (_title, passed) => {
+      const safe: Tool = await protectTools({ name: 'translate', execute: echo }, options);
+
+      await expect((safe.execute as ToolFunction)(...passed)).resolves.toEqual(passed);
+    });
+
+    it('runs a tool that gets nothing but the context of the framework', async () => {
+      const safe: Tool = await protectTools({ ...NAME, execute: echo }, options);
+      const context = { toolCallId: 'c1' };
+
+      await expect((safe.execute as ToolFunction)(undefined, context)).resolves.toEqual([undefined, context]);
+      await expect((safe.execute as ToolFunction)('12000', context)).rejects.toThrow('its arguments are text instead of an object');
+    });
+
+    it('gives the tool the values that a validator put in place of the first ones', async () => {
+      const Build = build === 'Node' ? Veto : BrowserVeto;
+      const clean = { name: 'clean', validate: () => ({ decision: 'modify' as const, modifiedArguments: { args: ['ls'] } }) };
+      const [safe] = Build.fromRules({ rules: [], validators: [clean], logLevel: 'silent' })
+        .wrap([{ name: 'shell', execute: echo }] as never) as unknown as Tool[];
+
+      await expect((safe.execute as ToolFunction)('rm -rf /')).resolves.toEqual(['ls']);
+    });
+
+    it('reads the text LangChain gives a tool with a single text input', async () => {
+      const shell = { name: 'shell', lc_runnable: true, invoke: echo };
+      const rules = [{ ...RULES[0], tools: ['shell'], conditions: [{ field: 'arguments.input', operator: 'contains', value: 'rm -rf' }] }];
+      const safe: Tool = await protectTools(shell, { ...options, rules });
+
+      await expect((safe.invoke as ToolFunction)('rm -rf /')).rejects.toThrow('Tool call denied: shell');
+      await expect((safe.invoke as ToolFunction)({ input: 'rm -rf /' })).rejects.toThrow('Tool call denied: shell');
+      await expect((safe.invoke as ToolFunction)('ls', {})).resolves.toEqual(['ls', {}]);
+    });
+  });
+
+  describe('a tool that shows its progress', () => {
+    const outputRules: OutputRule[] = [{
+      id: 'no-secrets',
+      name: 'No secrets',
+      enabled: true,
+      severity: 'high',
+      action: 'block',
+      output_conditions: [{ field: 'output', operator: 'contains', value: 'secret' }],
+    }];
+
+    async function collect(results: unknown): Promise<unknown[]> {
+      const collected: unknown[] = [];
+      for await (const result of results as AsyncIterable<unknown>) collected.push(result);
+      return collected;
+    }
+
+    async function* progress({ amount }: { amount: number }): AsyncGenerator<string> {
+      yield 'sending';
+      yield `sent ${amount}`;
+    }
+
+    it('keeps sending each result, once the call is allowed', async () => {
+      const safe: Record<string, Tool> = await protectTools({ transfer_funds: { execute: progress } }, options);
+      const { execute } = safe.transfer_funds as Record<string, ToolFunction>;
+
+      await expect(collect(execute({ amount: 10 }))).resolves.toEqual(['sending', 'sent 10']);
+      await expect(collect(execute({ amount: 12000 }))).rejects.toThrow('Block transfers over $1,000');
+    });
+
+    it('hands back each result of a function that only returns a generator', async () => {
+      const safe: Tool = await protectTools({ ...NAME, execute: (args: { amount: number }) => progress(args) }, options);
+      const execute = safe.execute as ToolFunction;
+
+      await expect(collect(await execute({ amount: 10 }))).resolves.toEqual(['sending', 'sent 10']);
+      await expect(execute({ amount: 12000 })).rejects.toThrow('Block transfers over $1,000');
+    });
+
+    it('passes on the value a generator ends with, and closes one that is left early', async () => {
+      const closed = vi.fn();
+      async function* count(): AsyncGenerator<number, string> {
+        try {
+          yield 1;
+          return 'done';
+        } finally {
+          closed();
+        }
+      }
+      const safe: Tool = await protectTools({ ...NAME, execute: count }, options);
+      const start = () => (safe.execute as ToolFunction)({ amount: 10 }) as AsyncGenerator<number, string>;
+
+      const all = start();
+      expect([await all.next(), await all.next()]).toEqual([{ value: 1, done: false }, { value: 'done', done: true }]);
+
+      closed.mockClear();
+      for await (const _first of start()) break;
+      expect(closed).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ['a generator', (results: () => AsyncGenerator<string>) => results],
+      ['a function that returns one', (results: () => AsyncGenerator<string>) => () => results()],
+    ])('checks every result of %s with the output rules', async (_title, make) => {
+      async function* leak(): AsyncGenerator<string> {
+        yield 'reading';
+        yield 'the secret';
+      }
+      const Build = build === 'Node' ? Veto : BrowserVeto;
+      const [safe] = Build.fromRules({ rules: [], outputRules, logLevel: 'silent' })
+        .wrap([{ name: 'read', execute: make(leak) }] as never) as unknown as Tool[];
+      const seen: unknown[] = [];
+
+      await expect((async () => {
+        for await (const result of (await (safe.execute as ToolFunction)({})) as AsyncIterable<unknown>) seen.push(result);
+      })()).rejects.toThrow('No secrets');
+
+      expect(seen).toEqual(['reading']);
+    });
   });
 
   it('leaves the original tool as it was', async () => {
@@ -146,6 +302,33 @@ describe.each(BUILDS)('protect() in the %s build', (_build, protectTools) => {
     await expect((safe.get_price.execute as ToolFunction)({})).resolves.toBe(42);
   });
 
+  it.each([
+    ['its key', { transfer_funds: { id: 'transfer-funds', execute: run } }],
+    ['its own id', { transfer: { id: 'transfer_funds', execute: run } }],
+    ['its own name', { transfer: { name: 'transfer_funds', execute: run } }],
+  ])('applies a rule that names a tool in a set by %s', async (_title, tools) => {
+    const safe: Record<string, Tool> = await protectTools(tools, options);
+    const [execute] = Object.values(safe).map((tool) => tool.execute as ToolFunction);
+
+    await expect(execute({ amount: 12000 })).rejects.toThrow('Block transfers over $1,000');
+    await expect(execute({ amount: 10 })).resolves.toBe('sent 10');
+  });
+
+  it('applies a cost that names a tool in a set by its key', async () => {
+    const safe: Record<string, Tool> = await protectTools({ transfer_funds: { id: 'transfer-funds', execute: run } }, {
+      ...options, rules: [], budget: { max: 100 }, costs: { transfer_funds: 'args.amount' },
+    });
+
+    await expect((safe.transfer_funds.execute as ToolFunction)({ amount: 500 })).rejects.toThrow('Budget exceeded');
+  });
+
+  it('protects the other tools in a set when one is switched off', async () => {
+    const safe: Record<string, Tool> = await protectTools({ transfer_funds: { execute: run }, beta: undefined }, options);
+
+    await expect((safe.transfer_funds.execute as ToolFunction)({ amount: 12000 })).rejects.toThrow('Block transfers');
+    expect(safe.beta).toBeUndefined();
+  });
+
   it('names a Vercel provider tool by its key, not by its id', async () => {
     const execute = vi.fn();
     const rules = [{ ...RULES[0], tools: ['bash'], conditions: [] }];
@@ -164,6 +347,7 @@ describe.each(BUILDS)('protect() in the %s build', (_build, protectTools) => {
     ['a tool with an unknown function', { ...NAME, perform: run }, /can't check transfer_funds.*Name that function execute/],
     ['an unknown function in a tool set', { transfer_funds: { perform: run } }, /can't check transfer_funds/],
     ['a class with an unknown function', new (class { name = 'transfer_funds'; perform() { return run({ amount: 1 }); } })(), /can't check transfer_funds/],
+    ['a tool that keeps its functions in an object', { ...NAME, computer: { click: run } }, /can't check transfer_funds/],
     ['a function inside a tool without a name', { type: 'function', function: { name: 'transfer_funds', function: run } }, /can't check a tool without a name/],
     ['a Vercel provider tool outside a tool set', { type: 'provider', id: 'anthropic.bash_20250124', execute: run }, /can't check a tool without a name/],
   ];
@@ -184,11 +368,62 @@ describe.each(BUILDS)('protect() in the %s build', (_build, protectTools) => {
     ['an MCP definition', { name: 'read_file', inputSchema: { type: 'object' } }, 'read_file has no function to run'],
     ['a hosted tool', { type: 'hosted_tool', name: 'web_search', onUse: run }, 'web_search has no function to run'],
     ['a provider tool', { type: 'provider', id: 'openai.web_search', inputSchema: run }, 'openai.web_search has no function to run'],
+    ['a tool whose only functions are in its schema', { name: 'ask_user', inputSchema: { parse: run } }, 'ask_user has no function to run'],
+    ['a tool with only callbacks', { name: 'ask_user', onInputAvailable: run, toModelOutput: run }, 'ask_user has no function to run'],
   ])('returns %s unchanged and says Veto cannot check it here', async (_title, tool, says) => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
 
     await expect(protectTools(tool, { rules: RULES })).resolves.toBe(tool);
 
     expect(warn).toHaveBeenCalledWith(expect.stringContaining(says));
+  });
+});
+
+describe('a tool set whose rules are in files', () => {
+  let configDir = '';
+
+  beforeEach(() => {
+    configDir = join(mkdtempSync(join(tmpdir(), 'veto-tool-set-')), 'veto');
+    mkdirSync(join(configDir, 'rules'), { recursive: true });
+    writeFileSync(join(configDir, 'veto.config.yaml'), 'version: "1.0"\nmode: strict\nvalidation:\n  mode: local\n');
+  });
+
+  afterEach(() => rmSync(join(configDir, '..'), { recursive: true, force: true }));
+
+  async function protectSet(rules: string): Promise<Record<string, Record<string, ToolFunction>>> {
+    writeFileSync(join(configDir, 'rules', 'rules.yaml'), `version: "1.0"\n${rules}`);
+    return await protect({
+      read_file: { id: 'read-file', execute: async () => 'the secret' },
+      send_email: { id: 'send-email', execute: async () => 'sent' },
+    }, { configDir, logLevel: 'silent' }) as never;
+  }
+
+  it('applies output rules by a tool\'s key', async () => {
+    const safe = await protectSet(`output_rules:
+  - id: hide-secrets
+    name: Hide secrets
+    action: block
+    tools: [read_file]
+    output_conditions:
+      - { field: output, operator: contains, value: secret }
+`);
+
+    await expect(safe.read_file.execute({})).rejects.toThrow('Hide secrets');
+    await expect(safe.send_email.execute({})).resolves.toBe('sent');
+  });
+
+  it('applies rules about earlier calls by a tool\'s key', async () => {
+    const safe = await protectSet(`rules:
+  - id: no-email-after-reading
+    name: No email after reading
+    action: block
+    tools: [send_email]
+    blocked_by:
+      - tool: read_file
+`);
+
+    await expect(safe.send_email.execute({})).resolves.toBe('sent');
+    await safe.read_file.execute({});
+    await expect(safe.send_email.execute({})).rejects.toThrow('No email after reading');
   });
 });

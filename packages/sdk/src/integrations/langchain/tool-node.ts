@@ -1,5 +1,7 @@
+import { denyLateChange, hasChangedLate, type InterceptionResult } from '../../core/interceptor.js';
 import type { Veto } from '../../core/veto.js';
 import { generateToolCallId } from '../../utils/id.js';
+import { copyArguments } from '../../utils/tool-arguments.js';
 
 export interface VetoToolNodeOptions {
   /** Called when a tool call is allowed. */
@@ -60,7 +62,7 @@ function findCalls(state: any): PendingCalls {
   return {
     calls: calls.filter(({ id }) => id === undefined || !answered.has(id)),
     withCalls: (replacements) => {
-      if (replacements.length === calls.length && replacements.every((call, i) => call === calls[i])) return state;
+      if (replacements.length === 0) return state;
       const copy = Object.assign(Object.create(Object.getPrototypeOf(message)), message, { tool_calls: replacements });
       const changed = messages.map((item, position) => (position === index ? copy : item));
       return Array.isArray(state) ? changed : { ...state, messages: changed };
@@ -117,8 +119,12 @@ export function createVetoToolNode(
     const { calls, withCalls } = findCalls(state);
 
     // Validate ALL tool calls before running any.
-    const approved: NodeToolCall[] = [];
+    let allowed: Array<{ call: NodeToolCall; callId: string; result: InterceptionResult }> = [];
     const denied: Array<{ callId: string; reason: string }> = [];
+    const deny = async (call: NodeToolCall, callId: string, reason: string): Promise<void> => {
+      denied.push({ callId, reason });
+      if (onDeny) await onDeny(call.name, call.args ?? {}, reason);
+    };
 
     for (const call of calls) {
       const callId = call.id ?? generateToolCallId();
@@ -126,17 +132,26 @@ export function createVetoToolNode(
       const result = await veto.validateToolCall({ id: callId, name: call.name, arguments: args });
 
       if (!result.allowed) {
-        const reason = result.validationResult?.reason ?? 'Policy violation';
-        denied.push({ callId, reason });
-        if (onDeny) await onDeny(call.name, args, reason);
+        await deny(call, callId, result.validationResult?.reason ?? 'Policy violation');
         continue;
       }
 
       if (onAllow) await onAllow(call.name, args);
-      const changed = JSON.stringify(result.finalArguments) !== JSON.stringify(args);
-      approved.push(changed ? { ...call, args: result.finalArguments } : call);
+      const isOwn = result.finalArguments === args;
+      allowed.push({ call: isOwn ? call : { ...call, args: result.finalArguments }, callId, result });
     }
 
+    // While one call waited for an approval, the arguments of another may have changed.
+    let late = allowed.filter(({ result }) => hasChangedLate(result));
+    while (late.length > 0) {
+      const refused = new Set(late);
+      allowed = allowed.filter((item) => !refused.has(item));
+      for (const { call, callId } of late) await deny(call, callId, denyLateChange(call.name, callId).reason);
+      late = allowed.filter(({ result }) => hasChangedLate(result));
+    }
+
+    // LangGraph runs the app's callbacks before a tool. They can't change these copies.
+    const approved = allowed.map(({ call }) => ({ ...call, args: copyArguments(call.args) ?? call.args }));
     if (denied.length === 0) return toolNode.invoke(withCalls(approved));
 
     // Build denial messages

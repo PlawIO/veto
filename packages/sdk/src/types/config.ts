@@ -62,6 +62,10 @@ export interface ValidationContext {
   source?: 'interceptor' | 'guard';
   /** Custom context data passed by the user */
   custom?: Record<string, unknown>;
+  /** Set when the rules check a call again: the arguments they saw before those changed */
+  previousArguments?: Record<string, unknown>;
+  /** Set when a tool hands its arguments on to another of its functions: whether the first one had all these values too */
+  hasOnlyKnownValues?: boolean;
 }
 
 /**

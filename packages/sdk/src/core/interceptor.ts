@@ -20,6 +20,7 @@ import type { Logger } from '../utils/logger.js';
 import type { ValidationEngine, AggregatedValidationResult } from './validator.js';
 import type { HistoryTracker } from './history.js';
 import type { BudgetTracker } from './budget.js';
+import type { InnerCall } from './tool-functions.js';
 import { generateToolCallId } from '../utils/id.js';
 import type { OutputValidationResult } from './output-validator.js';
 
@@ -188,6 +189,20 @@ export class ToolCallDeniedError extends Error {
   }
 }
 
+/** Whether the arguments of an allowed call aren't what Veto checked any more. */
+export function hasChangedLate({ aggregatedResult }: InterceptionResult): boolean {
+  // A project's own tests may stand in for Veto and leave this out.
+  return aggregatedResult?.isCurrent() === false;
+}
+
+/** For a call whose arguments changed between the check and the moment the tool would run. */
+export function denyLateChange(toolName: string, callId: string): ToolCallDeniedError {
+  return new ToolCallDeniedError(toolName, callId, {
+    decision: 'deny',
+    reason: `The arguments of ${toolName} changed after Veto checked them, so nothing ran. Make the call again.`,
+  });
+}
+
 /**
  * Tool call interceptor that routes calls through validation.
  */
@@ -248,9 +263,10 @@ export class Interceptor {
    * Intercept and validate a tool call.
    *
    * @param call - The tool call to intercept
+   * @param inner - Set when one function of the tool calls another
    * @returns The interception result
    */
-  async intercept(call: ToolCall): Promise<InterceptionResult> {
+  async intercept(call: ToolCall, inner?: InnerCall): Promise<InterceptionResult> {
     const callId = call.id || generateToolCallId();
 
     this.logger.info('Intercepting tool call', {
@@ -271,14 +287,16 @@ export class Interceptor {
       role: this.role,
       source: 'interceptor',
       custom: this.buildCustomContext(call),
+      previousArguments: inner?.previousArguments,
+      hasOnlyKnownValues: inner?.hasOnlyKnownValues,
     };
 
     // Reserve budget. Returns a token (or null when cost is 0) that we
     // pass back to releaseReservation() if the call ends up denied /
     // aborted / pending approval. Token-based release is idempotent;
     // the legacy `refund(amount)` path could double-spend on retry.
-    const budgetReservation = this.budgetTracker
-      ? this.budgetTracker.reserveCall(call.name, call.arguments)
+    let budgetReservation = this.budgetTracker
+      ? this.budgetTracker.reserveCall(call.name, call.arguments, inner?.previousArguments)
       : null;
 
     // Run before hook
@@ -307,6 +325,12 @@ export class Interceptor {
       ? aggregatedResult.finalResult
       : denyUnapproved(aggregatedResult.finalResult);
     const isShadowOverride = validationResult.metadata?.shadow === true;
+
+    // A validator may have changed the amount, and the budget has to count what the tool runs with.
+    if (this.budgetTracker && !this.onlyRecords && validationResult.decision !== 'deny') {
+      this.budgetTracker.releaseReservation(budgetReservation);
+      budgetReservation = this.budgetTracker.reserveCall(call.name, finalArguments, inner?.previousArguments);
+    }
 
     // Record in history. Use the *final* arguments — these are what the tool
     // actually executed against, so the audit trail matches reality. Earlier
@@ -462,6 +486,18 @@ export class Interceptor {
         content: {
           error: 'Tool not found',
           message: `No tool named "${call.name}" is registered`,
+        },
+        isError: true,
+      };
+    }
+
+    if (hasChangedLate(result)) {
+      return {
+        toolCallId: call.id || generateToolCallId(),
+        toolName: call.name,
+        content: {
+          error: 'Tool call denied',
+          reason: denyLateChange(call.name, result.originalCall.id).reason,
         },
         isError: true,
       };

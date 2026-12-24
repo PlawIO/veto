@@ -1,5 +1,7 @@
+import { denyLateChange, hasChangedLate } from '../../core/interceptor.js';
 import { ToolCallDeniedError, type Veto } from '../../core/veto.js';
 import { generateToolCallId } from '../../utils/id.js';
+import { copyArguments } from '../../utils/tool-arguments.js';
 
 /**
  * Shape of a tool call as passed through LangChain's middleware system.
@@ -75,13 +77,16 @@ export function createVetoLangChainMiddleware(
         arguments: args,
       });
 
-      if (!result.allowed) {
-        const reason = result.validationResult?.reason ?? 'Policy violation';
+      if (result.allowed && onAllow) await onAllow(toolName, args);
+      const lateChange = result.allowed && hasChangedLate(result) ? denyLateChange(toolName, callId) : undefined;
+
+      if (!result.allowed || lateChange) {
+        const reason = lateChange?.reason ?? result.validationResult?.reason ?? 'Policy violation';
 
         if (onDeny) await onDeny(toolName, args, reason);
 
         if (throwOnDeny) {
-          throw new ToolCallDeniedError(
+          throw lateChange ?? new ToolCallDeniedError(
             toolName,
             callId,
             result.validationResult,
@@ -107,17 +112,9 @@ export function createVetoLangChainMiddleware(
         });
       }
 
-      if (onAllow) await onAllow(toolName, args);
-
-      // If arguments were modified, update the request
-      if (result.finalArguments && JSON.stringify(result.finalArguments) !== JSON.stringify(args)) {
-        return handler({
-          ...request,
-          toolCall: { ...tc, args: result.finalArguments },
-        });
-      }
-
-      return handler(request);
+      // LangChain runs the app's callbacks before the tool. They can't change this copy.
+      const checked = result.finalArguments ?? args;
+      return handler({ ...request, toolCall: { ...tc, args: copyArguments(checked) ?? checked } });
     },
   };
 }

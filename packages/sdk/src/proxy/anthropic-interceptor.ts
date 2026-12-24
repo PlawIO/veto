@@ -10,6 +10,7 @@
  */
 
 import { readToolArguments } from '../utils/tool-arguments.js';
+import { readEventData } from './sse.js';
 
 export interface AnthropicPendingToolUse {
   index: number;
@@ -34,17 +35,9 @@ export interface AnthropicSSELineResult {
  * Anthropic sends `event: <type>\ndata: <json>` pairs.
  */
 export function parseAnthropicSSELines(lines: string[]): AnthropicSSELineResult {
-  let eventType: string | undefined;
-  let dataStr: string | undefined;
+  let eventType = lines.filter((line) => line.startsWith('event:')).at(-1)?.slice(6).trim();
+  const dataStr = readEventData(lines);
   const raw = lines.join('\n');
-
-  for (const line of lines) {
-    if (line.startsWith('event:')) {
-      eventType = line.slice(6).trim();
-    } else if (line.startsWith('data:')) {
-      dataStr = line.slice(5).trim();
-    }
-  }
 
   if (!dataStr) {
     return { line: raw, eventType };
@@ -56,6 +49,9 @@ export function parseAnthropicSSELines(lines: string[]): AnthropicSSELineResult 
   } catch {
     return { line: raw, eventType };
   }
+
+  // Clients go by the type in the data, and not every provider sends the event: line.
+  if (typeof data['type'] === 'string') eventType = data['type'];
 
   let hasToolUse = false;
   let toolUseStop = false;
@@ -95,7 +91,8 @@ export function mergeAnthropicToolUseDelta(
   if (eventType === 'content_block_start') {
     const block = data['content_block'] as Record<string, unknown> | undefined;
     if (!block || block['type'] !== 'tool_use') return;
-    pending.set(index, {
+    // Not every provider numbers its blocks, so a call must not replace an earlier one.
+    pending.set(pending.has(index) ? Math.max(...pending.keys()) + 1 : index, {
       index,
       id: typeof block['id'] === 'string' ? block['id'] : '',
       name: typeof block['name'] === 'string' ? block['name'] : '',
@@ -105,7 +102,7 @@ export function mergeAnthropicToolUseDelta(
   } else if (eventType === 'content_block_delta') {
     const delta = data['delta'] as Record<string, unknown> | undefined;
     if (!delta || delta['type'] !== 'input_json_delta') return;
-    const existing = pending.get(index);
+    const existing = [...pending.values()].filter((call) => call.index === index).at(-1);
     if (existing && typeof delta['partial_json'] === 'string') {
       existing.inputRaw += delta['partial_json'] as string;
     }

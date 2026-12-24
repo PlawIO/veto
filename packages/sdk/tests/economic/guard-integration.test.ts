@@ -179,6 +179,32 @@ describe('guard() with economic policies', () => {
     expect(result.economicDenial!.reason).toBe('budget_exceeded');
   });
 
+  it('reads a cost sent as text', async () => {
+    writeConfig({ economic: ECONOMIC_50_USD });
+    const veto = await Veto.init({ configDir: VETO_DIR });
+
+    expect((await veto.guard('pay_tool', { cost: '60' })).economicDenial?.reason).toBe('budget_exceeded');
+    expect((await veto.guard('pay_tool', { cost: '40' })).decision).toBe('allow');
+    expect((await veto.guard('pay_tool', { cost: '40' })).economicDenial?.reason).toBe('budget_exceeded');
+  });
+
+  it.each([['60,000', '"60,000"'], [[60], '[60]'], [true, 'true']])('denies a cost it cannot read: %j', async (cost, shown) => {
+    writeConfig({ economic: ECONOMIC_50_USD });
+    const veto = await Veto.init({ configDir: VETO_DIR });
+
+    const result = await veto.guard('pay_tool', { cost });
+
+    expect(result.decision).toBe('deny');
+    expect(result.reason).toContain(`arguments.cost is ${shown} instead of a number`);
+  });
+
+  it.each([{}, { cost: null }, { cost: '' }])('leaves a call without a cost alone: %j', async (args) => {
+    writeConfig({ economic: ECONOMIC_50_USD });
+    const veto = await Veto.init({ configDir: VETO_DIR });
+
+    expect((await veto.guard('pay_tool', args)).decision).toBe('allow');
+  });
+
   it('accumulates budget through guard() and denies when exhausted', async () => {
     writeConfig({ economic: ECONOMIC_50_USD });
     const veto = await Veto.init({ configDir: VETO_DIR });

@@ -235,6 +235,125 @@ rules:
     expect(allowedAfterVerify.decision).toBe('allow');
   });
 
+  describe('after more calls than the history keeps', () => {
+    const readThenSend = (within = '') => `
+version: "1.0"
+rules:
+  - id: block-after-read
+    name: Block send after read
+    action: block
+    tools: [send_email]
+    blocked_by:
+      - tool: read_file
+        conditions:
+          - field: arguments.path
+            operator: starts_with
+            value: /etc/secrets
+${within}
+`;
+
+    async function readThenKeepBusy(veto: Veto): Promise<void> {
+      await veto.guard('read_file', { path: '/etc/secrets/token.txt' });
+      for (let i = 0; i < 150; i++) {
+        await veto.guard('get_time', { i });
+      }
+    }
+
+    it('still blocks a call that an earlier one rules out', async () => {
+      writeRuleFile(readThenSend());
+      const veto = await Veto.init({ configDir: VETO_DIR });
+
+      await readThenKeepBusy(veto);
+
+      expect(await veto.guard('send_email', { to: 'ops@example.com' })).toMatchObject({
+        decision: 'deny',
+        ruleId: 'block-after-read',
+      });
+    });
+
+    it('still blocks it after the rules are read again', async () => {
+      writeRuleFile(readThenSend());
+      const veto = await Veto.init({ configDir: VETO_DIR });
+      await readThenKeepBusy(veto);
+
+      await veto.reloadLocalRules();
+
+      expect((await veto.guard('send_email', { to: 'ops@example.com' })).decision).toBe('deny');
+    });
+
+    it('keeps to the time window', async () => {
+      vi.useFakeTimers();
+      writeRuleFile(readThenSend('        within: 60'));
+      const veto = await Veto.init({ configDir: VETO_DIR });
+      await readThenKeepBusy(veto);
+
+      expect((await veto.guard('send_email', { to: 'ops@example.com' })).decision).toBe('deny');
+      vi.advanceTimersByTime(61_000);
+      expect((await veto.guard('send_email', { to: 'ops@example.com' })).decision).toBe('allow');
+    });
+
+    it('starts over when the history is cleared', async () => {
+      writeRuleFile(readThenSend());
+      const veto = await Veto.init({ configDir: VETO_DIR });
+      await readThenKeepBusy(veto);
+
+      veto.clearHistory();
+
+      expect((await veto.guard('send_email', { to: 'ops@example.com' })).decision).toBe('allow');
+    });
+  });
+
+  it('does not take a call that still waits for approval as one that was made', async () => {
+    writeRuleFile(
+      `
+version: "1.0"
+rules:
+  - id: require-verify
+    name: Require identity check
+    action: block
+    tools: [transfer_funds]
+    requires:
+      - tool: verify_identity
+  - id: ask-before-verify
+    name: Ask before checking an identity
+    action: require_approval
+    tools: [verify_identity]
+`
+    );
+    const veto = await Veto.init({ configDir: VETO_DIR });
+
+    expect((await veto.guard('verify_identity', { user_id: 'u-1' })).decision).toBe('require_approval');
+
+    expect(await veto.guard('transfer_funds', { amount: 5000 })).toMatchObject({
+      decision: 'deny',
+      ruleId: 'require-verify',
+    });
+  });
+
+  it('does not take a list that cannot be read as proof that a call was made', async () => {
+    writeRuleFile(
+      `
+version: "1.0"
+rules:
+  - id: require-known-reviewer
+    name: Require a known reviewer
+    action: block
+    tools: [deploy]
+    requires:
+      - tool: review
+        conditions:
+          - field: arguments.reviewer
+            operator: in
+            value: { kind: feed, feed_id: reviewers, version: latest, max_staleness_sec: 60, fallback: fail_closed }
+`
+    );
+    const veto = await Veto.init({ configDir: VETO_DIR });
+
+    await veto.guard('review', { reviewer: 'someone' });
+
+    expect((await veto.guard('deploy', {})).ruleId).toBe('require-known-reviewer');
+  });
+
   it('applies sequence checks only to retained history entries', async () => {
     writeRuleFile(
       `

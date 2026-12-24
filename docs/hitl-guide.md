@@ -127,6 +127,12 @@ Each record includes:
 - `decision`
 - `reason`
 
+### 5) What runs after an approval
+
+Veto runs a tool only with the arguments that were approved. If your program changes them while the call waits, Veto refuses the call and says so. Give each call its own arguments object, and don't reuse it for the next one.
+
+A reviewer can be asked twice about one call: when a validator of yours changes the arguments, or when a tool passes other arguments on to its own function.
+
 ## Python (Cloud Approval + Decision Export)
 
 Python SDK supports approval flow in cloud mode and uses the same decision export surface.

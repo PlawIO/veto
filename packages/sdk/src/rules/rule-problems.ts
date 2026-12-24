@@ -16,6 +16,7 @@ import { isSemanticOutputRule } from '../core/output-rule-detectors.js';
 import { isUnreadableNumber } from '../deterministic/numbers.js';
 import { isSafePattern } from '../deterministic/regex-safety.js';
 import type { Logger } from '../utils/logger.js';
+import { show } from '../utils/show.js';
 import { createSafeRegex, evaluateTimeWindow, resolveFieldPath } from './condition-evaluator.js';
 import { POLICY_IR_V1_SCHEMA } from './policy-ir-schema.js';
 import { isConditionValueRef, type OutputRule, type Rule } from './types.js';
@@ -33,6 +34,8 @@ export interface RuleProblems {
   problems: string[];
   /** What Veto's own engine can't apply. A server or a model that gets the rules may still understand them. */
   localProblems: string[];
+  /** True when something isn't written the way the schema says. */
+  isMalformed: boolean;
 }
 
 /** The JSON Schema keywords the policy schema uses. */
@@ -119,11 +122,6 @@ function hasType(type: string, value: unknown): boolean {
     default:
       return typeof value === type;
   }
-}
-
-function show(value: unknown): string {
-  const text = typeof value === 'string' ? `"${value}"` : JSON.stringify(value) ?? String(value);
-  return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 }
 
 function oneOfWords(values: readonly unknown[]): string {
@@ -375,16 +373,37 @@ function describe({ path, text }: Problem, policy: JsonObject): string {
   return `${label}${name ? `"${name}" ` : ''}${text}`;
 }
 
+/** What a field such as "role" reads from the call's surroundings. Any other short name is an argument. */
+const CONTEXT_NAMES = new Set([
+  'tool_name', 'session_id', 'agent_id', 'user_id', 'role', 'context', 'custom', 'market', 'budget', 'portfolio',
+]);
+
+/** Whether a rule that can stop one of these tools reads an argument by its name. */
+export function readsArgumentNames(rules: readonly Rule[]): boolean {
+  return rules.some(({ action, tools, conditions, condition_groups: groups }) => (
+    Boolean(tools?.length)
+    && ['block', 'require_approval', 'require_payment'].includes(action)
+    && [...(conditions ?? []), ...(groups ?? []).flat()].some(({ field, expression }) => {
+      if (expression) return /\barguments\.(?!args\b)/.test(expression);
+      const [first, name] = (field ?? '').split('.');
+      if (first === 'arguments') return name !== undefined && name !== 'args';
+      return first !== '' && first !== 'args' && !CONTEXT_NAMES.has(first);
+    })
+  ));
+}
+
 /** Why a rule stops a call, naming the argument when it counted as past a limit because it isn't a number. */
 export function describeMatch(rule: Rule, context: Record<string, unknown>): string {
   const reason = rule.description ?? `Matched rule: ${rule.name}`;
 
-  for (const { field, operator } of [...(rule.conditions ?? []), ...(rule.condition_groups ?? []).flat()]) {
-    if (!field || !(NUMBER_OPERATORS.has(String(operator)) || operator === 'percent_of')) continue;
-    const value = resolveFieldPath(field, context);
-    if (!isUnreadableNumber(value)) continue;
-    const problem = typeof value === 'string' ? `is ${show(value)}, which Veto can't read as a number` : "isn't a number";
-    return `${reason} (${field} ${problem})`;
+  for (const { field, operator, reference } of [...(rule.conditions ?? []), ...(rule.condition_groups ?? []).flat()]) {
+    const compared = operator === 'percent_of' ? [field, reference] : NUMBER_OPERATORS.has(String(operator)) ? [field] : [];
+    for (const name of compared) {
+      const value = name ? resolveFieldPath(name, context) : undefined;
+      if (!isUnreadableNumber(value)) continue;
+      const problem = typeof value === 'string' ? `is ${show(value)}, which Veto can't read as a number` : "isn't a number";
+      return `${reason} (${name} ${problem})`;
+    }
   }
   return reason;
 }
@@ -427,6 +446,7 @@ function withMeaning(policy: JsonObject, found: Problem[]): RuleProblems {
       ...checkList('output_rules', checkMeaning),
     ].map((problem) => describe(problem, policy)),
     localProblems: checkList('rules', checkMeaning).map((problem) => describe(problem, policy)),
+    isMalformed: found.length > 0,
   };
 }
 
@@ -456,6 +476,17 @@ export function findRuleProblems(rules: unknown, outputRules: unknown = []): Rul
           : check(fields[field], rule[field], [...path, field], true));
     });
   }));
+}
+
+/** Leaves out the rules that can't be used. Log and shadow modes still go by the others. */
+export function keepUsableRules(rules: unknown, outputRules: unknown): { rules: Rule[]; outputRules: OutputRule[] } {
+  const keep = <T>(items: unknown, find: (item: unknown) => RuleProblems): T[] => (
+    Array.isArray(items) ? items.filter((item) => find(item).problems.length === 0) as T[] : []
+  );
+  return {
+    rules: keep<Rule>(rules, (rule) => findRuleProblems([rule])),
+    outputRules: keep<OutputRule>(outputRules, (rule) => findRuleProblems([], [rule])),
+  };
 }
 
 /** Checks rules that Veto's own engine is going to apply. */

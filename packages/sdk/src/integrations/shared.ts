@@ -50,13 +50,6 @@ export class VetoRuntimeAdapterError extends Error {
   }
 }
 
-export function asRecord(value: unknown): Record<string, unknown> {
-  if (typeof value === 'object' && value !== null && !Array.isArray(value)) {
-    return value as Record<string, unknown>;
-  }
-  return {};
-}
-
 export async function guardRuntimeToolCall(
   veto: Veto,
   call: RuntimeToolCall,

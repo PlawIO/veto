@@ -28,10 +28,18 @@ import {
   type Logger,
 } from '../utils/logger.js';
 import { generateId, generateToolCallId } from '../utils/id.js';
+import { serializeArguments } from '../utils/tool-arguments.js';
 import { ValidationEngine } from './validator.js';
 import { HistoryTracker, type HistoryStats } from './history.js';
-import { BudgetTracker, BudgetExceededError, type BudgetStatus } from './budget.js';
-import { Interceptor, ToolCallDeniedError, type InterceptionResult, type DenialDetails } from './interceptor.js';
+import { countsForSequence, SequenceMemory, type SequenceKind } from './sequence-memory.js';
+import { BudgetTracker, BudgetExceededError, describeBudgetProblem, type BudgetStatus } from './budget.js';
+import {
+  denyLateChange,
+  Interceptor,
+  ToolCallDeniedError,
+  type InterceptionResult,
+  type DenialDetails,
+} from './interceptor.js';
 import type { EconomicContext, EconomicDenialDetails, EconomicPolicyConfig, BudgetScope, EconomicBudgetStatus } from '../economic/types.js';
 import { EconomicEvaluator, type EconomicEvaluationResult } from '../economic/evaluator.js';
 import { LocalBudgetEngine } from '../economic/budget-engine.js';
@@ -40,6 +48,7 @@ import type {
   Rule,
   RuleSeverity,
   OutputRule,
+  RuleSequenceConstraint,
   FeedProvider,
   ToolCallContext,
   ToolCallHistorySummary,
@@ -48,9 +57,23 @@ import type {
 import { compile, evaluate } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
 import { evaluateConditionCollections } from '../rules/condition-evaluator.js';
-import { describeLoadError, describeMatch, findLocalRuleProblems, reportLoadError } from '../rules/rule-problems.js';
+import {
+  describeLoadError,
+  describeMatch,
+  findLocalRuleProblems,
+  keepUsableRules,
+  readsArgumentNames,
+  reportLoadError,
+} from '../rules/rule-problems.js';
 import { isEmptyApiKey } from './api-key.js';
-import { describeCallProblem, wrapToolFunctions, type NamedTool } from './tool-functions.js';
+import {
+  describeCallProblem,
+  ToolNames,
+  wrapToolFunctions,
+  type ApprovedCall,
+  type InnerCall,
+  type NamedTool,
+} from './tool-functions.js';
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
 import type { KernelConfig, KernelToolCall } from '../kernel/types.js';
 import type { KernelClient as KernelClientType } from '../kernel/client.js';
@@ -168,6 +191,8 @@ export interface VetoRuntimeInfo {
   /** Why the rules can't be used. Undefined when they loaded. */
   rulesLoadError?: string;
 }
+
+const RULE_VALIDATOR = 'veto-rule-validator';
 
 const RESERVED_LOCAL_CONTEXT_KEYS = new Set(['market', 'budget', 'portfolio']);
 
@@ -287,6 +312,8 @@ interface LoadedRulesState {
   globalOutputRules: OutputRule[];
   /** One sentence for each rule, file or folder that can't be used. */
   problems: string[];
+  /** The same for files that only hold rules for calls. No problem when Veto Cloud holds those. */
+  inputProblems: string[];
   /** The same for rules that only Veto's own engine can't apply. */
   localProblems: string[];
   /** Says why there was no rule file to read. A problem unless a server holds the rules. */
@@ -302,6 +329,8 @@ interface LocalRulesSource {
   dir: string;
   recursive: boolean;
   sourceFiles: string[];
+  /** Settings in veto.config.yaml that look like rules but aren't read. */
+  configProblems: string[];
 }
 
 interface LocalApprovalConfig {
@@ -316,7 +345,10 @@ interface LocalApprovalConfig {
 }
 
 type NodePathModule = Pick<typeof import('node:path'), 'join' | 'resolve'>;
-type RuleFilesModule = Pick<typeof import('../rules/rule-files.js'), 'loadRuleFiles' | 'readConfigFile'>;
+type RuleFilesModule = Pick<
+  typeof import('../rules/rule-files.js'),
+  'findConfigProblems' | 'loadRuleFiles' | 'readConfigFile'
+>;
 
 class LocalApprovalTimeoutError extends Error {
   constructor(timeoutMs: number) {
@@ -518,6 +550,7 @@ export class Veto {
   private readonly validationEngine: ValidationEngine;
   private readonly historyTracker: HistoryTracker;
   private readonly budgetTracker: BudgetTracker | null;
+  private readonly budgetProblem?: string;
   private readonly economicEvaluator: EconomicEvaluator | null;
   private readonly economicBudgetEngine: LocalBudgetEngine | null;
   private readonly interceptor: Interceptor;
@@ -578,6 +611,11 @@ export class Veto {
   private localSourceFiles: string[] = [];
   private readonly localRulesDir?: string;
   private readonly localRulesRecursive: boolean;
+  private readonly configProblems: string[];
+  private readonly toolNames = new ToolNames();
+  private readonly sequenceMemory = new SequenceMemory((constraint, entry) => (
+    this.meetsConstraint(constraint, entry, 'blocked_by')
+  ));
   private readonly browserMode: boolean;
   private readonly compiledExpressionCache = new Map<string, ASTNode>();
   private refreshIntervalId: ReturnType<typeof setInterval> | null = null;
@@ -597,6 +635,7 @@ export class Veto {
     this.localSourceFiles = localRulesSource?.sourceFiles ?? [];
     this.localRulesDir = localRulesSource?.dir;
     this.localRulesRecursive = localRulesSource?.recursive ?? true;
+    this.configProblems = localRulesSource?.configProblems ?? [];
     this.browserMode = browserMode;
     this.otelTracer = options._otelTracer ?? null;
 
@@ -810,6 +849,8 @@ export class Veto {
     this.validationEngine = new ValidationEngine({
       logger: this.logger,
       defaultDecision,
+      ruleValidator: RULE_VALIDATOR,
+      onlyRecords: this.onlyRecords,
       otelTracer: this.otelTracer,
     });
 
@@ -831,7 +872,7 @@ export class Veto {
 
     // Add the rule validator based on validation mode
     this.validationEngine.addValidator({
-      name: 'veto-rule-validator',
+      name: RULE_VALIDATOR,
       description: this.validationMode === 'kernel'
         ? 'Validates tool calls via local kernel model'
         : this.validationMode === 'custom'
@@ -842,23 +883,14 @@ export class Veto {
               ? 'Validates tool calls via local deterministic rules'
               : 'Validates tool calls via external API',
       priority: 50,
-      validate: (ctx) => {
+      validate: async (ctx) => {
         const refusal = this.refuseUncheckable(ctx);
-        if (refusal) return refusal;
+        // In log and shadow mode guard() still gives the answer of the rules that did load.
+        const goesOn = this.onlyRecords && this.isGuardEvaluation(ctx);
+        if (refusal && !goesOn) return refusal;
 
-        switch (this.validationMode) {
-          case 'local':
-            return this.validateWithLocal(ctx);
-          case 'kernel':
-            return this.validateWithKernel(ctx);
-          case 'custom':
-            return this.validateWithCustom(ctx);
-          case 'cloud':
-            return this.validateWithCloud(ctx);
-          case 'api':
-          default:
-            return this.validateWithAPI(ctx);
-        }
+        const result = await this.validateWithRules(ctx);
+        return refusal && result.decision === 'allow' ? refusal : result;
       },
     });
 
@@ -872,6 +904,7 @@ export class Veto {
     this.historyTracker = new HistoryTracker({
       maxSize: 100,
       logger: this.logger,
+      onAdd: (entry) => this.sequenceMemory.record(entry, this.rulesState.allRules),
       auditLog: auditCfg?.enabled
         ? { enabled: true, path: auditCfg.path }
         : undefined,
@@ -887,6 +920,8 @@ export class Veto {
         },
         costs: config.costs ?? {},
         logger: this.logger,
+        namesOf: (toolName) => this.toolNames.of(toolName),
+        onlyRecords: this.onlyRecords,
       });
       this.logger.info('Budget tracking enabled', {
         max: config.budget.max,
@@ -895,6 +930,7 @@ export class Veto {
     } else {
       this.budgetTracker = null;
     }
+    this.budgetProblem = describeBudgetProblem(config.budget);
 
     // Initialize economic evaluator (if configured)
     if (config.economic?.budgets?.length) {
@@ -970,33 +1006,52 @@ export class Veto {
     return describeLoadError(this.getRuleProblems());
   }
 
-  /** Refuses a call the rules can't be used for, or records that strict mode would. */
+  private validateWithRules(context: ValidationContext): Promise<ValidationResult> {
+    switch (this.validationMode) {
+      case 'local':
+        return this.validateWithLocal(context);
+      case 'kernel':
+        return this.validateWithKernel(context);
+      case 'custom':
+        return this.validateWithCustom(context);
+      case 'cloud':
+        return this.validateWithCloud(context);
+      case 'api':
+      default:
+        return this.validateWithAPI(context);
+    }
+  }
+
+  /** Refuses a call the rules can't be used for. Log and shadow modes let it run and record the refusal. */
   private refuseUncheckable(context: ValidationContext): ValidationResult | undefined {
     const loadError = this.rulesLoadError;
-    if (loadError !== undefined) {
-      return this.denyOrRecord(
-        context,
-        loadError,
-        { source: 'local', rules_load_error: true },
-        'Tool call would be blocked because the rules failed to load (log mode)'
-      );
-    }
+    const reason = loadError ?? describeCallProblem(context.toolName, context.arguments);
+    if (reason === undefined) return undefined;
 
-    const problem = describeCallProblem(context.toolName, context.arguments);
-    return problem === undefined ? undefined : this.denyOrRecord(
+    const metadata = { source: 'local', ...(loadError === undefined ? {} : { rules_load_error: true }) };
+    if (!this.onlyRecords) return { decision: 'deny', reason, metadata };
+
+    const cause = loadError === undefined ? "it can't be checked" : 'the rules failed to load';
+    const recorded = this.recordRefusal(
       context,
-      problem,
-      { source: 'local' },
-      'Tool call would be blocked because it can\'t be checked (log mode)'
+      reason,
+      metadata,
+      `Tool call would be blocked because ${cause} (log mode)`
     );
+    // Whoever calls guard() acts on its decision, and this call may run.
+    return this.isGuardEvaluation(context) ? { ...recorded, decision: 'allow' } : recorded;
   }
 
   private getRuleProblems(): string[] {
-    const { problems, localProblems, noRuleFiles } = this.rulesState;
+    const { inputProblems, localProblems, noRuleFiles } = this.rulesState;
+    const problems = [...(this.budgetProblem ? [this.budgetProblem] : []), ...this.rulesState.problems];
+    if (this.validationMode === 'cloud') return problems;
     return [
+      ...this.configProblems,
       ...problems,
+      ...inputProblems,
       ...(this.validationMode === 'local' ? localProblems : []),
-      ...(noRuleFiles && this.validationMode !== 'cloud' ? [noRuleFiles] : []),
+      ...(noRuleFiles ? [noRuleFiles] : []),
     ];
   }
 
@@ -1007,7 +1062,14 @@ export class Veto {
 
     if (problems.length > 0) {
       reportLoadError(problems, this.mode, this.logger);
-    } else if (this.validationMode !== 'cloud' && allRules.length + allOutputRules.length === 0) {
+    } else if (this.validationMode === 'cloud') {
+      const unused = [...this.configProblems, ...this.rulesState.inputProblems];
+      if (unused.length > 0) {
+        this.logger.warn(
+          `Some rules on this machine can't be used. Veto Cloud decides which calls run, so that stops nothing, but fix or delete them: ${unused.join(' ')}`
+        );
+      }
+    } else if (allRules.length + allOutputRules.length === 0) {
       this.logger.warn('Veto has no active rules, so no rule will stop a tool call.');
     }
   }
@@ -1035,7 +1097,7 @@ export class Veto {
    */
   static async init(options: VetoOptions = {}): Promise<Veto> {
     const pathModule = await Veto.loadNodePathModule();
-    const { loadRuleFiles, readConfigFile } = await Veto.loadRuleFilesModule();
+    const { findConfigProblems, loadRuleFiles, readConfigFile } = await Veto.loadRuleFilesModule();
     const configDir = pathModule.resolve(options.configDir ?? './veto');
 
     const configPath = pathModule.join(configDir, 'veto.config.yaml');
@@ -1092,6 +1154,7 @@ export class Veto {
         dir: rulesDir,
         recursive,
         sourceFiles: rules.sourceFiles,
+        configProblems: configFile ? findConfigProblems(configFile as Record<string, unknown>, configPath) : [],
       }
     );
     if (emptyApiKey && veto.validationMode !== 'cloud' && !rules.state.noRuleFiles) {
@@ -1420,16 +1483,18 @@ export class Veto {
       globalRules: [],
       globalOutputRules: [],
       problems: [],
+      inputProblems: [],
       localProblems: [],
     };
   }
 
-  /** Indexes rules that came from code or a server, or records why they can't be used. */
+  /** Indexes rules that came from code or a server, and records why the others can't be used. */
   private static checkAndIndexRules(rules: Rule[], outputRules: OutputRule[] = []): LoadedRulesState {
-    const problems = findLocalRuleProblems(rules, outputRules);
-    return problems.length > 0
-      ? { ...Veto.createEmptyRulesState(), problems }
-      : Veto.indexRules(rules, outputRules);
+    const usable = keepUsableRules(rules, outputRules);
+    return {
+      ...Veto.indexRules(usable.rules, usable.outputRules),
+      problems: findLocalRuleProblems(rules, outputRules),
+    };
   }
 
   private static checkAndIndexCloudRules({ policies, outputRules }: CloudPoliciesResponse): LoadedRulesState {
@@ -1502,6 +1567,7 @@ export class Veto {
     const state: LoadedRulesState = {
       ...Veto.indexRules(loaded.rules, loaded.outputRules),
       problems: loaded.problems,
+      inputProblems: loaded.inputProblems,
       localProblems: loaded.localProblems,
       noRuleFiles: loaded.noRuleFiles,
     };
@@ -1522,14 +1588,15 @@ export class Veto {
    * Get rules applicable to a tool.
    */
   private getRulesForTool(toolName: string): Rule[] {
-    const toolSpecific = this.rulesState.rulesByTool.get(toolName) ?? [];
-    return [...this.rulesState.globalRules, ...toolSpecific];
+    const toolSpecific = this.toolNames.of(toolName).flatMap((name) => this.rulesState.rulesByTool.get(name) ?? []);
+    return [...new Set([...this.rulesState.globalRules, ...toolSpecific])];
   }
 
   private getOutputRulesForTool(toolName: string): OutputRule[] {
-    const toolSpecific = this.rulesState.outputRulesByTool.get(toolName) ?? [];
+    const toolSpecific = this.toolNames.of(toolName)
+      .flatMap((name) => this.rulesState.outputRulesByTool.get(name) ?? []);
     const remote = this.remoteOutputRulesByTool.get(toolName) ?? [];
-    return [...this.rulesState.globalOutputRules, ...toolSpecific, ...remote]
+    return [...new Set([...this.rulesState.globalOutputRules, ...toolSpecific, ...remote])]
       .filter((rule) => rule.enabled !== false);
   }
 
@@ -1542,9 +1609,8 @@ export class Veto {
     if (problem) {
       this.remoteOutputProblemsByTool.set(toolName, `Veto can't use an output rule the server sent. ${problem}`);
       this.logger.error("Veto can't use an output rule the server sent", { tool: toolName, problem });
-    } else {
-      this.remoteOutputRulesByTool.set(toolName, outputRules);
     }
+    this.remoteOutputRulesByTool.set(toolName, keepUsableRules([], outputRules).outputRules);
   }
 
   private isGuardEvaluation(context: ValidationContext): boolean {
@@ -1703,30 +1769,33 @@ export class Veto {
     metadata: Record<string, unknown>,
     logModeMessage: string
   ): ValidationResult {
-    if (this.shouldApplyLogModeOverride(context)) {
-      if (this.mode === 'shadow') {
-        return this.applyShadowModeOverride(context, 'deny', reason, metadata);
-      }
+    return this.shouldApplyLogModeOverride(context)
+      ? this.recordRefusal(context, reason, metadata, logModeMessage)
+      : { decision: 'deny', reason, metadata };
+  }
 
-      this.logger.warn(logModeMessage, {
-        tool: context.toolName,
-        reason,
-      });
-
-      return {
-        decision: 'allow',
-        reason: `[LOG MODE] Would block: ${reason}`,
-        metadata: {
-          ...metadata,
-          blocked_in_strict_mode: true,
-        },
-      };
+  private recordRefusal(
+    context: ValidationContext,
+    reason: string,
+    metadata: Record<string, unknown>,
+    logModeMessage: string
+  ): ValidationResult {
+    if (this.mode === 'shadow') {
+      return this.applyShadowModeOverride(context, 'deny', reason, metadata);
     }
 
-    return {
-      decision: 'deny',
+    this.logger.warn(logModeMessage, {
+      tool: context.toolName,
       reason,
-      metadata,
+    });
+
+    return {
+      decision: 'allow',
+      reason: `[LOG MODE] Would block: ${reason}`,
+      metadata: {
+        ...metadata,
+        blocked_in_strict_mode: true,
+      },
     };
   }
 
@@ -2055,11 +2124,18 @@ export class Veto {
     let firstNonBlockingRule: Rule | null = null;
 
     for (const rule of rules) {
-      if (!this.matchesLocalRule(rule, context, localContext)) {
-        continue;
+      try {
+        if (!this.matchesLocalRule(rule, context, localContext)) continue;
+      } catch (error) {
+        const reason = `Rule "${rule.name}" can't be checked: ${error instanceof Error ? error.message : String(error)}.`;
+        return { decision: 'deny', reason, metadata: this.toLocalRuleMetadata(rule) };
       }
 
       if (rule.rate_limits && rule.rate_limits.length > 0) {
+        if (context.previousArguments && this.matchesPreviousArguments(rule, context)) {
+          // This call was already counted.
+          continue;
+        }
         const rateLimitDenial = await evaluateRateLimits(
           rule.rate_limits,
           context,
@@ -2135,6 +2211,10 @@ export class Veto {
       }
 
       if (rule.action === 'require_approval' && !firstApprovalRule) {
+        if (context.previousArguments && context.hasOnlyKnownValues && this.matchesPreviousArguments(rule, context)) {
+          // These values were already approved for this call.
+          continue;
+        }
         firstApprovalRule = rule;
         continue;
       }
@@ -2202,7 +2282,8 @@ export class Veto {
         };
       }
 
-      return this.handleLocalApprovalFlow(context, decisiveRule, reason);
+      const asked = serializeArguments(context.arguments);
+      return this.keepIfUnchanged(context, asked, await this.handleLocalApprovalFlow(context, decisiveRule, reason));
     }
 
     if (decisiveRule.action === 'block') {
@@ -2303,6 +2384,7 @@ export class Veto {
       localContext,
       {
         now: validationContext.timestamp,
+        feedProvider: this.feedProvider,
         unreadableNumberMatches: rule.action !== 'allow',
         evaluateExpression: (expression, evalContext) =>
           this.evaluateLocalExpression(expression, evalContext),
@@ -2318,6 +2400,11 @@ export class Veto {
       validationContext.callHistory,
       validationContext.timestamp
     );
+  }
+
+  private matchesPreviousArguments(rule: Rule, context: ValidationContext): boolean {
+    const previous = { ...context, arguments: context.previousArguments! };
+    return this.matchesLocalRule(rule, previous, this.buildLocalEvaluationContext(previous));
   }
 
   private matchesLocalRuleAgents(rule: Rule, agentId?: string): boolean {
@@ -2350,58 +2437,41 @@ export class Veto {
       return true;
     }
 
-    const blockedByMatched = blockedBy.some((constraint) =>
-      this.hasMatchingHistoryEntry(constraint, history, now, true)
-    );
+    const isMet = (constraint: RuleSequenceConstraint, kind: SequenceKind): boolean => {
+      const oldest = typeof constraint.within === 'number'
+        ? now.getTime() - Math.max(0, constraint.within) * 1000
+        : Number.NEGATIVE_INFINITY;
+      const isInTime = (time: number | undefined): boolean =>
+        time !== undefined && time >= oldest && (oldest === Number.NEGATIVE_INFINITY || time <= now.getTime());
 
-    const missingRequirement = requires.some((constraint) =>
-      !this.hasMatchingHistoryEntry(constraint, history, now, false)
-    );
+      return (kind === 'blocked_by' && isInTime(this.sequenceMemory.lastMet(constraint)))
+        || history.some((entry) => isInTime(entry.timestamp.getTime()) && this.meetsConstraint(constraint, entry, kind));
+    };
 
-    return blockedByMatched || missingRequirement;
+    return blockedBy.some((constraint) => isMet(constraint, 'blocked_by'))
+      || requires.some((constraint) => !isMet(constraint, 'requires'));
   }
 
-  private hasMatchingHistoryEntry(
-    constraint: NonNullable<Rule['requires']>[number],
-    history: readonly ToolCallHistoryEntry[],
-    now: Date,
-    unreadableNumberMatches: boolean
+  private meetsConstraint(
+    constraint: RuleSequenceConstraint,
+    entry: ToolCallHistoryEntry,
+    kind: SequenceKind
   ): boolean {
-    const nowMs = now.getTime();
-    const withinMs = typeof constraint.within === 'number'
-      ? Math.max(0, constraint.within) * 1000
-      : null;
-
-    return history.some((entry) => {
-      if (entry.toolName !== constraint.tool) {
-        return false;
-      }
-
-      if (entry.validationResult.decision === 'deny') {
-        return false;
-      }
-
-      if (withinMs !== null) {
-        const ageMs = nowMs - entry.timestamp.getTime();
-        if (ageMs < 0 || ageMs > withinMs) {
-          return false;
-        }
-      }
-
-      const historicalContext = this.buildHistoricalEvaluationContext(entry);
-
-      return evaluateConditionCollections(
+    return this.toolNames.of(entry.toolName).includes(constraint.tool)
+      && countsForSequence(entry.validationResult.decision, kind)
+      && evaluateConditionCollections(
         constraint.conditions,
         constraint.condition_groups,
-        historicalContext,
+        this.buildHistoricalEvaluationContext(entry),
         {
           now: entry.timestamp,
-          unreadableNumberMatches,
+          feedProvider: this.feedProvider,
+          feedRefMissing: kind === 'requires' ? 'noMatch' : 'useFallback',
+          unreadableNumberMatches: kind === 'blocked_by',
           evaluateExpression: (expression, evalContext) =>
             this.evaluateLocalExpression(expression, evalContext),
         }
       );
-    });
   }
 
   private buildHistoricalEvaluationContext(
@@ -2896,6 +2966,7 @@ export class Veto {
       apiContext.custom = context.custom;
     }
 
+    const asked = serializeArguments(context.arguments);
     try {
       const response = await client.validate(
         context.toolName,
@@ -2966,7 +3037,7 @@ export class Veto {
         }
 
         if (response.approval_id) {
-          return this.handleApprovalFlow(
+          const result = await this.handleApprovalFlow(
             context,
             response.approval_id,
             approvalReason,
@@ -2974,6 +3045,7 @@ export class Veto {
               ? metadataWithApproval
               : undefined
           );
+          return this.keepIfUnchanged(context, asked, result);
         }
       }
 
@@ -3145,6 +3217,23 @@ export class Veto {
       }
       throw error;
     }
+  }
+
+  /** The program can change the arguments while someone decides. What they approved is then not what would run. */
+  private keepIfUnchanged(
+    context: ValidationContext,
+    asked: string | undefined,
+    result: ValidationResult
+  ): ValidationResult {
+    if (result.decision !== 'allow' || serializeArguments(context.arguments) === asked) return result;
+
+    const reason = `The arguments of ${context.toolName} changed while the call waited for approval, `
+      + 'so nobody approved what would run. Make the call again.';
+    this.logger.warn('Tool call denied because its arguments changed while it waited for approval', {
+      tool: context.toolName,
+      callId: context.callId,
+    });
+    return { ...result, decision: 'deny', reason };
   }
 
   private async handleLocalApprovalFlow(
@@ -3639,6 +3728,7 @@ export class Veto {
       result.decision === 'deny' || result.decision === 'require_approval'
         ? result.decision
         : 'allow';
+    const shadowDecision = this.extractMetadataString(metadata, ['shadow_decision']) ?? decision;
 
     return {
       decision,
@@ -3647,8 +3737,8 @@ export class Veto {
       severity,
       approvalId,
       shadow: this.mode === 'shadow' ? true : undefined,
-      shadowDecision: (this.mode === 'shadow' && decision !== 'allow')
-        ? decision
+      shadowDecision: this.mode === 'shadow' && shadowDecision !== 'allow'
+        ? shadowDecision
         : undefined,
       receipt,
     };
@@ -3864,27 +3954,55 @@ export class Veto {
     return wrapToolFunctions(tool, {
       onlyRecords: this.onlyRecords,
       logger: this.logger,
-      check: async ({ toolName, arguments: input, passed }, run) => {
-        const result = await this.validateToolCall({
-          id: generateToolCallId(),
+      // A server takes plain values under "args", but no list in place of the arguments.
+      needsNames: (toolName, values) => (
+        this.validationMode === 'local' ? readsArgumentNames(this.getRulesForTool(toolName)) : Array.isArray(values)
+      ),
+      check: async ({ toolName, arguments: input, passed, inner }) => {
+        // The server has just answered about the same values with their names.
+        const callId = generateToolCallId();
+        if (inner?.hasLostNames && inner.hasOnlyKnownValues && this.validationMode !== 'local') {
+          return {
+            callId,
+            arguments: input,
+            isCurrent: () => true,
+            checkOutput: (output) => this.validateOutputOrThrow(toolName, input, output),
+          };
+        }
+        return await this.approveCall({
+          id: callId,
           name: toolName,
           arguments: input,
           headers: Veto.extractInvocationHeaders(...passed),
-        });
-
-        if (!result.allowed) {
-          throw new ToolCallDeniedError(
-            toolName,
-            result.originalCall.id || '',
-            result.validationResult,
-            result.validationResult.metadata?.denial as DenialDetails | undefined
-          );
-        }
-
-        const finalArgs = result.finalArguments ?? input;
-        return await this.validateOutputOrThrow(toolName, finalArgs, await run(finalArgs));
+        }, inner);
       },
     });
+  }
+
+  /** Checks a call that Veto runs itself. Throws when it's denied. */
+  private async approveCall(call: ToolCall, inner?: InnerCall): Promise<ApprovedCall> {
+    const result = await this.validateToolCall(call, inner);
+    if (!result.allowed) {
+      throw new ToolCallDeniedError(
+        call.name,
+        result.originalCall.id || '',
+        result.validationResult,
+        result.validationResult.metadata?.denial as DenialDetails | undefined
+      );
+    }
+
+    const finalArgs = result.finalArguments ?? call.arguments;
+    return {
+      callId: result.originalCall.id,
+      arguments: finalArgs,
+      isCurrent: result.aggregatedResult.isCurrent,
+      checkOutput: (output) => this.validateOutputOrThrow(call.name, finalArgs, output),
+    };
+  }
+
+  /** @internal Lets rules use a tool's key in a tool set next to its own name. */
+  addToolKey(toolName: string, key: string): void {
+    this.toolNames.add(toolName, key);
   }
 
   /**
@@ -3947,29 +4065,19 @@ export class Veto {
       arguments?: Record<string, unknown>;
       headers?: unknown;
     }): Promise<MCPToolResult> => {
+      const { name } = args;
       const callArgs = args.arguments ?? {};
 
-      const result = await veto.validateToolCall({
+      const approved = await veto.approveCall({
         id: generateToolCallId(),
-        name: args.name,
+        name,
         arguments: callArgs,
         headers: args.headers ?? Veto.extractInvocationHeaders(callArgs),
       });
+      if (!approved.isCurrent()) throw denyLateChange(name, approved.callId);
 
-      if (!result.allowed) {
-        const denial = result.validationResult.metadata?.denial as DenialDetails | undefined;
-        throw new ToolCallDeniedError(
-          args.name,
-          result.originalCall.id || '',
-          result.validationResult,
-          denial
-        );
-      }
-
-      const finalArgs = result.finalArguments ?? callArgs;
-      const executionResult = await serverClient.callTool({ name: args.name, arguments: finalArgs });
-      const validatedOutput = await veto.validateOutputOrThrow(args.name, finalArgs, executionResult);
-      return validatedOutput as MCPToolResult;
+      const executionResult = await serverClient.callTool({ name, arguments: approved.arguments });
+      return await approved.checkOutput(executionResult) as MCPToolResult;
     };
 
     this.logger.debug('MCP tools wrapped', { count: tools.length });
@@ -3983,14 +4091,14 @@ export class Veto {
    * (Vercel AI SDK, LangChain) to validate tool calls against
    * configured rules and policies.
    */
-  async validateToolCall(call: ToolCall): Promise<InterceptionResult> {
+  async validateToolCall(call: ToolCall, inner?: InnerCall): Promise<InterceptionResult> {
     const normalizedCall: ToolCall = {
       ...call,
       id: call.id || generateToolCallId(),
     };
 
     try {
-      return await this.interceptor.intercept(normalizedCall);
+      return await this.interceptor.intercept(normalizedCall, inner);
     } catch (error) {
       if (error instanceof BudgetExceededError) {
         this.eventWebhookEmitter.emit({
@@ -4169,8 +4277,9 @@ export class Veto {
     // (no explicit EconomicContext provided, but cost_extraction is configured)
     let implicitEconomicContext: EconomicContext | undefined;
     if (this.economicEvaluator && !context.economic) {
-      const resolvedCost = this.economicEvaluator.resolveCost(toolName, args);
-      if (resolvedCost !== undefined && resolvedCost > 0) {
+      const unreadableCost = this.onlyRecords ? undefined : this.economicEvaluator.describeUnreadableCost(toolName, args);
+      const resolvedCost = unreadableCost ? NaN : this.economicEvaluator.resolveCost(toolName, args);
+      if (resolvedCost !== undefined && resolvedCost !== 0) {
         implicitEconomicContext = {
           cost: resolvedCost,
           currency: 'USD', // Default currency for implicit extraction
@@ -4188,7 +4297,7 @@ export class Veto {
           const result: GuardResult = {
             decision: this.mode === 'shadow' ? 'allow' : econResult.decision,
             reason: econResult.denial
-              ? `Economic: ${econResult.denial.reason}`
+              ? `Economic: ${econResult.denial.reason}${unreadableCost ? ` (${unreadableCost})` : ''}`
               : 'Economic authorization denied',
             economicDenial: econResult.denial,
             shadow: this.mode === 'shadow' ? true : undefined,
@@ -4442,6 +4551,7 @@ export class Veto {
    */
   clearHistory(): void {
     this.historyTracker.clear();
+    this.sequenceMemory.clear();
   }
 
   getBudgetStatus(): BudgetStatus | null {

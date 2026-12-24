@@ -6,8 +6,12 @@ import { Veto } from '../../src/core/veto.js';
 import { Veto as BrowserVeto } from '../../src/browser/veto.js';
 import { guardAutoGenToolCall } from '../../src/integrations/autogen/index.js';
 import { guardCrewAIToolCall } from '../../src/integrations/crewai/index.js';
+import { guardGoogleADKFunctionCall } from '../../src/integrations/google-adk/index.js';
+import { guardLangChainToolCall } from '../../src/integrations/langchain/guard.js';
+import { guardMastraToolCall } from '../../src/integrations/mastra/index.js';
 import { guardVercelAIToolCall } from '../../src/integrations/vercel-ai/guard.js';
 import { createVetoToolGuardrails } from '../../src/integrations/openai-agents/index.js';
+import { fromOpenAIToolCall } from '../../src/providers/adapters.js';
 
 const RULE = {
   id: 'block-large-transfers',
@@ -82,6 +86,69 @@ describe.each([['Node', createNodeVeto], ['the browser', createBrowserVeto]])('c
     const veto = await create(mode);
     const call = { id: 'call_1', name: 'transfer_funds', arguments: '{"amount":12000}' as unknown as Record<string, unknown> };
     expect((await veto.validateToolCall(call)).allowed).toBe(true);
+
+    const result = await veto.guard(call.name, call.arguments);
+    expect(result.decision).toBe('allow');
+    expect(result.shadowDecision).toBe(mode === 'shadow' ? 'deny' : undefined);
+    expect(result.reason).toMatch(/its arguments are text instead of an object/);
+  });
+});
+
+describe('a rule that can\'t be compared with a call', () => {
+  const rule = { ...RULE, conditions: [{ expression: 'arguments.amount > 1000' }] };
+  const unreadable = { amount: 'n/a' };
+
+  it.each([['Node', Veto], ['browser', BrowserVeto as unknown as typeof Veto]])('is named in the refusal, %s build', async (_build, Build) => {
+    const veto = Build.fromRules({ rules: [rule], logLevel: 'silent' });
+    const [tool] = veto.wrap([{ name: 'transfer_funds', execute: async (_args: unknown) => 'sent' }]);
+
+    await expect(tool.execute(unreadable)).rejects.toThrow('Rule "Block transfers over $1,000" can\'t be checked');
+    expect(await veto.guard('transfer_funds', unreadable)).toMatchObject({ decision: 'deny', ruleId: 'block-large-transfers' });
+  });
+
+  it.each(['log', 'shadow'] as const)('lets the call run in %s mode in the browser build', async (mode) => {
+    const veto = BrowserVeto.fromRules({ rules: [rule], mode, logLevel: 'silent' });
+    const [tool] = veto.wrap([{ name: 'transfer_funds', execute: async (_args: unknown) => 'sent' }]);
+    const result = await veto.guard('transfer_funds', unreadable);
+
+    await expect(tool.execute(unreadable)).resolves.toBe('sent');
+    expect(result.decision).toBe('allow');
+    expect(result.reason).toContain('Rule "Block transfers over $1,000" can\'t be checked');
+    expect(result.shadowDecision).toBe(mode === 'shadow' ? 'deny' : undefined);
+  });
+});
+
+describe('a rule that matches in the browser build', () => {
+  const TOO_MUCH = { amount: 12_000 };
+  const setUp = (mode: string, action: 'block' | 'require_approval') => (
+    BrowserVeto.fromRules({ rules: [{ ...RULE, action }], mode: mode as 'strict', logLevel: 'silent' })
+  );
+
+  it.each([
+    ['strict', 'block', true],
+    ['strict', 'require_approval', true],
+    ['log', 'block', true],
+    ['log', 'require_approval', true],
+    ['shadow', 'block', false],
+    ['shadow', 'require_approval', false],
+  ] as const)('in %s mode with %s, a wrapped tool is stopped: %s', async (mode, action, stops) => {
+    const run = vi.fn();
+    const [tool] = setUp(mode, action).wrap([{ name: 'transfer_funds', execute: run }]);
+    const result = tool.execute(TOO_MUCH);
+    if (stops) await expect(result).rejects.toThrow('Tool call denied: transfer_funds');
+    else await result;
+    expect(run).toHaveBeenCalledTimes(stops ? 0 : 1);
+  });
+
+  it.each([
+    ['strict', 'block', false],
+    ['strict', 'require_approval', false],
+    ['log', 'block', false],
+    ['log', 'require_approval', true],
+    ['shadow', 'block', true],
+  ] as const)('in %s mode with %s, validateToolCall allows the call: %s', async (mode, action, allowed) => {
+    const result = await setUp(mode, action).validateToolCall({ name: 'transfer_funds', arguments: TOO_MUCH });
+    expect(result.allowed).toBe(allowed);
   });
 });
 
@@ -96,6 +163,13 @@ describe('helpers that read the model\'s JSON', () => {
     ['AutoGen', async (veto: Veto, text: string) => (await guardAutoGenToolCall(veto, { name: 'transfer_funds', arguments: text })).allowed],
     ['CrewAI', async (veto: Veto, text: string) => (await guardCrewAIToolCall(veto, { name: 'transfer_funds', input: text })).allowed],
     ['Vercel AI', async (veto: Veto, text: string) => (await guardVercelAIToolCall(veto, { toolName: 'transfer_funds', input: text })).allowed],
+    ['LangChain', async (veto: Veto, text: string) => (await guardLangChainToolCall(veto, { name: 'transfer_funds', args: text as never })).allowed],
+    ['Mastra', async (veto: Veto, text: string) => (await guardMastraToolCall(veto, 'transfer_funds', text)).allowed],
+    ['Google ADK', async (veto: Veto, text: string) => (await guardGoogleADKFunctionCall(veto, { name: 'transfer_funds', args: text as never })).allowed],
+    ['fromOpenAIToolCall', async (veto: Veto, text: string) => {
+      const call = fromOpenAIToolCall({ id: 'call_1', type: 'function', function: { name: 'transfer_funds', arguments: text } });
+      return (await veto.guard(call.name, call.arguments)).decision === 'allow';
+    }],
     ['OpenAI Agents', async (veto: Veto, text: string) => {
       const [input] = createVetoToolGuardrails(veto);
       const { behavior } = await input.guardrailFunction({ context: { toolName: 'transfer_funds', toolArguments: text } });

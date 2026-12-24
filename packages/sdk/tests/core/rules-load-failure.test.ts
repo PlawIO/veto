@@ -11,6 +11,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { protect, __resetProtectCacheForTests } from '../../src/core/protect.js';
 import { Veto, type VetoMode } from '../../src/core/veto.js';
+import { Veto as BrowserVeto } from '../../src/browser/veto.js';
+import { guardCrewAIToolCall } from '../../src/integrations/crewai/index.js';
+import { createVetoToolGuardrails } from '../../src/integrations/openai-agents/index.js';
+import { createVetoBeforeToolCallHook } from '../../src/integrations/openclaw/index.js';
 import { getBuiltInPolicyPackNames } from '../../src/rules/policy-packs.js';
 import type { OutputRule, Rule } from '../../src/rules/types.js';
 
@@ -340,9 +344,77 @@ describe.each(UNUSABLE_SETUPS)('rules that fail to load: $title', (setup) => {
     const [record] = JSON.parse(veto.exportDecisions('json')) as Array<{ reason?: string }>;
     for (const phrase of setup.says) expect(record.reason).toMatch(phrase);
 
-    const result = await veto.guard('transfer_funds', LARGE_TRANSFER);
-    expect(result.decision).toBe('deny');
+    const result = await veto.guard('a_tool_no_rule_mentions', LARGE_TRANSFER);
+    expect(result.decision).toBe('allow');
+    expect(result.shadowDecision).toBe(mode === 'shadow' ? 'deny' : undefined);
     for (const phrase of setup.says) expect(result.reason).toMatch(phrase);
+  });
+});
+
+describe.each(['log', 'shadow'] as const)('%s mode with a rule that works and one that Veto can\'t use', (mode) => {
+  const PATTERN_IN_TOOLS = OTHER_TOOL.replace('version: "1.0"\nrules:\n', '').replace('delete_file', '"delete_*"');
+  const inFiles = (files: Record<string, string>) => async (): Promise<Veto> => {
+    writeConfig(localConfig(mode));
+    writeRules(files);
+    return await Veto.init();
+  };
+  const rules = [codeRule(), codeRule({ id: 'refunds', tools: ['refund'], action: 'deny' })];
+
+  it.each<[string, () => Veto | Promise<Veto>]>([
+    ['in two files', inFiles({ 'transfers.yaml': VALID, 'deletes.yaml': 'rules: []\n' })],
+    ['in one file', inFiles({ 'transfers.yaml': `${VALID}${PATTERN_IN_TOOLS}` })],
+    ['from code', () => Veto.fromRules({ rules, mode, logLevel: 'silent' })],
+    ['in the browser', () => BrowserVeto.fromRules({ rules, mode, logLevel: 'silent' }) as unknown as Veto],
+  ])('guard() still goes by the rule that works, %s', async (_title, create) => {
+    const veto = await create();
+
+    expect(await veto.guard('transfer_funds', LARGE_TRANSFER)).toMatchObject({
+      decision: 'deny', ruleId: 'block-large-transfers',
+    });
+    const small = await veto.guard('transfer_funds', { amount: 10 });
+    expect(small.decision).toBe('allow');
+    expect(small.reason).toMatch(/Veto couldn't load its rules/);
+  });
+
+  const outputRule = (change: Record<string, unknown>): OutputRule => ({
+    id: 'hide-keys', name: 'Hide keys', action: 'redact', tools: ['read_file'], ...change,
+    output_conditions: [{ field: 'output', operator: 'matches', value: 'KEY-[0-9]+', ...change.condition as object }],
+  } as unknown as OutputRule);
+  const outputRules = [
+    outputRule({}),
+    outputRule({ id: 'block-secrets', action: 'block', condition: { operator: 'contains', value: 'SECRET' } }),
+    outputRule({ id: 'unsafe', condition: { value: '(a+)+$' } }),
+  ];
+
+  it.each<[string, () => Veto | Promise<Veto>]>([
+    ['in one file', inFiles({ 'outputs.yaml': JSON.stringify({
+      version: '1.0', rules: [], output_rules: outputRules.map(({ condition: _, ...rule }: OutputRule & { condition?: unknown }) => rule),
+    }) })],
+    ['from code', () => Veto.fromRules({ rules: [], outputRules, mode, logLevel: 'silent' })],
+    ['in the browser', () => BrowserVeto.fromRules({ rules: [], outputRules, mode, logLevel: 'silent' }) as unknown as Veto],
+  ])('outputs are still redacted and blocked, %s', async (_title, create) => {
+    const veto = await create();
+
+    expect(veto.validateOutput('read_file', 'my KEY-42').output).toBe('my [REDACTED]');
+    expect(veto.validateOutput('read_file', 'a SECRET').decision).toBe('block');
+  });
+});
+
+describe.each(['log', 'shadow'] as const)('ready-made helpers in %s mode without a rules folder', (mode) => {
+  it.each<[string, (veto: Veto) => Promise<unknown>]>([
+    ['CrewAI', async (veto) => (await guardCrewAIToolCall(veto, { name: 'transfer_funds', input: { amount: 10 } })).allowed],
+    ['OpenAI Agents', async (veto) => {
+      const [guardrail] = createVetoToolGuardrails(veto);
+      const { behavior } = await guardrail.guardrailFunction({ context: { toolName: 'transfer_funds', toolArguments: '{"amount":10}' } });
+      return behavior.type === 'allow';
+    }],
+    ['OpenClaw', async (veto) => (
+      await createVetoBeforeToolCallHook(veto)({ toolName: 'transfer_funds', toolArgs: { amount: 10 } }) === undefined
+    )],
+  ])('%s lets the call run', async (_title, runs) => {
+    writeConfig(localConfig(mode));
+
+    expect(await runs(await Veto.init())).toBe(true);
   });
 });
 
@@ -531,6 +603,36 @@ rules:
     expect((await veto.guard('transfer_funds', { amount: 10 })).decision).toBe('allow');
   });
 
+  it('policy tests and the gateway settings next to the rules', async () => {
+    writeConfig(localConfig('strict', 'rules:\n  directory: "."\n'));
+    writeFileSync(join(vetoDir, 'transfers.yaml'), VALID);
+    writeFileSync(join(vetoDir, 'transfers.test.yaml'), 'suite: Transfers\ntests:\n  - name: blocks a large one\n');
+    writeFileSync(join(vetoDir, 'mcp.config.yaml'), 'listen:\n  port: 8800\nupstreams: []\n');
+    const veto = await Veto.init();
+
+    expect(veto.getRuntimeInfo().rulesLoadError).toBeUndefined();
+    expect((await veto.guard('transfer_funds', { amount: 12000 })).ruleId).toBe('block-large-transfers');
+  });
+
+  it('but not a file with policy tests and rules in one, because its rules would be dropped', async () => {
+    writeConfig(localConfig('strict'));
+    writeRules({ 'transfers.yaml': `${VALID}\nsuite: Transfers\ntests:\n  - name: blocks a large one\n` });
+    const veto = await Veto.init();
+
+    expect(veto.getRuntimeInfo().rulesLoadError).toContain('"suite" isn\'t a field Veto knows');
+    expect((await veto.guard('transfer_funds', { amount: 12000 })).decision).toBe('deny');
+  });
+
+  it.each(['transfers.yaml.txt', 'transfers.json'])('the other files, with a warning that %s is ignored', async (name) => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    writeConfig(localConfig('strict').replace('level: silent', 'level: warn'));
+    writeRules({ [name]: VALID, 'deletes.yaml': OTHER_TOOL });
+    const veto = await Veto.init();
+
+    expect((await veto.guard('delete_file', {})).ruleId).toBe('block-deletes');
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`so it ignores ${name}`));
+  });
+
   it('a lock file Emacs leaves while a rule file is being edited', async () => {
     writeConfig(localConfig('strict'));
     writeRules({ 'transfers.yaml': VALID });
@@ -646,6 +748,27 @@ describe('modes that send calls elsewhere', () => {
     expect(result.reason).toBe('Allowed by the server');
   });
 
+  it('cloud asks the server when an old rule file for calls can no longer be used, and warns', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ decision: 'allow' }), text: async () => '' });
+    writeRules({ 'transfers.yaml': `rules:${RULE}` });
+    const veto = await Veto.init({ apiKey: 'veto_test', logLevel: 'warn' });
+
+    expect((await veto.guard('transfer_funds', LARGE_TRANSFER)).decision).toBe('allow');
+    expect(warn).toHaveBeenCalledWith(expect.stringMatching(/Some rules on this machine can't be used.*transfers\.yaml/));
+  });
+
+  it.each([
+    ['extends a pack that does not exist', 'version: "1.0"\nextends: "@veto/nothing"\nrules: []\n'],
+    ['is not valid YAML and mentions output rules', 'version: "1.0"\noutput_rules:\n  - id: a\n   name: "b\n'],
+  ])('cloud refuses when a local file %s', async (_title, content) => {
+    writeRules({ 'output.yaml': content });
+    const veto = await Veto.init({ apiKey: 'veto_test', logLevel: 'silent' });
+
+    expect((await veto.guard('transfer_funds', LARGE_TRANSFER)).reason).toMatch(/veto\/rules\/output\.yaml/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('cloud refuses when a local file is broken, because it may hold output rules', async () => {
     writeRules({ 'output.yaml': 'output_rules: []\n' });
     const veto = await Veto.init({ apiKey: 'veto_test', logLevel: 'silent' });
@@ -654,6 +777,33 @@ describe('modes that send calls elsewhere', () => {
 
     expect(result.decision).toBe('deny');
     expect(result.reason).toMatch(/veto\/rules\/output\.yaml/);
+  });
+});
+
+describe.each([
+  ['a list of rules', `rules:${RULE}`, /"rules" can't be a list here/],
+  ['text in place of the rules settings', 'rules: ./policies\n', /"rules" has to be a group of settings/],
+  ['a rules setting that does not exist', 'rules:\n  folder: ./policies\n', /"rules\.folder" isn't a setting/],
+  ['packs', 'packs: ["@veto/financial"]\n', /"packs" isn't read here/],
+  ['extends', 'extends: "@veto/financial"\n', /"extends" isn't read here/],
+])('veto.config.yaml with %s, which Veto reads from rule files', (_title, setting, says) => {
+  it('refuses every call in strict mode and says where rules go', async () => {
+    writeConfig(localConfig('strict', setting));
+    writeRules({ 'deletes.yaml': OTHER_TOOL });
+
+    const result = await (await Veto.init()).guard('transfer_funds', LARGE_TRANSFER);
+
+    expect(result.decision).toBe('deny');
+    expect(result.reason).toMatch(/veto\/veto\.config\.yaml/);
+    expect(result.reason).toMatch(says);
+  });
+
+  it.each(['log', 'shadow'] as const)('runs the tool in %s mode', async (mode) => {
+    writeConfig(localConfig(mode, setting));
+    writeRules({ 'deletes.yaml': OTHER_TOOL });
+    const [wrapped] = (await Veto.init()).wrap([transferTool()]);
+
+    await expect(wrapped.handler(LARGE_TRANSFER)).resolves.toBe('sent');
   });
 });
 

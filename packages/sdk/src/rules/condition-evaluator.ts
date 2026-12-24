@@ -1,4 +1,4 @@
-import { isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
+import { exceedsPercentOf, isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
 import { isSafePattern } from '../deterministic/regex-safety.js';
 import type {
   ConditionOperator,
@@ -673,23 +673,12 @@ export function evaluateCondition(
         return false;
       }
 
-      const referenceValue = resolveFieldPath(condition.reference, context, builtInContext);
-      const resolvedFieldValue = Number(fieldValue);
-      const resolvedExpectedValue = Number(expected);
-      const resolvedReferenceValue = Number(referenceValue);
-
-      if (
-        Number.isNaN(resolvedExpectedValue)
-        || Number.isNaN(resolvedReferenceValue)
-        || resolvedReferenceValue === 0
-      ) {
-        return false;
-      }
-      if (Number.isNaN(resolvedFieldValue)) {
-        return options.unreadableNumberMatches === true && isUnreadableNumber(fieldValue);
-      }
-
-      return resolvedFieldValue > (resolvedReferenceValue * resolvedExpectedValue / 100);
+      return exceedsPercentOf(
+        fieldValue,
+        expected,
+        resolveFieldPath(condition.reference, context, builtInContext),
+        options.unreadableNumberMatches === true
+      );
     }
 
     return evaluateLegacyCondition(fieldValue, condition.operator, expected, options);

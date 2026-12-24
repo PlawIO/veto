@@ -2,6 +2,7 @@ export { createVetoBeforeToolCallHook, createVetoAfterToolCallHook } from './hoo
 export type {
   OpenClawBeforeToolCallHook,
   OpenClawAfterToolCallHook,
+  OpenClawAgentContext,
   OpenClawToolCallContext,
   OpenClawBeforeToolCallResult,
   CreateVetoOpenClawHookOptions,

@@ -11,10 +11,15 @@ import { isSafePattern } from '../deterministic/regex-safety.js';
 const MAX_DEPTH = 50;
 
 export class EvaluationError extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly missingValue = false) {
     super(message);
     this.name = 'EvaluationError';
   }
+}
+
+/** The error for a value of the wrong type. It says whether the value was missing altogether. */
+function wrongType(message: string, ...values: unknown[]): EvaluationError {
+  return new EvaluationError(message, values.some((value) => value === undefined || value === null));
 }
 
 export type EvalContext = Record<string, unknown>;
@@ -81,7 +86,7 @@ function evalUnary(op: string, val: unknown): unknown {
       return !val;
     case '-':
       if (typeof val !== 'number') {
-        throw new EvaluationError(`Cannot negate non-number: ${typeof val}`);
+        throw wrongType(`Cannot negate non-number: ${typeof val}`, val);
       }
       return -val;
     default:
@@ -141,12 +146,12 @@ function evalBinary(
       return toNumber(left) >= toNumber(right);
     case 'in':
       if (!Array.isArray(right)) {
-        throw new EvaluationError(`'in' requires an array on the right side`);
+        throw wrongType(`'in' requires an array on the right side`, right);
       }
       return right.includes(left);
     case 'not_in':
       if (!Array.isArray(right)) {
-        throw new EvaluationError(`'not_in' requires an array on the right side`);
+        throw wrongType(`'not_in' requires an array on the right side`, right);
       }
       return !right.includes(left);
     case 'contains':
@@ -156,10 +161,10 @@ function evalBinary(
       if (Array.isArray(left)) {
         return left.includes(right);
       }
-      throw new EvaluationError(`'contains' requires a string or array on the left side`);
+      throw wrongType(`'contains' requires a string or array on the left side`, left);
     case 'matches': {
       if (typeof left !== 'string' || typeof right !== 'string') {
-        throw new EvaluationError(`'matches' requires strings on both sides`);
+        throw wrongType(`'matches' requires strings on both sides`, left, right);
       }
       // Case-insensitive by default to match the Python SDK. Cross-SDK
       // parity matters: a policy expression evaluated by both SDKs must
@@ -186,16 +191,16 @@ function evalCall(name: string, argNodes: ASTNode[], ctx: EvalContext): unknown 
       if (args.length !== 1) throw new EvaluationError(`len() takes 1 argument, got ${args.length}`);
       if (typeof args[0] === 'string') return args[0].length;
       if (Array.isArray(args[0])) return args[0].length;
-      throw new EvaluationError(`len() requires a string or array argument`);
+      throw wrongType(`len() requires a string or array argument`, args[0]);
 
     case 'lower':
       if (args.length !== 1) throw new EvaluationError(`lower() takes 1 argument, got ${args.length}`);
-      if (typeof args[0] !== 'string') throw new EvaluationError(`lower() requires a string argument`);
+      if (typeof args[0] !== 'string') throw wrongType(`lower() requires a string argument`, args[0]);
       return args[0].toLowerCase();
 
     case 'upper':
       if (args.length !== 1) throw new EvaluationError(`upper() takes 1 argument, got ${args.length}`);
-      if (typeof args[0] !== 'string') throw new EvaluationError(`upper() requires a string argument`);
+      if (typeof args[0] !== 'string') throw wrongType(`upper() requires a string argument`, args[0]);
       return args[0].toUpperCase();
 
     case 'abs':
@@ -213,14 +218,14 @@ function evalCall(name: string, argNodes: ASTNode[], ctx: EvalContext): unknown 
     case 'starts_with':
       if (args.length !== 2) throw new EvaluationError(`starts_with() takes 2 arguments`);
       if (typeof args[0] !== 'string' || typeof args[1] !== 'string') {
-        throw new EvaluationError(`starts_with() requires string arguments`);
+        throw wrongType(`starts_with() requires string arguments`, ...args);
       }
       return args[0].startsWith(args[1]);
 
     case 'ends_with':
       if (args.length !== 2) throw new EvaluationError(`ends_with() takes 2 arguments`);
       if (typeof args[0] !== 'string' || typeof args[1] !== 'string') {
-        throw new EvaluationError(`ends_with() requires string arguments`);
+        throw wrongType(`ends_with() requires string arguments`, ...args);
       }
       return args[0].endsWith(args[1]);
 
@@ -239,5 +244,5 @@ function toNumber(val: unknown): number {
     return n;
   }
   if (typeof val === 'boolean') return val ? 1 : 0;
-  throw new EvaluationError(`Cannot convert ${typeof val} to number`);
+  throw wrongType(`Cannot convert ${typeof val} to number`, val);
 }

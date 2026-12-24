@@ -48,8 +48,8 @@ export class InMemoryFeedProvider implements FeedProvider {
  * set-membership operators.
  *
  * Returns `{ resolved: unknown[] }` on hit, `{ fallback: "fail_open" | "fail_closed" }`
- * on miss/stale. Caller decides enforcement semantics per the ref's
- * `fallback` field.
+ * on miss/stale, or when the provider throws. Caller decides enforcement
+ * semantics per the ref's `fallback` field.
  */
 export function resolveFeedRef(
   ref: FeedConditionValue | PipelineConditionValue,
@@ -63,7 +63,12 @@ export function resolveFeedRef(
   if (provider === undefined) return fallbackRoute();
 
   const id = ref.kind === 'feed' ? ref.feed_id : ref.pipeline_id;
-  const snapshot = provider.get(id, ref.version);
+  let snapshot: FeedSnapshot | undefined;
+  try {
+    snapshot = provider.get(id, ref.version);
+  } catch {
+    return fallbackRoute();
+  }
 
   if (snapshot === undefined) return fallbackRoute();
 

@@ -1,6 +1,6 @@
 import type { Veto } from '../../core/veto.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
-  asRecord,
   guardRuntimeToolCall,
   type RuntimeGuardDecision,
   type RuntimeGuardOptions,
@@ -21,6 +21,6 @@ export async function guardLangChainToolCall(
   return await guardRuntimeToolCall(veto, {
     id: toolCall.id,
     name: toolCall.name,
-    arguments: asRecord(toolCall.args),
+    arguments: readToolArguments(toolCall.args),
   }, options);
 }

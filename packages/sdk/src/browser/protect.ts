@@ -2,7 +2,7 @@ import { Veto } from './veto.js';
 import type { OutputRule, Rule } from '../rules/types.js';
 import type { ProtectOptions } from '../core/protect.js';
 import { EMPTY_API_KEY_PROBLEM, isEmptyApiKey } from '../core/api-key.js';
-import { listTools, restoreShape, type NamedTool, type ToolSet } from '../core/tool-functions.js';
+import { wrapInput, type NamedTool, type ToolSet } from '../core/tool-functions.js';
 export type { ProtectMode, ProtectOptions } from '../core/protect.js';
 
 type ProtectInitSource = 'rules' | 'apiKey' | 'no-rules';
@@ -54,10 +54,7 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(',')}}`;
 }
 
-function buildInitDecision<T extends NamedTool>(
-  _tools: readonly T[],
-  options: ProtectOptions
-): ProtectInitDecision {
+function buildInitDecision(options: ProtectOptions): ProtectInitDecision {
   if (options.rules) {
     return {
       source: 'rules',
@@ -72,6 +69,11 @@ function buildInitDecision<T extends NamedTool>(
       rules: [],
       outputRules: [],
     };
+  }
+
+  // A budget is a limit of its own, so it needs no rules.
+  if (options.budget && !isEmptyApiKey(options)) {
+    return { source: 'rules', rules: [], outputRules: [] };
   }
 
   return {
@@ -154,8 +156,8 @@ function reportInitError(options: ProtectOptions, error: Error, allowAll: boolea
   }
 }
 
-async function initializeVeto<T extends NamedTool>(tools: readonly T[], options: ProtectOptions): Promise<Veto> {
-  const decision = buildInitDecision(tools, options);
+async function initializeVeto(options: ProtectOptions): Promise<Veto> {
+  const decision = buildInitDecision(options);
   const cacheKey = createCacheKey(options, decision);
 
   const cached = _instanceCache.get(cacheKey);
@@ -214,19 +216,16 @@ export async function protect(
   input: object,
   options?: ProtectOptions
 ): Promise<object> {
-  const tools = listTools(input);
-  if (options === undefined && _defaultInstance) {
-    return restoreShape(input, _defaultInstance.wrap(tools));
-  }
+  if (options === undefined && _defaultInstance) return wrapInput(_defaultInstance, input);
 
   const normalizedOptions = options ?? {};
-  const instance = await initializeVeto(tools, normalizedOptions);
+  const instance = await initializeVeto(normalizedOptions);
 
   if (options === undefined) {
     _defaultInstance = instance;
   }
 
-  return restoreShape(input, instance.wrap(tools));
+  return wrapInput(instance, input);
 }
 
 export function __resetProtectCacheForTests(): void {

@@ -20,7 +20,8 @@
 
 import type { FeedProvider, Rule, RuleCondition, RuleSequenceConstraint } from './types.js';
 import { isConditionValueRef } from './types.js';
-import { isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
+import { countsForSequence, type SequenceKind } from '../core/sequence-memory.js';
+import { exceedsPercentOf, isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
 import { createSafeRegex, evaluateLegacyCondition, evaluateTimeWindow } from './condition-evaluator.js';
 import { resolveFeedRef } from './feed-provider.js';
 
@@ -50,6 +51,8 @@ export interface LocalEvalOptions {
   feedProvider?: FeedProvider;
   now_ms?: number;
   history?: readonly LocalEvalHistoryEntry[];
+  /** Set to noMatch when a feed that can't be read must not count as a match, whatever its fallback. */
+  feedRefMissing?: 'useFallback' | 'noMatch';
   /** Whether a limit counts as passed when the value to compare isn't a number, such as "12,000". */
   unreadableNumberMatches?: boolean;
 }
@@ -115,7 +118,7 @@ export function evaluateCondition(
     const outcome = resolveFeedRef(expected, options.feedProvider, options.now_ms);
     if ('fallback' in outcome) {
       // fail_open: do not match. fail_closed: match.
-      return outcome.fallback === 'fail_closed';
+      return outcome.fallback === 'fail_closed' && options.feedRefMissing !== 'noMatch';
     }
     expected = outcome.resolved;
   }
@@ -201,14 +204,12 @@ export function evaluateCondition(
       return false;
     case 'percent_of': {
       if (typeof expected !== 'number') return false;
-      const value = readNumber(fieldValue);
-      if (value === undefined) return options.unreadableNumberMatches === true && isUnreadableNumber(fieldValue);
+      const unreadableMatches = options.unreadableNumberMatches === true;
       if (typeof condition.reference === 'string') {
-        const referenceValue = resolveFieldPath(condition.reference, context);
-        if (typeof referenceValue !== 'number' || referenceValue === 0) return false;
-        return (value / referenceValue) * 100 > expected;
+        return exceedsPercentOf(fieldValue, expected, resolveFieldPath(condition.reference, context), unreadableMatches);
       }
-      return value >= expected;
+      const value = readNumber(fieldValue);
+      return value === undefined ? unreadableMatches && isUnreadableNumber(fieldValue) : value >= expected;
     }
     /**
      * `within_hours` / `outside_hours` — supports two formats:
@@ -304,15 +305,21 @@ function hasMatchingHistoryEntry(
   constraint: RuleSequenceConstraint,
   history: readonly LocalEvalHistoryEntry[],
   nowMs: number,
-  options: LocalEvalOptions,
+  kind: SequenceKind,
+  baseOptions: LocalEvalOptions,
 ): boolean {
+  const options: LocalEvalOptions = {
+    ...baseOptions,
+    feedRefMissing: kind === 'requires' ? 'noMatch' : 'useFallback',
+    unreadableNumberMatches: kind === 'blocked_by',
+  };
   const withinMs = typeof constraint.within === 'number'
     ? Math.max(0, constraint.within) * 1000
     : null;
 
   return history.some((entry) => {
     if (entry.toolName !== constraint.tool) return false;
-    if (entry.decision === 'deny') return false;
+    if (!countsForSequence(entry.decision, kind)) return false;
 
     if (withinMs !== null) {
       const entryMs = historyTimestampMs(entry);
@@ -339,10 +346,10 @@ function sequenceConstraintsTrigger(rule: Rule, options: LocalEvalOptions): bool
   const history = options.history ?? [];
   const nowMs = options.now_ms ?? Date.now();
   const blockedByMatched = blockedBy.some((constraint) =>
-    hasMatchingHistoryEntry(constraint, history, nowMs, { ...options, unreadableNumberMatches: true }),
+    hasMatchingHistoryEntry(constraint, history, nowMs, 'blocked_by', options),
   );
   const missingRequirement = requires.some((constraint) =>
-    !hasMatchingHistoryEntry(constraint, history, nowMs, { ...options, unreadableNumberMatches: false }),
+    !hasMatchingHistoryEntry(constraint, history, nowMs, 'requires', options),
   );
 
   return blockedByMatched || missingRequirement;

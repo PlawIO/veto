@@ -1,6 +1,7 @@
 import type { Veto } from '../../core/veto.js';
+import { addToolKeys } from '../../core/tool-functions.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
-  asRecord,
   executeGuardedRuntimeToolCall,
   guardRuntimeToolCall,
   type GuardedRuntimeExecutionOptions,
@@ -48,7 +49,7 @@ export async function guardMastraToolCall(
 ): Promise<RuntimeGuardDecision> {
   return await guardRuntimeToolCall(veto, {
     name: resolveMastraToolName(tool),
-    arguments: asRecord(args),
+    arguments: readToolArguments(args),
   }, options);
 }
 
@@ -69,7 +70,7 @@ export function wrapMastraTool<
   wrapped.execute = (async (args: TArgs, context?: TContext): Promise<TResult> => {
     return await executeGuardedRuntimeToolCall(
       veto,
-      { name: toolName, arguments: asRecord(args) },
+      { name: toolName, arguments: readToolArguments(args) },
       async (guardedArgs) => await originalExecute.call(tool, guardedArgs as TArgs, context),
       options,
     );
@@ -96,6 +97,7 @@ export function wrapMastraTools(
     return tools.map((tool) => wrapMastraTool(veto, tool, options));
   }
 
+  addToolKeys(veto, tools);
   const wrapped: Record<string, MastraTool> = {};
   for (const [key, tool] of Object.entries(tools)) {
     const namedTool = tool.name || tool.id ? tool : { ...tool, name: key };

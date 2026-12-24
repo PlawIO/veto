@@ -16,9 +16,11 @@
 import http from 'node:http';
 import https from 'node:https';
 import { URL } from 'node:url';
+import { brotliDecompressSync, gunzipSync, inflateSync } from 'node:zlib';
 import type { ProxyConfig } from './types.js';
 import {
   finalizeToolCall,
+  listPendingCalls,
   listToolCalls,
   mergeToolCallDeltas,
   parseSSELine,
@@ -33,6 +35,7 @@ import {
   synthAnthropicBlockedEvent,
   type AnthropicPendingToolUse,
 } from './anthropic-interceptor.js';
+import { EventReader, readEventData } from './sse.js';
 import { Veto } from '../core/veto.js';
 import { readToolArguments } from '../utils/tool-arguments.js';
 
@@ -73,12 +76,36 @@ async function findRefusal(veto: Veto, calls: ProxiedToolCall[]): Promise<string
   return undefined;
 }
 
-/** Says whether a request can get tool calls back. A stored prompt can bring its own tools. */
-function asksForTools(body: Record<string, unknown> | null): boolean {
+const DECOMPRESS: Record<string, (body: Buffer, options: { maxOutputLength: number }) => Buffer> = {
+  gzip: gunzipSync,
+  deflate: inflateSync,
+  br: brotliDecompressSync,
+};
+
+/** Reads the JSON in a request, or returns null when it has none that Veto can read. */
+function readRequestBody(body: Buffer, encoding = 'identity'): Record<string, unknown> | null {
+  try {
+    const decompress = DECOMPRESS[encoding.trim().toLowerCase()];
+    const text = decompress ? decompress(body, { maxOutputLength: MAX_REQUEST_BODY_BYTES }) : body;
+    return JSON.parse(text.toString('utf-8')) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+/** Says whether a request can get tool calls back. A stored prompt or assistant can bring its own tools. */
+function asksForTools(body: Record<string, unknown> | null | undefined): boolean {
   if (!body) return false;
-  const { tools, functions, prompt } = body;
+  const { tools, functions, prompt, assistant_id: assistant, requests } = body;
   return [tools, functions].some((list) => Array.isArray(list) && list.length > 0)
-    || (typeof prompt === 'object' && prompt !== null && !Array.isArray(prompt));
+    || (typeof prompt === 'object' && prompt !== null && !Array.isArray(prompt))
+    || typeof assistant === 'string'
+    || (Array.isArray(requests) && requests.some((request) => asksForTools(request?.params)));
+}
+
+/** Files are sent as they are, and a provider doesn't look for tools in them. */
+function isUpload(contentType = ''): boolean {
+  return /^(multipart\/|audio\/|image\/|video\/|application\/(octet-stream|pdf))/i.test(contentType.trim());
 }
 
 /** Answers in the error format that both the OpenAI and the Anthropic packages show. */
@@ -116,10 +143,11 @@ async function handleRequest(
   const reqUrl = clientReq.url ?? '/';
   const format = resolveFormat(config);
 
-  const isInterceptTarget =
-    format === 'anthropic'
-      ? reqUrl.includes('/v1/messages')
-      : reqUrl.includes('/chat/completions');
+  const path = reqUrl.split('?')[0];
+  const isBatch = format === 'anthropic' && path.includes('/v1/messages/batches');
+  const isInterceptTarget = isBatch
+    ? /\/results\/?$/.test(path)
+    : path.includes(format === 'anthropic' ? '/v1/messages' : '/chat/completions');
 
   // Forward request headers, replacing host
   const headers: Record<string, string | string[] | undefined> = {
@@ -151,17 +179,13 @@ async function handleRequest(
   }
   const body = Buffer.concat(bodyChunks);
 
-  let parsedBody: Record<string, unknown> | null = null;
-  try {
-    parsedBody = JSON.parse(body.toString('utf-8')) as Record<string, unknown>;
-  } catch {
-    // Not valid JSON — treat as non-streaming passthrough
-  }
+  const parsedBody = readRequestBody(body, clientReq.headers['content-encoding']);
+  const isUnreadable = body.length > 0 && parsedBody === null && !isUpload(clientReq.headers['content-type']);
 
-  if (!isInterceptTarget && asksForTools(parsedBody)) {
-    const path = reqUrl.split('?')[0];
+  if (!isInterceptTarget && (isUnreadable || asksForTools(parsedBody))) {
     const checked = format === 'anthropic' ? '/v1/messages' : '/chat/completions';
-    const problem = `veto intercept can't check tool calls from ${path}, only from ${checked}.`;
+    const problem = `veto intercept can't check tool calls from ${path}, only from ${checked}.`
+      + (isUnreadable ? " It can't tell whether this request asks for any, because the request isn't JSON it can read." : '');
     if (!onlyRecords(veto)) {
       refuseRequest(clientRes, problem);
       return;
@@ -205,16 +229,10 @@ async function handleRequest(
         return;
       }
 
-      const isStream = parsedBody?.['stream'] === true
-        || (upstreamRes.headers['content-type'] ?? '').includes('text/event-stream');
-      if (isStream) {
-        clientRes.writeHead(upstreamRes.statusCode ?? 200, headersFor(upstreamRes));
-        const intercept = format === 'anthropic' ? interceptAnthropicSSEStream : interceptSSEStream;
-        intercept(upstreamRes, clientRes, config, veto).then(resolve).catch(reject);
-      } else {
-        const intercept = format === 'anthropic' ? interceptAnthropicNonStreamResponse : interceptNonStreamResponse;
-        intercept(upstreamRes, clientRes, veto).then(resolve).catch(reject);
-      }
+      const answer = isBatch
+        ? interceptBatchResults(upstreamRes, clientRes, veto)
+        : interceptAnswer(upstreamRes, clientRes, config, veto, format, parsedBody?.['stream'] === true);
+      answer.then(resolve).catch(reject);
     });
 
     upstreamReq.on('error', (err) => {
@@ -231,10 +249,55 @@ async function handleRequest(
   });
 }
 
-/** Reads a whole answer, and passes it on when it isn't JSON and so holds no tool calls. */
+const BYTE_ORDER_MARK = Buffer.from('\uFEFF');
+
+/**
+ * Says whether an answer starts like JSON. That tells more than its label and the request do: some providers
+ * answer a stream request with plain JSON, and some label a stream as JSON. Takes off a byte order mark.
+ */
+function startsLikeJson(upstream: http.IncomingMessage): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    let start = Buffer.alloc(0);
+    const readStart = (): void => {
+      const chunk = upstream.read() as Buffer | null;
+      if (chunk) start = Buffer.concat([start, chunk]);
+      const isPartOfMark = start.length < 3 && BYTE_ORDER_MARK.subarray(0, start.length).equals(start);
+      const rest = start.subarray(start.indexOf(BYTE_ORDER_MARK) === 0 ? 3 : 0);
+      const text = rest.toString('utf-8').trimStart();
+      // Only blanks so far, so what comes next decides.
+      if (chunk && (isPartOfMark || text === '')) return;
+      upstream.off('readable', readStart);
+      if (rest.length > 0) upstream.unshift(rest);
+      resolve(text.startsWith('{') || text.startsWith('['));
+    };
+    upstream.once('error', reject);
+    upstream.on('readable', readStart);
+  });
+}
+
+async function interceptAnswer(
+  upstream: http.IncomingMessage,
+  clientRes: http.ServerResponse,
+  config: ProxyConfig,
+  veto: Veto,
+  format: 'openai' | 'anthropic',
+  asksForStream: boolean,
+): Promise<void> {
+  const isStream = !(await startsLikeJson(upstream))
+    && (asksForStream || (upstream.headers['content-type'] ?? '').includes('text/event-stream'));
+  if (isStream) {
+    clientRes.writeHead(upstream.statusCode ?? 200, headersFor(upstream));
+    await (format === 'anthropic' ? interceptAnthropicSSEStream : interceptSSEStream)(upstream, clientRes, config, veto);
+  } else {
+    await (format === 'anthropic' ? interceptAnthropicNonStreamResponse : interceptNonStreamResponse)(upstream, clientRes, veto);
+  }
+}
+
+/** Reads a whole answer. Settles it here when it isn't JSON, which an error page or an empty answer may be. */
 async function readJsonResponse(
   upstream: http.IncomingMessage,
   clientRes: http.ServerResponse,
+  veto: Veto,
 ): Promise<{ raw: Buffer; parsed: Record<string, unknown> } | undefined> {
   const chunks: Buffer[] = [];
   for await (const chunk of upstream) {
@@ -244,7 +307,11 @@ async function readJsonResponse(
   try {
     return { raw, parsed: JSON.parse(raw.toString('utf-8')) as Record<string, unknown> };
   } catch {
-    sendResponse(upstream, clientRes, raw);
+    if (raw.length === 0 || (upstream.statusCode ?? 200) >= 400 || onlyRecords(veto)) {
+      sendResponse(upstream, clientRes, raw);
+    } else {
+      refuseRequest(clientRes, "veto intercept can't check this answer, because it isn't JSON it can read.");
+    }
     return undefined;
   }
 }
@@ -268,7 +335,7 @@ async function interceptNonStreamResponse(
   clientRes: http.ServerResponse,
   veto: Veto,
 ): Promise<void> {
-  const response = await readJsonResponse(upstream, clientRes);
+  const response = await readJsonResponse(upstream, clientRes, veto);
   if (!response) return;
 
   const { raw, parsed } = response;
@@ -299,7 +366,7 @@ async function interceptNonStreamResponse(
   sendResponse(upstream, clientRes, Buffer.from(JSON.stringify(blockedResponse)), 200);
 }
 
-/** Calls `onLine` with each line of an SSE stream, in order. */
+/** Calls `onLine` with each line of an SSE stream, in order. A line ends in \r\n, \n or \r. */
 async function readLines(
   upstream: http.IncomingMessage,
   onLine: (line: string) => Promise<void>,
@@ -307,10 +374,10 @@ async function readLines(
   upstream.setEncoding('utf-8');
   let partial = '';
   for await (const chunk of upstream) {
-    const lines = (partial + String(chunk)).split('\n');
+    const lines = (partial + String(chunk)).split(/\r\n|\n|\r(?!$)/);
     partial = lines.pop() ?? '';
     for (const line of lines) {
-      await onLine(line.replace(/\r$/, ''));
+      await onLine(line);
     }
   }
   if (partial !== '') await onLine(partial.replace(/\r$/, ''));
@@ -351,16 +418,15 @@ class HeldStream {
     return false;
   }
 
-  /** Checks the calls that are held back, and returns whether they were let through. */
-  async settle(calls: ProxiedToolCall[]): Promise<boolean> {
+  /** Checks the calls that are held back, and lets them through or blocks them. */
+  async settle(calls: ProxiedToolCall[]): Promise<void> {
     const refusal = await findRefusal(this.veto, calls);
     if (refusal === undefined) {
       this.release();
       this.mode = 'passthrough';
-      return true;
+    } else {
+      this.block(refusal);
     }
-    this.block(refusal);
-    return false;
   }
 
   private release(): void {
@@ -376,6 +442,22 @@ class HeldStream {
   }
 }
 
+/** Reads events until the answer ends. When it's cut off while calls are held back, those still get checked. */
+async function readEvents(
+  stream: HeldStream,
+  upstream: http.IncomingMessage,
+  onEvent: (lines: string[], text: string) => Promise<void>,
+): Promise<void> {
+  const events = new EventReader(onEvent);
+  try {
+    await readLines(upstream, (line) => events.read(line));
+    await events.end();
+  } catch (error) {
+    if (stream.mode !== 'buffer') throw error;
+    console.warn('[veto intercept] The provider cut its answer off:', error instanceof Error ? error.message : String(error));
+  }
+}
+
 /**
  * Read the upstream SSE stream, buffer tool-call chunks, validate, then
  * either flush the buffer or send a synthetic error.
@@ -387,67 +469,94 @@ async function interceptSSEStream(
   veto: Veto,
 ): Promise<void> {
   const pendingToolCalls = new Map<number, PendingToolCall>();
+  const finishedChoices = new Set<number>();
   const stream = new HeldStream(clientRes, config, veto, (reason) => synthBlockedEvent(reason));
 
-  const settle = async (): Promise<boolean> => {
-    const calls = [...pendingToolCalls.values()].map(finalizeToolCall);
+  const settle = async (): Promise<void> => {
+    const calls = listPendingCalls(pendingToolCalls, 'argumentsRaw').map(finalizeToolCall);
     pendingToolCalls.clear();
-    return stream.settle(calls);
+    await stream.settle(calls);
   };
 
-  await readLines(upstream, async (line) => {
+  await readEvents(stream, upstream, async (lines, text) => {
     if (stream.mode === 'blocked') return;
 
-    const parsed = parseSSELine(line);
-    if (parsed.done) {
-      // Some providers end a tool call without finish_reason "tool_calls"
-      if (stream.mode !== 'buffer' || await settle()) stream.send('data: [DONE]\n\n');
-      return;
-    }
-
+    const parsed = parseSSELine(`data: ${readEventData(lines)}`);
     if (stream.mode === 'overflow' || (stream.mode === 'passthrough' && !parsed.hasToolCalls)) {
-      stream.send(line + '\n');
+      stream.send(text);
       return;
     }
 
     if (parsed.data) mergeToolCallDeltas(pendingToolCalls, parsed.data);
-    if (stream.hold(line + '\n') && parsed.finishReasonToolCalls) await settle();
+    for (const choice of parsed.finishedChoices ?? []) finishedChoices.add(choice);
+    // Some providers end a tool call without finish_reason "tool_calls"
+    const isFinished = parsed.done === true || (parsed.finishReasonToolCalls === true
+      && [...pendingToolCalls.values()].every(({ choice }) => finishedChoices.has(choice ?? 0)));
+    if (stream.hold(text) && isFinished) await settle();
   });
 
   if (stream.mode === 'buffer') await settle();
   clientRes.end();
 }
 
-/**
- * Intercept a non-streaming Anthropic Messages response.
- * Tool calls are content blocks with type "tool_use", where input is an object (not stringified).
- */
+/** Lists the tool calls in an Anthropic message. They're content blocks, where input is an object instead of text. */
+function listToolUses(message: Record<string, unknown>): ProxiedToolCall[] {
+  const content = Array.isArray(message['content']) ? message['content'] as Array<Record<string, unknown> | null> : [];
+  return content
+    .filter((block) => block?.['type'] === 'tool_use')
+    .map((block) => ({ name: block?.['name'], arguments: readToolArguments(block?.['input']) }));
+}
+
+function blockMessage(message: Record<string, unknown>, reason: string): Record<string, unknown> {
+  return { ...message, content: [{ type: 'text', text: `[BLOCKED by veto] ${reason}` }], stop_reason: 'end_turn' };
+}
+
+/** Checks one result of an Anthropic batch, and returns what the client may see of it. */
+async function checkBatchResult(line: string, veto: Veto): Promise<string> {
+  let entry: { result?: { message?: Record<string, unknown> } } | null;
+  try {
+    entry = JSON.parse(line) as typeof entry;
+  } catch {
+    return line;
+  }
+  const message = entry?.result?.message;
+  if (!message) return line;
+
+  const refusal = await findRefusal(veto, listToolUses(message));
+  return refusal === undefined
+    ? line
+    : JSON.stringify({ ...entry, result: { ...entry?.result, message: blockMessage(message, refusal) } });
+}
+
+/** Intercept the results of an Anthropic batch, which come as one JSON object on each line. */
+async function interceptBatchResults(
+  upstream: http.IncomingMessage,
+  clientRes: http.ServerResponse,
+  veto: Veto,
+): Promise<void> {
+  clientRes.writeHead(upstream.statusCode ?? 200, headersFor(upstream));
+  await readLines(upstream, async (line) => {
+    clientRes.write(`${await checkBatchResult(line, veto)}\n`);
+  });
+  clientRes.end();
+}
+
+/** Intercept a non-streaming Anthropic Messages response. */
 async function interceptAnthropicNonStreamResponse(
   upstream: http.IncomingMessage,
   clientRes: http.ServerResponse,
   veto: Veto,
 ): Promise<void> {
-  const response = await readJsonResponse(upstream, clientRes);
+  const response = await readJsonResponse(upstream, clientRes, veto);
   if (!response) return;
 
   const { raw, parsed } = response;
-  const content = Array.isArray(parsed['content']) ? parsed['content'] as Array<Record<string, unknown> | null> : [];
-  const calls = content
-    .filter((block) => block?.['type'] === 'tool_use')
-    .map((block) => ({ name: block?.['name'], arguments: readToolArguments(block?.['input']) }));
-
-  const refusal = await findRefusal(veto, calls);
+  const refusal = await findRefusal(veto, listToolUses(parsed));
   if (refusal === undefined) {
     sendResponse(upstream, clientRes, raw);
     return;
   }
-
-  const blockedResponse = {
-    ...parsed,
-    content: [{ type: 'text', text: `[BLOCKED by veto] ${refusal}` }],
-    stop_reason: 'end_turn',
-  };
-  sendResponse(upstream, clientRes, Buffer.from(JSON.stringify(blockedResponse)), 200);
+  sendResponse(upstream, clientRes, Buffer.from(JSON.stringify(blockMessage(parsed, refusal))), 200);
 }
 
 /**
@@ -468,18 +577,17 @@ async function interceptAnthropicSSEStream(
   const stream = new HeldStream(clientRes, config, veto, (reason) => synthAnthropicBlockedEvent(reason, firstIndex));
 
   const settle = async (): Promise<void> => {
-    const calls = [...pendingToolUses.values()].map(finalizeAnthropicToolUse);
+    const calls = listPendingCalls(pendingToolUses, 'inputRaw').map(finalizeAnthropicToolUse);
     pendingToolUses.clear();
     await stream.settle(calls);
   };
 
-  const processEvent = async (eventLines: string[]): Promise<void> => {
+  await readEvents(stream, upstream, async (lines, text) => {
     if (stream.mode === 'blocked') return;
 
-    const sseBlock = eventLines.join('\n') + '\n\n';
-    const parsed = parseAnthropicSSELines(eventLines);
+    const parsed = parseAnthropicSSELines(lines);
     if (stream.mode === 'overflow' || (stream.mode === 'passthrough' && !parsed.hasToolUse)) {
-      stream.send(sseBlock);
+      stream.send(text);
       return;
     }
 
@@ -489,26 +597,9 @@ async function interceptAnthropicSSEStream(
     if (parsed.data && parsed.eventType) {
       mergeAnthropicToolUseDelta(pendingToolUses, parsed.data, parsed.eventType);
     }
-    if (stream.hold(sseBlock) && parsed.messageStop) await settle();
-  };
-
-  // Accumulate event: + data: line pairs; an empty line signals the end of an SSE event
-  let eventLines: string[] = [];
-  await readLines(upstream, async (line) => {
-    if (line !== '') {
-      eventLines.push(line);
-      return;
-    }
-    if (eventLines.length === 0) {
-      if (stream.mode === 'passthrough') stream.send('\n');
-      return;
-    }
-    const finished = eventLines;
-    eventLines = [];
-    await processEvent(finished);
+    if (stream.hold(text) && parsed.messageStop) await settle();
   });
 
-  if (eventLines.length > 0) await processEvent(eventLines);
   if (stream.mode === 'buffer') await settle();
   clientRes.end();
 }
@@ -528,6 +619,9 @@ export async function startProxyServer(config: ProxyConfig): Promise<() => Promi
           const detail = err instanceof Error ? err.message : String(err);
           console.error('[veto intercept] Internal proxy error:', detail);
           res.end('Internal proxy error');
+        } else {
+          // Part of the answer is out, so closing the connection is what tells the client it failed.
+          res.destroy();
         }
       });
     });

@@ -473,6 +473,44 @@ describe('mcp cli commands', () => {
     }
   });
 
+  it.each([
+    ['JSON text', '{"amount":12000}'],
+    ['a list', [{ amount: 12000 }]],
+    ['a number', 12000],
+  ])('refuses arguments sent as %s, and asks neither the policy server nor the tool', async (_title, args) => {
+    const requests: string[] = [];
+    const answer = createServer((req, res) => {
+      requests.push(req.url ?? '');
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify({ decision: 'allow', jsonrpc: '2.0', id: 1, result: { ok: true } }));
+    });
+    const port = await listen(answer);
+    const gateway = createMcpGatewayServerForTesting({
+      listen: { host: '127.0.0.1', port: 0 },
+      policy: { serverUrl: `http://127.0.0.1:${port}`, apiKey: 'veto_test_key_1234567890' },
+      upstreams: [{ name: 'default', transport: 'mcp-sse', url: `http://127.0.0.1:${port}`, timeoutMs: 1000 }],
+      logging: { level: 'info' },
+    });
+    await gateway.start();
+    const address = gateway.getAddress();
+
+    try {
+      const response = await fetch(`http://${address!.host}:${address!.port}/default`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'transfer_funds', arguments: args } }),
+      });
+      const body = await response.json() as { error?: { code?: number; message?: string } };
+
+      expect(body.error?.code).toBe(-32602);
+      expect(body.error?.message).toContain("Veto can't check transfer_funds, because params.arguments must be an object");
+      expect(requests).toEqual([]);
+    } finally {
+      await gateway.stop();
+      await closeServer(answer);
+    }
+  });
+
   it('does not broadcast policy decisions to unrelated SSE subscribers', async () => {
     const policyServer = createServer((req, res) => {
       if (req.url === '/v1/validate') {

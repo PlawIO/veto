@@ -9,6 +9,26 @@ export function readNumber(value: unknown): number | undefined {
   return Number.isFinite(number) ? number : undefined;
 }
 
+/**
+ * Tells whether a value is more than a percentage of another one. When both were
+ * sent but one can't be read as a number, the answer is `unreadableMatches`.
+ */
+export function exceedsPercentOf(
+  value: unknown,
+  percent: unknown,
+  reference: unknown,
+  unreadableMatches: boolean
+): boolean {
+  const number = readNumber(value);
+  const whole = readNumber(reference);
+  const limit = readNumber(percent);
+  if (limit === undefined) return false;
+  if (number !== undefined && whole !== undefined) return whole !== 0 && number > (whole * limit) / 100;
+
+  const wereSent = [value, reference].every((sent) => readNumber(sent) !== undefined || isUnreadableNumber(sent));
+  return wereSent && unreadableMatches;
+}
+
 /** Tells whether a value was sent that can't be compared with a limit, such as "12,000". */
 export function isUnreadableNumber(value: unknown): boolean {
   const isEmpty = value === undefined || value === null || (typeof value === 'string' && value.trim() === '');

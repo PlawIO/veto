@@ -5,24 +5,37 @@ import { generateToolCallId } from '../../utils/id.js';
 
 export interface OpenClawToolCallContext {
   toolName: string;
-  toolArgs: Record<string, unknown>;
+  /** The arguments of the call, in the field OpenClaw sends them in. */
+  params?: Record<string, unknown>;
+  /** The same arguments, from a plugin that passes them on under this name. */
+  toolArgs?: Record<string, unknown>;
   toolCallId?: string;
+  sessionId?: string;
+  agentId?: string;
+}
+
+/** What OpenClaw passes to a hook after the call itself. */
+export interface OpenClawAgentContext {
   sessionId?: string;
   agentId?: string;
 }
 
 export interface OpenClawBeforeToolCallResult {
   block?: boolean;
+  /** Why the call was blocked, in the field OpenClaw shows. */
+  blockReason?: string;
   requireApproval?: boolean;
   message?: string;
 }
 
 export type OpenClawBeforeToolCallHook = (
   context: OpenClawToolCallContext,
+  agent?: OpenClawAgentContext,
 ) => Promise<OpenClawBeforeToolCallResult | void>;
 
 export type OpenClawAfterToolCallHook = (
   context: OpenClawToolCallContext & { result?: unknown; error?: unknown },
+  agent?: OpenClawAgentContext,
 ) => Promise<void>;
 
 export type VetoApprovalMode = 'openclaw-native' | 'veto-cloud';
@@ -69,18 +82,28 @@ interface VetoApprovalWaiter {
   }>;
 }
 
+function resolveArguments(context: OpenClawToolCallContext): Record<string, unknown> {
+  return context.params ?? context.toolArgs ?? {};
+}
+
 function resolveSessionId(
   context: OpenClawToolCallContext,
+  agent?: OpenClawAgentContext,
   options?: CreateVetoOpenClawHookOptions,
 ): string | undefined {
-  return options?.sessionId ?? context.sessionId;
+  return options?.sessionId ?? context.sessionId ?? agent?.sessionId;
 }
 
 function resolveAgentId(
   context: OpenClawToolCallContext,
+  agent?: OpenClawAgentContext,
   options?: CreateVetoOpenClawHookOptions,
 ): string | undefined {
-  return options?.agentId ?? context.agentId;
+  return options?.agentId ?? context.agentId ?? agent?.agentId;
+}
+
+function block(reason: string): OpenClawBeforeToolCallResult {
+  return { block: true, blockReason: reason, message: reason };
 }
 
 function resolveApprovalMode(options?: CreateVetoOpenClawHookOptions): VetoApprovalMode {
@@ -101,14 +124,13 @@ export function createVetoBeforeToolCallHook(
   const onApprovalRequired = options?.onApprovalRequired;
   const approvalWaiter = veto as unknown as VetoApprovalWaiter;
 
-  return async (context) => {
+  return async (context, agent) => {
     const toolName = context.toolName;
-    const args = context.toolArgs ?? {};
-    resolveToolCallId(context);
+    const args = resolveArguments(context);
 
     const result = await veto.guard(toolName, args, {
-      sessionId: resolveSessionId(context, options),
-      agentId: resolveAgentId(context, options),
+      sessionId: resolveSessionId(context, agent, options),
+      agentId: resolveAgentId(context, agent, options),
     });
 
     if (result.shadow === true) {
@@ -124,7 +146,7 @@ export function createVetoBeforeToolCallHook(
     if (result.decision === 'deny') {
       const reason = result.reason ?? 'Policy violation';
       if (onDeny) await onDeny(toolName, args, reason);
-      return { block: true, message: reason };
+      return block(reason);
     }
 
     if (onApprovalRequired) {
@@ -141,7 +163,7 @@ export function createVetoBeforeToolCallHook(
     if (!result.approvalId) {
       const reason = result.reason ?? 'Approval required';
       if (onDeny) await onDeny(toolName, args, reason);
-      return { block: true, message: reason };
+      return block(reason);
     }
 
     if (!approvalWaiter.waitForApproval) {
@@ -158,17 +180,17 @@ export function createVetoBeforeToolCallHook(
       if (approval.status === 'expired') {
         const reason = 'Approval expired';
         if (onDeny) await onDeny(toolName, args, reason);
-        return { block: true, message: reason };
+        return block(reason);
       }
 
       const reason = result.reason ?? 'Approval denied';
       if (onDeny) await onDeny(toolName, args, reason);
-      return { block: true, message: reason };
+      return block(reason);
     } catch (error) {
       if (error instanceof ApprovalTimeoutError) {
         const reason = 'Approval expired';
         if (onDeny) await onDeny(toolName, args, reason);
-        return { block: true, message: reason };
+        return block(reason);
       }
       throw error;
     }
@@ -181,17 +203,17 @@ export function createVetoAfterToolCallHook(
 ): OpenClawAfterToolCallHook {
   const vetoWithLogger = veto as unknown as VetoExecutionLogger;
 
-  return async (context) => {
+  return async (context, agent) => {
     const toolCallId = resolveToolCallId(context);
     const toolName = context.toolName;
-    const args = context.toolArgs ?? {};
+    const args = resolveArguments(context);
     const metadata: Record<string, unknown> = {
       toolCallId,
       source: 'openclaw-after-tool-call',
     };
 
-    const sessionId = resolveSessionId(context, options);
-    const agentId = resolveAgentId(context, options);
+    const sessionId = resolveSessionId(context, agent, options);
+    const agentId = resolveAgentId(context, agent, options);
 
     if (sessionId) metadata.sessionId = sessionId;
     if (agentId) metadata.agentId = agentId;

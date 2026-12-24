@@ -876,7 +876,7 @@ class UpstreamRuntime {
     if (message.method === 'tools/call') {
       const params = (message.params ?? {}) as unknown as McpToolCallParams;
       const toolName = typeof params.name === 'string' ? params.name.trim() : '';
-      const args = asRecord(params.arguments);
+      const args = params.arguments ?? {};
       if (!toolName) {
         return {
           jsonrpc: '2.0',
@@ -884,6 +884,16 @@ class UpstreamRuntime {
           error: {
             code: -32602,
             message: 'Invalid tools/call request: params.name must be a non-empty string',
+          },
+        };
+      }
+      if (typeof args !== 'object' || Array.isArray(args)) {
+        return {
+          jsonrpc: '2.0',
+          id: message.id,
+          error: {
+            code: -32602,
+            message: `Invalid tools/call request: Veto can't check ${toolName}, because params.arguments must be an object`,
           },
         };
       }

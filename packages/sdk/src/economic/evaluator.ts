@@ -37,7 +37,9 @@ import type {
   PayerConfig,
 } from './types.js';
 import type { Logger } from '../utils/logger.js';
+import { isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
 import { resolveFieldPath } from '../rules/condition-evaluator.js';
+import { show } from '../utils/show.js';
 
 /**
  * Result of economic evaluation.
@@ -145,20 +147,24 @@ export class EconomicEvaluator {
     toolName: string,
     args: Record<string, unknown>,
   ): number | undefined {
+    const cost = readNumber(this.findCost(toolName, args)?.value);
+    return cost !== undefined && cost >= 0 ? cost : undefined;
+  }
+
+  /** Says which argument was sent as a cost that isn't a number, or nothing when none was. */
+  describeUnreadableCost(toolName: string, args: Record<string, unknown>): string | undefined {
+    const cost = this.findCost(toolName, args);
+    return cost && isUnreadableNumber(cost.value)
+      ? `${cost.path} is ${show(cost.value)} instead of a number`
+      : undefined;
+  }
+
+  private findCost(toolName: string, args: Record<string, unknown>): { path: string; value: unknown } | undefined {
     const extraction = this.policy.cost_extraction;
-    if (!extraction) return undefined;
-
     // Per-tool override or default path
-    const path = extraction.overrides?.[toolName] ?? extraction.default;
-    if (!path) return undefined;
-
+    const path = extraction?.overrides?.[toolName] ?? extraction?.default;
     // Use the condition evaluator's field resolver
-    const value = resolveFieldPath(path, { arguments: args });
-    if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
-      return value;
-    }
-
-    return undefined;
+    return path ? { path, value: resolveFieldPath(path, { arguments: args }) } : undefined;
   }
 
   /**

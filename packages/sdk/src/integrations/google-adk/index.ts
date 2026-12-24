@@ -6,8 +6,8 @@ import {
   toGoogleFunctionDeclaration,
   toGoogleTool,
 } from '../../providers/adapters.js';
+import { readToolArguments } from '../../utils/tool-arguments.js';
 import {
-  asRecord,
   guardRuntimeToolCall,
   type RuntimeGuardDecision,
   type RuntimeGuardOptions,
@@ -64,7 +64,7 @@ export function toGoogleADKTool(tools: readonly ToolDefinition[]): GoogleADKTool
 export function fromGoogleADKFunctionCall(functionCall: GoogleADKFunctionCall): ToolCall {
   const call = fromGoogleFunctionCall({
     name: functionCall.name,
-    args: asRecord(functionCall.args),
+    args: readToolArguments(functionCall.args),
   } satisfies GoogleFunctionCall);
   return functionCall.id ? { ...call, id: functionCall.id } : call;
 }
@@ -88,7 +88,7 @@ export function createVetoGoogleADKFunctionRunner(
   options?: VetoGoogleADKFunctionRunnerOptions,
 ): (functionCall: GoogleADKFunctionCall) => Promise<GoogleADKFunctionResponse> {
   return async (functionCall) => {
-    const args = asRecord(functionCall.args);
+    const args = readToolArguments(functionCall.args);
     const decision = await guardGoogleADKFunctionCall(veto, functionCall, options);
     if (!decision.allowed) {
       if (options?.onBlocked) {

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ApprovalTimeoutError } from '../../src/cloud/client.js';
+import { Veto } from '../../src/core/veto.js';
 import {
   createVetoAfterToolCallHook,
   createVetoBeforeToolCallHook,
@@ -32,7 +33,7 @@ describe('OpenClaw integration', () => {
     const hook = createVetoBeforeToolCallHook(veto, { onDeny });
     const result = await hook({ toolName: 'delete_file', toolArgs: { path: '/tmp/x' } });
 
-    expect(result).toEqual({ block: true, message: 'Not allowed' });
+    expect(result).toEqual({ block: true, blockReason: 'Not allowed', message: 'Not allowed' });
     expect(onDeny).toHaveBeenCalledWith('delete_file', { path: '/tmp/x' }, 'Not allowed');
   });
 
@@ -96,8 +97,31 @@ describe('OpenClaw integration', () => {
     });
     const result = await hook({ toolName: 'deploy', toolArgs: { env: 'prod' } });
 
-    expect(result).toEqual({ block: true, message: 'Approval expired' });
+    expect(result).toEqual({ block: true, blockReason: 'Approval expired', message: 'Approval expired' });
     expect(onDeny).toHaveBeenCalledWith('deploy', { env: 'prod' }, 'Approval expired');
+  });
+
+  it('checks a call the way OpenClaw sends it', async () => {
+    const veto = Veto.fromRules({
+      rules: [{
+        id: 'block-large-orders',
+        name: 'Orders over $300',
+        enabled: true,
+        severity: 'high',
+        action: 'block',
+        tools: ['place_order'],
+        agents: ['trader'],
+        conditions: [{ field: 'arguments.amount', operator: 'greater_than', value: 300 }],
+      }],
+      logLevel: 'silent',
+    });
+    const hook = createVetoBeforeToolCallHook(veto);
+    const order = (amount: number) => ({ toolName: 'place_order', params: { amount }, runId: 'run_1', toolCallId: 'call_1' });
+
+    expect(await hook(order(400), { agentId: 'trader', sessionId: 'sess_1' })).toMatchObject({
+      block: true, blockReason: 'Matched rule: Orders over $300',
+    });
+    expect(await hook(order(40), { agentId: 'trader', sessionId: 'sess_1' })).toBeUndefined();
   });
 
   it('logs execution through veto.logToolExecution when available', async () => {

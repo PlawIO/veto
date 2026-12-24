@@ -15,6 +15,7 @@ import {
   findPolicyProblems,
   findRuleProblems,
   findUnappliedSettings,
+  keepUsableRules,
   type RuleProblems,
 } from './rule-problems.js';
 import type { OutputRule, Rule } from './types.js';
@@ -23,13 +24,19 @@ type ParseYaml = (content: string) => unknown;
 
 const HOW_TO_HAVE_NO_RULES = 'If you want none, add a .yaml file there with version: "1.0" and rules: [].';
 
-interface RuleFile extends RuleProblems {
+interface RuleFile extends Omit<RuleProblems, 'isMalformed'> {
   rules: Rule[];
   outputRules: OutputRule[];
+  /** True when the file holds output rules, or when Veto can't tell. */
+  mayHoldOutputRules: boolean;
 }
 
 /** Has one sentence for each file or folder that can't be used. */
-export interface LoadedRuleFiles extends RuleFile {
+export interface LoadedRuleFiles extends Omit<RuleProblems, 'isMalformed'> {
+  rules: Rule[];
+  outputRules: OutputRule[];
+  /** Problems in files without output rules. They don't matter when Veto Cloud holds the rules for calls. */
+  inputProblems: string[];
   sourceFiles: string[];
   /** Says why there was no rule file to read. Fine only when a server holds the rules. */
   noRuleFiles?: string;
@@ -105,6 +112,30 @@ export async function readConfigFile(path: string): Promise<Record<string, unkno
   return parseConfig(content, path, await loadYamlParser());
 }
 
+/** Says which settings in veto.config.yaml look like rules but aren't read, so the rules in them wouldn't apply. */
+export function findConfigProblems(config: Record<string, unknown>, path: string): string[] {
+  const problems: string[] = [];
+  const { rules } = config;
+  const name = displayPath(path);
+
+  if (Array.isArray(rules)) {
+    problems.push(`${name}: "rules" can't be a list here. Move the rules to a .yaml file in the rules folder.`);
+  } else if (rules !== null && rules !== undefined && typeof rules !== 'object') {
+    problems.push(`${name}: "rules" has to be a group of settings, such as directory: "./rules".`);
+  } else {
+    for (const key of Object.keys(rules ?? {})) {
+      if (key === 'directory' || key === 'recursive') continue;
+      problems.push(`${name}: "rules.${key}" isn't a setting. Veto reads rules.directory and rules.recursive.`);
+    }
+  }
+
+  for (const key of ['packs', 'pack', 'extends']) {
+    if (config[key] === undefined) continue;
+    problems.push(`${name}: "${key}" isn't read here. Add a file with version: "1.0" and extends: "@veto/..." to the rules folder.`);
+  }
+  return problems;
+}
+
 /** Reads the text of a veto.config.yaml. Throws when it can't be used. */
 export function parseConfig(content: string, path: string, parseYaml: ParseYaml): Record<string, unknown> {
   let config: unknown;
@@ -133,6 +164,15 @@ function isYamlFile(entry: string): boolean {
   return ['.yaml', '.yml'].includes(extname(entry).toLowerCase());
 }
 
+/** The settings files that `veto init` writes. They sit next to the rules when rules.directory is ".". */
+function isSettingsFile(entry: string): boolean {
+  return entry === 'veto.config.yaml' || entry === 'mcp.config.yaml';
+}
+
+function looksLikeRuleFile(entry: string): boolean {
+  return /\.ya?ml\.|\.json$/i.test(entry);
+}
+
 function findRuleFiles(rulesDir: string, recursive: boolean): FoundFiles {
   const found: FoundFiles = { ruleFiles: [], otherFiles: [], problems: [] };
   const seen = new Set<string>();
@@ -151,7 +191,7 @@ function findRuleFiles(rulesDir: string, recursive: boolean): FoundFiles {
     }
 
     for (const entry of entries) {
-      if (isLeftover(entry) || entry === 'veto.config.yaml') continue;
+      if (isLeftover(entry) || isSettingsFile(entry)) continue;
       const path = join(dir, entry);
       let stat;
       try {
@@ -183,8 +223,18 @@ function describeNoRuleFiles(rulesDir: string, otherFiles: string[]): string {
   return `${name} has no rule files.${others} ${HOW_TO_HAVE_NO_RULES}`;
 }
 
-function readRuleFile(path: string, parseYaml: ParseYaml, logger: Logger): RuleFile {
-  const rejected = (...problems: string[]) => ({ rules: [], outputRules: [], problems, localProblems: [] });
+/** Says whether a file holds policy tests and nothing that Veto has to apply. */
+function hasOnlyTests(document: Record<string, unknown>): boolean {
+  return typeof document.suite === 'string' && Array.isArray(document.tests)
+    && ['rules', 'output_rules', 'extends', 'action'].every((key) => document[key] === undefined);
+}
+
+/** Reads one rule file. Returns undefined for a file that holds only policy tests. */
+function readRuleFile(path: string, parseYaml: ParseYaml, logger: Logger): RuleFile | undefined {
+  let mayHoldOutputRules = true;
+  const rejected = (...problems: string[]): RuleFile => (
+    { rules: [], outputRules: [], problems, localProblems: [], mayHoldOutputRules }
+  );
 
   let content: string;
   try {
@@ -197,15 +247,18 @@ function readRuleFile(path: string, parseYaml: ParseYaml, logger: Logger): RuleF
   try {
     parsed = parseYaml(content);
   } catch (error) {
+    mayHoldOutputRules = content.includes('output_rules');
     return rejected(`${displayPath(path)} ${describeYamlError(error)}`);
   }
 
+  mayHoldOutputRules = false;
+
   const inFile = (problems: string[]): string[] => problems.map((problem) => `${displayPath(path)}: ${problem}`);
   const checked = (rules: unknown, outputRules: unknown, found: RuleProblems): RuleFile => ({
-    rules: Array.isArray(rules) ? rules as Rule[] : [],
-    outputRules: Array.isArray(outputRules) ? outputRules as OutputRule[] : [],
+    ...(found.isMalformed ? { rules: [], outputRules: [] } : keepUsableRules(rules, outputRules)),
     problems: inFile(found.problems),
     localProblems: inFile(found.localProblems),
+    mayHoldOutputRules,
   });
 
   if (parsed === null || parsed === undefined) {
@@ -216,12 +269,15 @@ function readRuleFile(path: string, parseYaml: ParseYaml, logger: Logger): RuleF
   }
 
   const document = parsed as Record<string, unknown>;
+  if (hasOnlyTests(document)) return undefined;
+
   const isSingleRule = !Array.isArray(parsed) && 'id' in document && !('rules' in document) && !('output_rules' in document);
   if (Array.isArray(parsed) || isSingleRule) {
     const rules = Array.isArray(parsed) ? parsed : [parsed];
     return checked(rules, [], findRuleProblems(rules));
   }
 
+  mayHoldOutputRules = document.extends !== undefined || document.output_rules !== undefined;
   let policy = document;
   if (document.extends !== undefined) {
     try {
@@ -229,12 +285,13 @@ function readRuleFile(path: string, parseYaml: ParseYaml, logger: Logger): RuleF
     } catch (error) {
       return rejected(...inFile([error instanceof Error ? error.message : String(error)]));
     }
+    mayHoldOutputRules = Array.isArray(policy.output_rules) && policy.output_rules.length > 0;
   }
 
-  const { problems, localProblems } = findPolicyProblems(policy);
+  const found = findPolicyProblems(policy);
   const { own, fromPack } = findUnappliedSettings(document, policy);
   for (const warning of fromPack) logger.warn(warning);
-  return checked(policy.rules, policy.output_rules, { problems: [...problems, ...own], localProblems });
+  return checked(policy.rules, policy.output_rules, { ...found, problems: [...found.problems, ...own] });
 }
 
 /** The first problem of a file, and how many more it has. */
@@ -243,13 +300,15 @@ function summarize([first, ...rest]: string[]): string[] {
   return [rest.length > 0 ? `${first} (${rest.length} more in this file)` : first];
 }
 
-/** Reads every rule file in the folder. Rules come only from files that aren't rejected. */
+/** Reads every rule file in the folder. Rules that can't be used are left out. */
 export async function loadRuleFiles(
   rulesDir: string,
   recursive: boolean,
   logger: Logger
 ): Promise<LoadedRuleFiles> {
-  const loaded: LoadedRuleFiles = { rules: [], outputRules: [], sourceFiles: [], problems: [], localProblems: [] };
+  const loaded: LoadedRuleFiles = {
+    rules: [], outputRules: [], sourceFiles: [], problems: [], inputProblems: [], localProblems: [],
+  };
 
   try {
     statSync(rulesDir);
@@ -261,23 +320,17 @@ export async function loadRuleFiles(
   }
 
   const { ruleFiles, otherFiles, problems } = findRuleFiles(rulesDir, recursive);
-  loaded.sourceFiles = ruleFiles;
   loaded.problems = problems;
   logger.debug('Found rule files', { count: ruleFiles.length });
 
-  if (ruleFiles.length === 0) {
-    return problems.length > 0
-      ? loaded
-      : { ...loaded, noRuleFiles: describeNoRuleFiles(rulesDir, otherFiles) };
-  }
-
-  const parseYaml = await loadYamlParser();
+  const parseYaml = ruleFiles.length > 0 ? await loadYamlParser() : undefined;
   for (const path of ruleFiles) {
-    const file = readRuleFile(path, parseYaml, logger);
-    loaded.problems.push(...summarize(file.problems));
-    loaded.localProblems.push(...summarize(file.localProblems));
-    if (file.problems.length > 0) continue;
+    const file = readRuleFile(path, parseYaml!, logger);
+    if (!file) continue;
 
+    loaded.sourceFiles.push(path);
+    (file.mayHoldOutputRules ? loaded.problems : loaded.inputProblems).push(...summarize(file.problems));
+    loaded.localProblems.push(...summarize(file.localProblems));
     loaded.rules.push(...file.rules);
     loaded.outputRules.push(...file.outputRules);
     logger.debug('Loaded rules from file', {
@@ -287,5 +340,13 @@ export async function loadRuleFiles(
     });
   }
 
+  if (loaded.sourceFiles.length === 0 && problems.length === 0) {
+    return { ...loaded, noRuleFiles: describeNoRuleFiles(rulesDir, otherFiles) };
+  }
+
+  const ignored = otherFiles.filter(looksLikeRuleFile);
+  if (ignored.length > 0) {
+    logger.warn(`Veto only reads rule files ending in .yaml or .yml, so it ignores ${ignored.join(', ')}.`);
+  }
   return loaded;
 }

@@ -1,5 +1,10 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
+import {
+  protect as protectInBrowser,
+  __resetProtectCacheForTests as resetBrowserCache,
+} from '../../src/browser/protect.js';
 import { BudgetTracker, BudgetExceededError } from '../../src/core/budget.js';
+import { protect, __resetProtectCacheForTests } from '../../src/core/protect.js';
 
 const createMockLogger = () => ({
   debug: vi.fn(),
@@ -281,5 +286,51 @@ describe('BudgetTracker', () => {
       const err = new BudgetExceededError('tool', 1, 0, 0);
       expect(err).toBeInstanceOf(Error);
     });
+  });
+});
+
+describe.each([['Node', protect], ['browser', protectInBrowser]])('protect() with a budget, %s build', (_build, protectTools) => {
+  async function pay(args: unknown, options: Record<string, unknown> = {}): Promise<unknown> {
+    const [tool] = await protectTools([{ name: 'purchase', execute: async () => 'paid' }], {
+      rules: [], budget: { max: 100 }, costs: { purchase: 'args.amount' }, logLevel: 'silent', ...options,
+    } as never) as unknown as Array<{ execute: (args: unknown) => Promise<unknown> }>;
+    return tool.execute(args);
+  }
+
+  beforeEach(() => {
+    __resetProtectCacheForTests();
+    resetBrowserCache();
+  });
+
+  it.each([5000, '5000', ' 5000 ', '5e3'])('stops a purchase of %j', async (amount) => {
+    await expect(pay({ amount })).rejects.toThrow('Budget exceeded: purchase costs 5000, but only 100.00 of 100.00 remaining');
+  });
+
+  it.each([['5,000', '"5,000"'], ['$5000', '"$5000"'], [[5000], '[5000]'], [{ value: 5000 }, '{"value":5000}'], [true, 'true']])(
+    'stops a purchase when it cannot read the amount %j',
+    async (amount, shown) => {
+      await expect(pay({ amount })).rejects.toThrow(
+        `Veto can't check the budget for purchase, because args.amount is ${shown} instead of a number.`
+      );
+    }
+  );
+
+  it.each([{ amount: 50 }, { amount: '50' }, { amount: '' }, { amount: null }, {}])('allows %j', async (args) => {
+    await expect(pay(args)).resolves.toBe('paid');
+  });
+
+  it('needs no rules', async () => {
+    await expect(pay({ amount: 50 }, { rules: undefined })).resolves.toBe('paid');
+    await expect(pay({ amount: 5000 }, { rules: undefined })).rejects.toThrow('Budget exceeded');
+  });
+
+  it('reads a limit in quotes, and refuses every call when the limit is not a number', async () => {
+    await expect(pay({ amount: 5000 }, { budget: { max: '100' } })).rejects.toThrow('but only 100.00 of 100.00 remaining');
+    await expect(pay({ amount: 50 }, { budget: { max: '100' } })).resolves.toBe('paid');
+    await expect(pay({ amount: 1 }, { budget: { max: '100 dollars' } })).rejects.toThrow('its "max" isn\'t a number');
+  });
+
+  it.each(['log', 'shadow'])('counts an amount it cannot read as 0 in %s mode', async (mode) => {
+    await expect(pay({ amount: '5,000' }, { mode })).resolves.toBe('paid');
   });
 });

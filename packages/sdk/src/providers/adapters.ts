@@ -22,6 +22,7 @@ import type {
   MCPToolCallArgs,
 } from './types.js';
 import { generateToolCallId } from '../utils/id.js';
+import { readToolArguments } from '../utils/tool-arguments.js';
 
 // ============================================================================
 // OpenAI Adapter
@@ -70,21 +71,16 @@ export function fromOpenAI(tool: OpenAITool): ToolDefinition {
 /**
  * Convert OpenAI tool call to Veto format.
  *
+ * Arguments that aren't valid JSON stay text, and `veto.guard()` refuses them.
+ *
  * @param toolCall - OpenAI tool call from API response
  * @returns Veto tool call
  */
 export function fromOpenAIToolCall(toolCall: OpenAIToolCall): ToolCall {
-  let args: Record<string, unknown>;
-  try {
-    args = JSON.parse(toolCall.function.arguments);
-  } catch {
-    args = {};
-  }
-
   return {
     id: toolCall.id,
     name: toolCall.function.name,
-    arguments: args,
+    arguments: readToolArguments(toolCall.function.arguments),
     rawArguments: toolCall.function.arguments,
   };
 }

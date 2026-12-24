@@ -108,6 +108,55 @@ describe('amounts sent as text', () => {
     expect((await veto.guard('transfer', { amount: '50', balance: 1000 })).decision).toBe('allow');
   });
 
+  it('compares with a share exactly, also when the other number is negative', async () => {
+    const share = (value: number) => ({
+      ...RULE, conditions: [{ field: 'arguments.amount', operator: 'percent_of', value, reference: 'arguments.balance' }],
+    }) as Rule;
+    const decide = async (percent: number, amount: number, balance: number) => {
+      const node = await createVeto([share(percent)]);
+      const browser = BrowserVeto.fromRules({ rules: [share(percent)], logLevel: 'silent' });
+      return [(await node.guard('transfer', { amount, balance })).decision, (await browser.guard('transfer', { amount, balance })).decision];
+    };
+
+    expect(await decide(10, 5000, -500)).toEqual(['deny', 'deny']);
+    for (const percent of [7, 14, 28, 55, 56, 110]) {
+      expect([percent, await decide(percent, percent, 100)]).toEqual([percent, ['allow', 'allow']]);
+      expect([percent, await decide(percent, percent + 0.01, 100)]).toEqual([percent, ['deny', 'deny']]);
+    }
+  });
+
+  it('stops an amount when it cannot read what the amount is a share of', async () => {
+    const share = { ...RULE, conditions: [{ field: 'arguments.amount', operator: 'percent_of', value: 10, reference: 'arguments.balance' }] } as Rule;
+    const browser = BrowserVeto.fromRules({ rules: [share], logLevel: 'silent' });
+    const veto = await createVeto([share]);
+
+    for (const balance of ['1,000', '$1000', [1000], true]) {
+      for (const build of [veto, browser]) {
+        const result = await build.guard('transfer', { amount: 50, balance });
+        expect([balance, result.decision]).toEqual([balance, 'deny']);
+        expect(result.reason).toContain('arguments.balance');
+      }
+      expect(evaluateRulesLocally([share], 'transfer', { arguments: { amount: 50, balance } }).decision).toBe('deny');
+    }
+    for (const balance of [1000, '1000', 0, '', null, undefined]) {
+      expect([balance, (await veto.guard('transfer', { amount: 50, balance })).decision]).toEqual([balance, 'allow']);
+    }
+  });
+
+  it('stops an amount that an expression cannot compare in the browser build', async () => {
+    const veto = BrowserVeto.fromRules({ rules: [{ ...RULE, conditions: [{ expression: 'arguments.amount > 1000' }] }], logLevel: 'silent' });
+
+    for (const amount of ['12,000', '$12000', [12000], { value: 12000 }]) {
+      const result = await veto.guard('transfer', { amount });
+      expect([amount, result.decision]).toEqual([amount, 'deny']);
+      expect(result.reason).toContain('can\'t be checked');
+    }
+    expect((await veto.guard('transfer', { amount: '12000' })).decision).toBe('deny');
+    for (const amount of [10, '10', null, undefined]) {
+      expect([amount, (await veto.guard('transfer', { amount })).decision]).toEqual([amount, 'allow']);
+    }
+  });
+
   it('leaves the call alone when another condition rules it out', async () => {
     const veto = await createVeto([{ ...RULE, conditions: [...RULE.conditions!, { field: 'arguments.currency', operator: 'equals', value: 'USD' }] }]);
     expect((await veto.guard('transfer', { amount: '12,000', currency: 'EUR' })).decision).toBe('allow');

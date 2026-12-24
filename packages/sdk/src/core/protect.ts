@@ -7,7 +7,7 @@ import { findUnappliedSettings } from '../rules/rule-problems.js';
 import type { LogLevel, StreamLogMode, ValidationContext } from '../types/config.js';
 import { EMPTY_API_KEY_PROBLEM, isEmptyApiKey } from './api-key.js';
 import type { BudgetConfig, ToolCostMap } from './budget.js';
-import { getToolName, listTools, restoreShape, type NamedTool, type ToolSet } from './tool-functions.js';
+import { listToolNames, listTools, wrapInput, type NamedTool, type ToolSet } from './tool-functions.js';
 import { collectHeuristicPacksForToolNames } from './tool-pack-heuristics.js';
 import { Veto, type VetoMode } from './veto.js';
 import type { IdentityPolicyConfig } from '../identity/spiffe.js';
@@ -144,10 +144,6 @@ function stableSerialize(value: unknown): string {
   return `{${entries.join(',')}}`;
 }
 
-function collectHeuristicPacks<T extends NamedTool>(tools: readonly T[]): string[] {
-  return collectHeuristicPacksForToolNames(tools.flatMap((tool) => getToolName(tool) ?? []));
-}
-
 /**
  * A veto/ config or rules folder means the project has its own rules, even when
  * they can't be used. Veto.init() then says what's wrong with them.
@@ -215,10 +211,7 @@ function loadInlineRulesFromPacks(packNames: readonly string[]): InlineRulesData
   };
 }
 
-function buildInitDecision<T extends NamedTool>(
-  tools: readonly T[],
-  options: ProtectOptions
-): ProtectInitDecision {
+function buildInitDecision(input: object, options: ProtectOptions): ProtectInitDecision {
   if (options.rules) {
     return {
       source: 'rules',
@@ -257,7 +250,7 @@ function buildInitDecision<T extends NamedTool>(
     return { source: 'local' };
   }
 
-  const heuristicPacks = collectHeuristicPacks(tools);
+  const heuristicPacks = collectHeuristicPacksForToolNames(listToolNames(input));
   if (heuristicPacks.length > 0) {
     return {
       source: 'heuristic',
@@ -409,13 +402,13 @@ function reportPackWarnings(options: ProtectOptions, warnings: readonly string[]
   }
 }
 
-async function initializeVeto<T extends NamedTool>(tools: readonly T[], options: ProtectOptions): Promise<{
+async function initializeVeto(input: object, options: ProtectOptions): Promise<{
   instance: Veto;
   cacheKey: string;
   decision: ProtectInitDecision;
   fromCache: boolean;
 }> {
-  const decision = buildInitDecision(tools, options);
+  const decision = buildInitDecision(input, options);
   const cacheKey = createCacheKey(options, decision);
 
   const cached = _instanceCache.get(cacheKey);
@@ -506,16 +499,15 @@ export async function protect(
   input: object,
   options?: ProtectOptions
 ): Promise<object> {
-  const tools = listTools(input);
   if (options === undefined && canReuseDefaultInstance(_defaultInstance)) {
-    return restoreShape(input, _defaultInstance.instance.wrap(tools));
+    return wrapInput(_defaultInstance.instance, input);
   }
 
   const normalizedOptions = options ?? {};
-  const { instance, decision, fromCache } = await initializeVeto(tools, normalizedOptions);
+  const { instance, decision, fromCache } = await initializeVeto(input, normalizedOptions);
 
   if (!fromCache) {
-    emitAutoAppliedPackMessage(tools, decision, normalizedOptions.logLevel);
+    emitAutoAppliedPackMessage(listTools(input), decision, normalizedOptions.logLevel);
     reportPackWarnings(normalizedOptions, decision.inlineRules?.warnings);
   }
 
@@ -527,7 +519,7 @@ export async function protect(
     };
   }
 
-  return restoreShape(input, instance.wrap(tools));
+  return wrapInput(instance, input);
 }
 
 export function __resetProtectCacheForTests(): void {

@@ -27,6 +27,8 @@ export interface HistoryTrackerOptions {
   maxSize: number;
   /** Logger instance */
   logger: Logger;
+  /** Called with every entry, also the ones that will be removed again */
+  onAdd?: (entry: ToolCallHistoryEntry) => void;
   /** Append-only audit log configuration */
   auditLog?: {
     enabled: boolean;
@@ -42,6 +44,7 @@ export class HistoryTracker {
   private readonly entries: ToolCallHistoryEntry[] = [];
   private readonly maxSize: number;
   private readonly logger: Logger;
+  private readonly onAdd?: (entry: ToolCallHistoryEntry) => void;
   private readonly auditLogPath: string | null;
   private prevHash: string = GENESIS_HASH;
   private pendingWrite: Promise<void> = Promise.resolve();
@@ -49,6 +52,7 @@ export class HistoryTracker {
   constructor(options: HistoryTrackerOptions) {
     this.maxSize = options.maxSize;
     this.logger = options.logger;
+    this.onAdd = options.onAdd;
 
     if (options.auditLog?.enabled) {
       this.auditLogPath = options.auditLog.path ?? '.veto/audit.log';
@@ -74,6 +78,7 @@ export class HistoryTracker {
     const snapshotEntry = this.snapshotEntry(entry);
 
     this.entries.push(snapshotEntry);
+    this.onAdd?.(snapshotEntry);
 
     // Remove oldest entries if we exceed max size
     while (this.entries.length > this.maxSize) {

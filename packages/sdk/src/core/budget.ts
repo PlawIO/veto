@@ -1,3 +1,5 @@
+import { isUnreadableNumber, readNumber } from '../deterministic/numbers.js';
+import { show } from '../utils/show.js';
 import type { Logger } from '../utils/logger.js';
 
 export interface BudgetConfig {
@@ -14,6 +16,19 @@ export interface BudgetTrackerOptions {
   config: BudgetConfig;
   costs: ToolCostMap;
   logger: Logger;
+  /** Every name a tool goes by. Costs may use any of them. */
+  namesOf?: (toolName: string) => string[];
+  /** True in the modes that run a tool even when Veto can't tell what it costs. */
+  onlyRecords?: boolean;
+}
+
+/** Says why a budget can't be applied, or nothing when it can. */
+export function describeBudgetProblem(budget: unknown): string | undefined {
+  if (budget === undefined || budget === null) return undefined;
+  const { max } = budget as { max?: unknown };
+  return readNumber(max) === undefined
+    ? 'The budget can\'t be applied, because its "max" isn\'t a number. Write it like this: budget: { max: 100 }.'
+    : undefined;
 }
 
 export interface BudgetStatus {
@@ -34,11 +49,13 @@ export class BudgetExceededError extends Error {
     toolName: string,
     toolCost: number,
     spent: number,
-    limit: number
+    limit: number,
+    message?: string
   ) {
     const remaining = Math.max(0, limit - spent);
     super(
-      `Budget exceeded: ${toolName} costs ${toolCost}, but only ${remaining.toFixed(2)} of ${limit.toFixed(2)} remaining`
+      message
+      ?? `Budget exceeded: ${toolName} costs ${toolCost}, but only ${remaining.toFixed(2)} of ${limit.toFixed(2)} remaining`
     );
     this.name = 'BudgetExceededError';
     this.toolName = toolName;
@@ -72,25 +89,45 @@ export class BudgetTracker {
   private readonly config: BudgetConfig;
   private readonly costs: ToolCostMap;
   private readonly logger: Logger;
+  private readonly namesOf: (toolName: string) => string[];
+  private readonly onlyRecords: boolean;
 
   constructor(options: BudgetTrackerOptions) {
-    this.config = options.config;
+    this.config = { ...options.config, max: readNumber(options.config.max) ?? options.config.max };
     this.costs = options.costs;
     this.logger = options.logger;
+    this.namesOf = options.namesOf ?? ((toolName) => [toolName]);
+    this.onlyRecords = options.onlyRecords ?? false;
+  }
+
+  private findCost(toolName: string): number | string | undefined {
+    return this.namesOf(toolName).map((name) => this.costs[name]).find((cost) => cost !== undefined);
+  }
+
+  /** The cost to hold against the budget. An amount that was sent but can't be read isn't free. */
+  private requireCost(toolName: string, args: Record<string, unknown>): number {
+    const path = this.findCost(toolName);
+    const value = typeof path === 'string' ? this.resolveArgPath(path, args) : undefined;
+    if (this.onlyRecords || !isUnreadableNumber(value)) return this.resolveCost(toolName, args);
+
+    const message = `Veto can't check the budget for ${toolName}, because ${String(path)} is ${show(value)} instead of a number.`;
+    this.logger.warn(message);
+    throw new BudgetExceededError(toolName, NaN, this.spent, this.config.max, message);
   }
 
   resolveCost(
     toolName: string,
     args: Record<string, unknown>
   ): number {
-    const costDef = this.costs[toolName];
+    const costDef = this.findCost(toolName);
     if (costDef === undefined) return 0;
 
     if (typeof costDef === 'number') return costDef;
 
     // Dynamic cost from arguments path (e.g. "args.amount")
     const value = this.resolveArgPath(costDef, args);
-    if (typeof value === 'number' && isFinite(value) && value >= 0) return value;
+    const cost = readNumber(value);
+    if (cost !== undefined && cost >= 0) return cost;
 
     this.logger.warn('Dynamic cost resolved to non-numeric value, defaulting to 0', {
       toolName,
@@ -119,7 +156,7 @@ export class BudgetTracker {
   }
 
   check(toolName: string, args: Record<string, unknown>): void {
-    const cost = this.resolveCost(toolName, args);
+    const cost = this.requireCost(toolName, args);
     if (cost === 0) return;
 
     if (this.spent + cost > this.config.max) {
@@ -154,9 +191,9 @@ export class BudgetTracker {
     return cost;
   }
 
-  reserve(toolName: string, args: Record<string, unknown>): number {
-    const cost = this.resolveCost(toolName, args);
-    if (cost === 0) return 0;
+  reserve(toolName: string, args: Record<string, unknown>, alreadyReserved = 0): number {
+    const cost = this.requireCost(toolName, args) - alreadyReserved;
+    if (cost <= 0) return 0;
 
     if (this.spent + cost > this.config.max) {
       this.logger.warn('Budget would be exceeded', {
@@ -191,12 +228,16 @@ export class BudgetTracker {
    * Prefer this over the legacy ``reserve``/``refund`` pair in new code:
    * tokenised refunds can't accidentally double-spend, which is the main
    * accounting bug ``refund(amount)`` made possible.
+   *
+   * With ``previousArguments``, what those cost is already reserved for the
+   * same call, so only a higher amount adds to it.
    */
   reserveCall(
     toolName: string,
     args: Record<string, unknown>,
+    previousArguments?: Record<string, unknown>,
   ): BudgetReservation | null {
-    const cost = this.reserve(toolName, args);
+    const cost = this.reserve(toolName, args, previousArguments && this.resolveCost(toolName, previousArguments));
     if (cost === 0) return null;
     const reservation: MutableReservation = { toolName, cost, released: false };
     return reservation;
