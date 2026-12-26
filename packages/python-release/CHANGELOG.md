@@ -1,5 +1,11 @@
 # @veto/python-release
 
+## 0.10.1
+
+### Patch Changes
+
+- [#266](https://github.com/PlawIO/veto/pull/266) [`11d097c`](https://github.com/PlawIO/veto/commit/11d097c717f1222a8685dbfce2d4b4d0b6b4203a) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Point the Homepage link on PyPI directly to https://veto.so.
+
 ## 0.10.0
 
 ### Minor Changes
