@@ -1,5 +1,11 @@
 # veto (Python SDK)
 
+## 0.19.1
+
+### Patch Changes
+
+- Point the Homepage link on PyPI directly to https://veto.so.
+
 ## 0.19.0
 
 ### Minor Changes
