@@ -76,7 +76,7 @@ dev = [
 veto = "veto.cli:main"
 
 [project.urls]
-Homepage = "https://veto.run"
+Homepage = "https://veto.so"
 Repository = "https://github.com/PlawIO/veto"
 Documentation = "https://docs.veto.so"
 
