@@ -1527,6 +1527,54 @@ fn call_mcp_tool(start_dir: &Path, home: &Path, arguments: Value) -> String {
 }
 
 #[test]
+fn mcp_serve_answers_clients_that_send_one_message_per_line() {
+    let (workspace, home) = workspace_with_text("mcp-lines", "echo HELLO");
+    let call = |id: u64, command: &str| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": "bash_exec", "arguments": { "argv": ["-c", command] } }
+        })
+    };
+    let request = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        call(2, "echo \"two\nlines\""),
+        call(3, "$(echo RAN > ran.txt)"),
+    ]
+    .map(|message| format!("{message}\n"))
+    .concat();
+
+    let args = ["mcp", "serve", "--offline"];
+    let output = run_without_terminal(binary_path(), &args, &workspace, &home, request.as_bytes());
+
+    let answers: Vec<Value> = String::from_utf8(output.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(answers.len(), 3, "{answers:?}");
+    assert_eq!(answers[0]["result"]["serverInfo"]["name"], "veto-bash");
+    let ran = &answers[1]["result"]["content"][0]["text"];
+    assert!(ran.as_str().unwrap().contains("two\nlines"), "{ran}");
+    assert_eq!(answers[2]["result"]["isError"], true);
+    assert!(!workspace.join("ran.txt").exists());
+}
+
+#[test]
+fn mcp_init_prints_a_config_that_needs_no_key() {
+    let output = Command::new(binary_path())
+        .args(["mcp", "init"])
+        .output()
+        .unwrap();
+    let printed = String::from_utf8(output.stdout).unwrap();
+
+    assert!(printed.contains("\"serve\"\n"), "{printed}");
+    assert!(!printed.contains("API_KEY"), "{printed}");
+}
+
+#[test]
 fn mcp_calls_follow_the_rules_of_the_start_folder_and_of_cwd() {
     let root = unique_temp_dir("mcp-cwd");
     let home = root.join("home");
