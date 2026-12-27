@@ -20,6 +20,7 @@ from veto import Veto, VetoOptions
 from veto.cloud.client import VetoCloudClient
 from veto.cloud.policy_cache import PolicyCache
 from veto.cloud.types import ValidationResponse
+from veto.core.output_validator import OutputValidator, OutputValidatorOptions
 
 
 def _write_config(veto_dir: Path) -> None:
@@ -311,6 +312,15 @@ class Greeting(BaseModel):
         return f"{self.user}@example.com"
 
 
+class Reading(BaseModel):
+    email: str
+
+    @computed_field
+    @property
+    def score(self) -> float:
+        return float("nan")
+
+
 class Loose(BaseModel):
     model_config = ConfigDict(extra="allow")
     name: str
@@ -575,6 +585,34 @@ class TestStructuredResults:
 
         assert checked.decision == "block"
         assert checked.output is None
+
+    async def test_does_not_hold_back_a_result_for_a_group_that_did_not_match(self, tmp_path: Path) -> None:
+        rule = {
+            "id": "a-rule",
+            "name": "A rule for results",
+            "action": "redact",
+            "redact_with": "[hidden]",
+            "output_condition_groups": [
+                [
+                    {"field": "output.kind", "operator": "equals", "value": "internal"},
+                    {"field": "output", "operator": "matches", "value": EMAIL},
+                ],
+                [{"field": "output.ssn", "operator": "matches", "value": r"\d{3}-\d{2}-\d{4}"}],
+            ],
+        }
+        validator = OutputValidator(OutputValidatorOptions(logger=MagicMock(), get_rules_for_tool=lambda _: [rule]))
+        result = {"kind": "public", "greeting": Greeting(user="ann"), "ssn": "123-45-6789"}
+
+        assert validator.validate("any_tool", result).output == {**result, "ssn": "[hidden]"}
+        assert validator.validate("any_tool", {**result, "kind": "internal"}).decision == "block"
+
+    async def test_does_not_hold_back_a_result_for_a_number_that_is_not_equal_to_itself(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"[\w@.: ]{6,}", field="output.email")
+
+        checked = veto.validate_output("any_tool", Reading(email="ann@example.com"))
+
+        assert checked.decision == "allow"
+        assert checked.output.email == "[hidden]"
 
     async def test_shows_a_replacement_that_the_pattern_finds_too(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", "[a-z]{6,}")

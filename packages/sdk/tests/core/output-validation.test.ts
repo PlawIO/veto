@@ -1124,7 +1124,7 @@ describe('structured results', () => {
     const numbers = ['00123456'];
     const rule = ['redact', 'matches', 'mrn:\\s*\\d{8}'] as const;
 
-    expect(check({ other: numbers, mrn: numbers }, [...rule]).output).toMatchObject({ mrn: ['[hidden]'] });
+    expect(check({ other: numbers, mrn: numbers }, [...rule]).output).toEqual({ other: ['00123456'], mrn: ['[hidden]'] });
     expect(check({ other: numbers, mrn: numbers }, ['block', 'matches', rule[2]]).decision).toBe('block');
   });
 
@@ -1169,6 +1169,32 @@ describe('structured results', () => {
     });
     expect(result.at.by).toBe('ann@example.com');
     expect(result.bytes[0]).toBe(42);
+  });
+
+  it('does not hold back a result for a group of conditions that did not match', () => {
+    const veto = Veto.fromRules({
+      logLevel: 'silent',
+      rules: [],
+      outputRules: [{
+        id: 'a-rule',
+        name: 'A rule for results',
+        enabled: true,
+        action: 'redact',
+        output_condition_groups: [
+          [
+            { field: 'output.kind', operator: 'equals', value: 'internal' },
+            { field: 'output.at.by', operator: 'matches', value: EMAIL },
+          ],
+          [{ field: 'output.ssn', operator: 'matches', value: '\\d{3}-\\d{2}-\\d{4}' }],
+        ],
+        redact_with: '[hidden]',
+      }],
+    });
+    const at = Object.assign(new Date(0), { by: 'ann@example.com' });
+
+    expect(veto.validateOutput('any_tool', { kind: 'public', at, ssn: '123-45-6789' }))
+      .toMatchObject({ decision: 'allow', output: { kind: 'public', at, ssn: '[hidden]' } });
+    expect(veto.validateOutput('any_tool', { kind: 'internal', at, ssn: '123-45-6789' }).decision).toBe('block');
   });
 
   it.each(['12345678', 12345678, 12345678n])('reads %s in the field that a rule names', (account) => {

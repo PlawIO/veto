@@ -2,9 +2,6 @@
 
 const ONE_WORD = /^[\p{L}\p{N}_$]+$/u;
 
-/** The names under which a list was read. Every record is read once. */
-type Seen = Map<object, Set<string | undefined>>;
-
 /** What JSON shows for a value. A date, for example, is its text. */
 export function asWritten(value: unknown): unknown {
   const toJSON = (value as { toJSON?: unknown } | null | undefined)?.toJSON;
@@ -13,26 +10,35 @@ export function asWritten(value: unknown): unknown {
 
 /**
  * Copies a result the way JSON shows it, except that dates stay dates and what
- * JSON leaves out stays in.
+ * JSON leaves out stays in. A list that stands in two fields becomes two lists,
+ * because a field's name is the label of its items.
  */
-export function copyResult(value: unknown, copies: Map<unknown, unknown> = new Map()): unknown {
+export function copyResult(
+  value: unknown,
+  name?: string,
+  copies: Map<unknown, Map<string | undefined, unknown>> = new Map()
+): unknown {
   if (value instanceof Date || ArrayBuffer.isView(value)) return value;
-  if (copies.has(value)) return copies.get(value);
   const written = asWritten(value);
   if (!written || typeof written !== 'object') return written;
 
+  const label = Array.isArray(written) ? name : undefined;
+  const made = copies.get(value) ?? new Map<string | undefined, unknown>();
+  if (made.has(label)) return made.get(label);
+  copies.set(value, made);
+
   if (Array.isArray(written)) {
     const items: unknown[] = [];
-    copies.set(value, items);
-    for (const item of written) items.push(copyResult(item, copies));
+    made.set(label, items);
+    for (const item of written) items.push(copyResult(item, name, copies));
     return items;
   }
 
   const entries = Object.entries(written);
   if (entries.length === 0) return written;
   const record = {};
-  copies.set(value, record);
-  for (const [key, item] of entries) setField(record, key, copyResult(item, copies));
+  made.set(label, record);
+  for (const [key, item] of entries) setField(record, key, copyResult(item, key, copies));
   return record;
 }
 
@@ -43,13 +49,14 @@ export function copyResult(value: unknown, copies: Map<unknown, unknown> = new M
 export function* valuesIn(
   value: unknown,
   name?: string,
-  seen: Seen = new Map()
+  seen: Set<object> = new Set()
 ): Generator<[value: unknown, name?: string]> {
   if (!isListOrRecord(value)) {
     yield [asWritten(value), name];
     return;
   }
-  if (wasRead(value, name, seen)) return;
+  if (seen.has(value)) return;
+  seen.add(value);
   if (Array.isArray(value)) {
     for (const item of value) yield* valuesIn(item, name, seen);
     return;
@@ -110,13 +117,14 @@ export function hideInCopy(
   pattern: RegExp,
   replacement: string,
   name?: string,
-  seen: Seen = new Map()
+  seen: Set<object> = new Set()
 ): { value: unknown; count: number } {
   if (!isListOrRecord(value)) {
     const hidden = replaceMatches(asWritten(value), name, pattern, replacement);
     return hidden.count > 0 ? hidden : { value, count: 0 };
   }
-  if (wasRead(value, name, seen)) return { value, count: 0 };
+  if (seen.has(value)) return { value, count: 0 };
+  seen.add(value);
 
   let total = 0;
   const hide = (item: unknown, itemName?: string): unknown => {
@@ -137,15 +145,6 @@ export function hideInCopy(
   ));
   if (total > 0) replaceFields(value, entries);
   return { value, count: total };
-}
-
-/** A list is read again under another name, because the name is the label of its items. */
-function wasRead(value: object, name: string | undefined, seen: Seen): boolean {
-  const label = Array.isArray(value) ? name : undefined;
-  const labels = seen.get(value) ?? new Set();
-  if (labels.has(label)) return true;
-  seen.set(value, labels.add(label));
-  return false;
 }
 
 export function isListOrRecord(value: unknown): value is object {

@@ -330,6 +330,13 @@ export class OutputValidator {
     validationContext: OutputValidationContext
   ): { output: unknown; redactions: number; trace: RedactionTrace[] } | null {
     const redactWith = rule.redact_with ?? DEFAULT_REDACT_WITH;
+    const matches = (conditions: RuleCondition[], result: unknown) => this.matchesRule(
+      { ...rule, output_conditions: conditions, output_condition_groups: undefined },
+      buildOutputEvaluationContext(toolName, result, validationContext),
+      validationContext
+    );
+    const groups = [rule.output_conditions ?? [], ...(rule.output_condition_groups ?? [])];
+    const mustHide = new Set(groups.filter((group) => matches(group, copy)).flat());
     let output = copy;
     let totalRedactions = 0;
     const trace: RedactionTrace[] = [];
@@ -367,9 +374,7 @@ export class OutputValidator {
         continue;
       }
 
-      const context = buildOutputEvaluationContext(toolName, output, validationContext);
-      const alone = { ...rule, output_conditions: [condition], output_condition_groups: undefined };
-      if (this.matchesRule(alone, context, validationContext)) return null;
+      if (mustHide.has(condition) && matches([condition], output)) return null;
     }
 
     return { output, redactions: totalRedactions, trace };

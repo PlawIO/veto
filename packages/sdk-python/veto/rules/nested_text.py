@@ -128,9 +128,9 @@ def shows_more(shown: Any, expected: Any, pattern: re.Pattern[str]) -> bool:
     Both come from ``read_result``. The pattern alone can't tell, because it can also
     find the replacement: "[REDACTED]" holds a word of eight letters.
     """
-    allowed = set(values_in(expected))
+    allowed = {(str(item), name) for item, name in values_in(expected)}
     return any(
-        (item, name) not in allowed and replace_matches(item, name, pattern, "")[1] > 0
+        (str(item), name) not in allowed and replace_matches(item, name, pattern, "")[1] > 0
         for item, name in values_in(shown)
     )
 

@@ -214,7 +214,7 @@ class OutputValidator:
         current = output
         redactions = 0
 
-        for condition in self._collect_redaction_conditions(rule):
+        for condition, group in self._collect_redaction_conditions(rule):
             field_raw = condition.get("field")
             pattern_raw = condition.get("value")
             if not isinstance(field_raw, str) or not isinstance(pattern_raw, str):
@@ -241,7 +241,7 @@ class OutputValidator:
                 is_left = shows_more(read_result(hidden), expected, regex)
             else:
                 is_left = self._matches([condition], None, self._build_evaluation_context(tool_name, current))
-            if is_left:
+            if is_left and self._matches(group, None, self._build_evaluation_context(tool_name, output)):
                 # A Pydantic model can compute text that isn't in any of its fields.
                 reason = f"Veto couldn't hide what this rule found in the result: {rule.get('name', 'Unnamed rule')}"
                 self._logger.warn(
@@ -262,30 +262,19 @@ class OutputValidator:
     def _collect_redaction_conditions(
         self,
         rule: Mapping[str, Any],
-    ) -> list[Mapping[str, Any]]:
-        result: list[Mapping[str, Any]] = []
-
-        direct_conditions = rule.get("output_conditions")
-        if isinstance(direct_conditions, list):
-            for condition in direct_conditions:
-                if (
-                    isinstance(condition, Mapping)
-                    and condition.get("operator") == "matches"
-                ):
-                    result.append(condition)
-
+    ) -> list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]]:
+        """Return each condition that says what to hide, with the group it stands in."""
         condition_groups = rule.get("output_condition_groups")
-        if isinstance(condition_groups, list):
-            for group in condition_groups:
-                if not isinstance(group, list):
-                    continue
-                for condition in group:
-                    if (
-                        isinstance(condition, Mapping)
-                        and condition.get("operator") == "matches"
-                    ):
-                        result.append(condition)
-
+        groups = [
+            rule.get("output_conditions"),
+            *(condition_groups if isinstance(condition_groups, list) else []),
+        ]
+        result: list[tuple[Mapping[str, Any], list[Mapping[str, Any]]]] = []
+        for raw_group in groups:
+            if not isinstance(raw_group, list):
+                continue
+            group = [item for item in raw_group if isinstance(item, Mapping)]
+            result.extend((item, group) for item in group if item.get("operator") == "matches")
         return result
 
     def _to_output_path(self, field: str) -> Optional[list[str]]:
