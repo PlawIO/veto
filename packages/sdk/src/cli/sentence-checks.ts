@@ -48,10 +48,21 @@ function findAmountArgument(tool: KnownTool): string | undefined {
   return findArgument(tool, 'amount') ?? (likely.length === 1 ? likely[0] : undefined);
 }
 
-/** In double quotes, a shell drops a dollar sign and the digit after it, so "$1500" arrives as "500". */
-const doubtAbout = ({ value, hasSign }: Amount): string | undefined => hasSign
-  ? undefined
-  : `If you typed $ before ${value}, the start of the amount is missing. Put the sentence in single quotes.`;
+/**
+ * In double quotes, a shell drops a dollar sign and the digit after it: "$1500" arrives as "500", and "$50" as "0".
+ *
+ * @throws {UnclearSentenceError} for a zero, unless it makes sense for what is counted.
+ */
+function doubtAbout({ value, hasSign }: Amount, canBeZero = false): string | undefined {
+  if (hasSign) return undefined;
+  if (value === 0 && !canBeZero) {
+    throw new UnclearSentenceError(
+      'The amount is 0. If you typed one such as $50, put the sentence in single quotes: '
+      + 'in double quotes, your shell reads $5 as a variable. If you mean zero, write $0.'
+    );
+  }
+  return `If you typed $ before ${value}, the start of the amount is missing. Put the sentence in single quotes.`;
+}
 
 export function readLimit(words: readonly Word[], at: number, tools: readonly KnownTool[]): Check | null {
   const { text } = words[at];
@@ -65,19 +76,12 @@ export function readLimit(words: readonly Word[], at: number, tools: readonly Kn
   if (unit === 'percent' || unit === 'cents') return null;
 
   const isMoney = !isNamed || unit === 'money' || AMOUNT_NAME.test(nameWords(words[at].written).join('_'));
-  if (value === 0 && isMoney && !amount.hasSign) {
-    throw new UnclearSentenceError(
-      'The amount is 0. If you typed one such as $50, put the sentence in single quotes: '
-      + 'in double quotes, your shell reads $5 as a variable. If you mean zero, write $0.'
-    );
-  }
-
   return {
     kind: 'limit',
     length: start - at + compared.length,
     comparison,
     id: String(value),
-    doubt: doubtAbout(amount),
+    doubt: doubtAbout(amount, !isMoney),
     conditionsFor: (tool, operator) => {
       if (unit === 'none' && !isNamed) {
         throw new UnclearSentenceError(
@@ -196,6 +200,7 @@ export function readTrade(words: readonly Word[], at: number, tools: readonly Kn
       length: buying + priced.length,
       comparison: priced.comparison,
       id: `buys ${price}`,
+      doubt: unit === 'none' && Number.isInteger(value) ? doubtAbout(priced.amount) : undefined,
       conditionsFor: (_, operator) => [IS_BUY, { field: 'arguments.price', operator, value: price }],
     };
   }

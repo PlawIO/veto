@@ -151,6 +151,17 @@ describe('rules from sentences', () => {
       .toMatchObject([{ conditions: [{ field: 'arguments.amount', operator: 'greater_than', value: 0 }] }]);
   });
 
+  it('looks for a cut amount in sentences about trades too', () => {
+    const order: KnownTool = { name: 'place_order', parameters: ['side', 'price', 'amount_usd'] };
+    for (const sentence of ['skip markets under 0k volume', "don't buy above 0"]) {
+      expect(() => readSentence(sentence, [order], [])).toThrow('The amount is 0. If you typed one such as $50');
+    }
+    expect(readSentence('skip markets under 500 volume', [order], []).notes)
+      .toContain('If you typed $ before 500, the start of the amount is missing. Put the sentence in single quotes.');
+    expect(readSentence('skip markets under $500 volume, block buys above 85 cents', [order], []).notes.join())
+      .not.toContain('If you typed $');
+  });
+
   it('numbers a rule whose id is taken by a different one, and keeps the id of the same one', () => {
     const [first] = readSentence('block refunds over $500', shop, []).rules;
     expect(readSentence('block refunds over $500', shop, [first]).rules[0].id).toBe(first.id);
