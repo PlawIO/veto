@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Veto } from '../../src/core/veto.js';
 import { InMemoryFeedProvider } from '../../src/rules/feed-provider.js';
+import type { OutputRule } from '../../src/rules/types.js';
 
 const TEST_DIR = `/tmp/veto-output-validation-test-${Date.now()}`;
 const VETO_DIR = join(TEST_DIR, 'veto');
@@ -584,18 +585,18 @@ output_rules:
     );
 
     const veto = await Veto.init({ configDir: VETO_DIR });
-    const output: Record<string, unknown> & { self?: unknown; fn?: () => string } = {
+    const output = {
       note: 'contains SECRET value',
+      toJSON: () => { throw new Error('connection closed'); },
     };
-    output.self = output;
-    output.fn = () => 'noop';
 
     const result = veto.validateOutput('report_tool', output);
 
-    expect(result.decision).toBe('allow');
+    expect(result.decision).toBe('block');
+    expect(result.reason).toBe("The result can't be checked: connection closed");
     expect(result.redactions).toBe(0);
     expect(result.trace).toEqual([]);
-    expect(result.output).toBe(output);
+    expect(result.output).toBeNull();
     expect(output.note).toBe('contains SECRET value');
   });
 
@@ -999,5 +1000,147 @@ output_rules:
         ],
       })
     );
+  });
+});
+
+describe('structured results', () => {
+  const EMAIL = '[a-z0-9._%+-]+@[a-z0-9.-]+\\.[a-z]{2,}';
+
+  function check(
+    result: unknown,
+    [action, operator, value]: [action: 'redact' | 'block', operator: 'matches' | 'contains' | 'not_contains', value: string],
+    { field = 'output', custom, unless }: { field?: string; custom?: Record<string, unknown>; unless?: OutputRule['unless'] } = {}
+  ) {
+    const veto = Veto.fromRules({
+      logLevel: 'silent',
+      rules: [],
+      outputRules: [{
+        id: 'a-rule',
+        name: 'A rule for results',
+        enabled: true,
+        action,
+        output_conditions: [{ field, operator, value }],
+        redact_with: '[hidden]',
+        unless,
+      }],
+    });
+    return veto.validateOutput('any_tool', result, { custom });
+  }
+
+  it.each([
+    [{ contact: { email: 'ann@example.com' } }, { contact: { email: '[hidden]' } }],
+    [[{ email: 'ann@example.com' }, { email: null }], [{ email: '[hidden]' }, { email: null }]],
+    [['Ann <ann@example.com>', 7], ['Ann <[hidden]>', 7]],
+    ['Write to ANN@Example.COM', 'Write to [hidden]'],
+    [{ link: new URL('https://app.example/?to=ann@example.com') }, { link: 'https://app.example/?to=[hidden]' }],
+  ])('redacts inside %j and leaves the original alone', (result, expected) => {
+    const before = JSON.stringify(result);
+
+    expect(check(result, ['redact', 'matches', EMAIL])).toMatchObject({ decision: 'allow', output: expected, redactions: 1 });
+    expect(JSON.stringify(result)).toBe(before);
+  });
+
+  it('returns the same object when nothing matches', () => {
+    const result = { contact: 'none', rows: [1, null, true] };
+
+    expect(check(result, ['redact', 'matches', EMAIL]).output).toBe(result);
+  });
+
+  it('keeps dates and objects without fields as they are', () => {
+    const result = { email: 'ann@example.com', at: new Date(0), tags: new Map([['a', 1]]), nothing: undefined };
+
+    const output = check(result, ['redact', 'matches', EMAIL]).output as typeof result;
+
+    expect(output).toEqual({ ...result, email: '[hidden]' });
+    expect(output.tags).toBeInstanceOf(Map);
+  });
+
+  it('redacts a result that holds itself and a function', () => {
+    const result: Record<string, unknown> = { email: 'ann@example.com', retry: () => 'again' };
+    result.request = { response: result };
+
+    const output = check(result, ['redact', 'matches', EMAIL]).output as typeof result;
+
+    expect(output.email).toBe('[hidden]');
+    expect(output.retry).toBe(result.retry);
+    expect(output.request).toEqual({ response: output });
+    expect(result.email).toBe('ann@example.com');
+  });
+
+  it('reads records that point at each other once', () => {
+    const people = Array.from({ length: 40 }, () => ({ email: 'ann@example.com', friends: [] as unknown[] }));
+    for (const person of people) person.friends = people.filter((other) => other !== person);
+
+    const { output, redactions } = check(people, ['redact', 'matches', EMAIL]);
+
+    expect(redactions).toBe(40);
+    expect((output as typeof people)[0].friends[0]).toBe((output as typeof people)[1]);
+  });
+
+  it.each([
+    ['contains', { file: 'TOP SECRET plan' }],
+    ['contains', ['TOP SECRET plan']],
+    ['contains', [{ file: { text: 'TOP SECRET plan' } }]],
+    ['matches', { file: 'TOP SECRET plan' }],
+    ['matches', [{ file: ['TOP SECRET plan'] }]],
+  ] as const)('blocks when a result %s text inside %j', (operator, result) => {
+    expect(check(result, ['block', operator, 'top secret']).decision).toBe('block');
+  });
+
+  it('compares whole items for not_contains', () => {
+    expect(check(['approved'], ['block', 'not_contains', 'approved']).decision).toBe('allow');
+    expect(check(['not approved'], ['block', 'not_contains', 'approved']).decision).toBe('block');
+  });
+
+  it('compares whole items in what is not part of the result', () => {
+    const custom = { roles: ['not-admin'] };
+    const unless = [{ field: 'custom.roles', operator: 'contains' as const, value: 'admin' }];
+
+    expect(check('ann@example.com', ['redact', 'matches', EMAIL], { custom, unless }).output).toBe('[hidden]');
+    expect(check('x', ['block', 'contains', 'admin'], { custom, field: 'custom.roles' }).decision).toBe('allow');
+  });
+
+  it('counts the name of a field as the label of its value', () => {
+    const result = {
+      mrn: '00123456',
+      dob: new Date('1980-02-03'),
+      seen: { toJSON: () => ({ dob: '1980-02-03' }) },
+      old: { MRN: [123456] },
+      note: 'mrn unknown',
+      id: 7001,
+    };
+
+    expect(check(result, ['redact', 'matches', '\\b(mrn|dob)\\b\\s*:?\\s*[\\d-]{4,}']).output).toEqual({
+      mrn: '[hidden]',
+      dob: '[hidden]T00:00:00.000Z',
+      seen: { dob: '[hidden]' },
+      old: { MRN: ['[hidden]'] },
+      note: 'mrn unknown',
+      id: 7001,
+    });
+  });
+
+  it.each(['contains', 'matches'] as const)('does not take a name of one word for text with %s', (operator) => {
+    expect(check({ password_changed: 'yesterday' }, ['block', operator, 'password']).decision).toBe('allow');
+  });
+
+  it('redacts an email address used as a name', () => {
+    const result = JSON.parse('{"total":3,"ann@example.com":{"plan":"pro"},"bo@example.com":2,"__proto__":{"to":"cy@example.com"}}');
+
+    const { output, redactions } = check(result, ['redact', 'matches', EMAIL]);
+
+    expect(JSON.stringify(output)).toBe('{"total":3,"[hidden]":{"plan":"pro"},"[hidden] 2":2,"__proto__":{"to":"[hidden]"}}');
+    expect(redactions).toBe(3);
+  });
+
+  it.each(['12345678', 12345678, 12345678n])('reads %s in the field that a rule names', (account) => {
+    expect(check({ account, created: 20261227 }, ['redact', 'matches', '\\d{8}'], { field: 'output.account' }).output)
+      .toEqual({ account: '[hidden]', created: 20261227 });
+  });
+
+  it('does not take a number without its name for text', () => {
+    const result = { created: 20261227, 20261227: 'x' };
+
+    expect(check(result, ['redact', 'matches', '\\d{8}']).output).toBe(result);
   });
 });

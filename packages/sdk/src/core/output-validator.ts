@@ -4,11 +4,14 @@ import {
   evaluateCondition,
   evaluateConditionCollections,
 } from '../rules/condition-evaluator.js';
+import { copyResult, hideInCopy, numberAsText } from '../rules/nested-text.js';
 import type { FeedProvider, OutputRule, RuleCondition } from '../rules/types.js';
 import { isConditionValueRef } from '../rules/types.js';
 import { isSemanticOutputRule } from './output-rule-detectors.js';
 
 const DEFAULT_REDACT_WITH = '[REDACTED]';
+/** What a condition can read besides the fields of the output. */
+const NOT_OUTPUT = new Set(['arguments', 'custom', 'context', 'tool_name', 'toolName']);
 
 export interface RedactionTrace {
   ruleId: string;
@@ -163,7 +166,16 @@ export class OutputValidator {
       return this.allowResult(output);
     }
 
-    const context = buildOutputEvaluationContext(toolName, output, validationContext);
+    let transformedOutput: unknown;
+    try {
+      transformedOutput = copyResult(output);
+    } catch (error) {
+      const reason = `The result can't be checked: ${error instanceof Error ? error.message : String(error)}`;
+      this.logger.warn("Tool output held back because it can't be checked", { tool: toolName, reason });
+      return createBlockedOutput(reason);
+    }
+
+    const context = buildOutputEvaluationContext(toolName, transformedOutput, validationContext);
     const evaluations = rules.map((rule) => this.evaluateRule(rule, context, validationContext));
     const matchedRules = evaluations
       .filter((evaluation) => evaluation.matched && !evaluation.liftTrace)
@@ -197,7 +209,6 @@ export class OutputValidator {
       };
     }
 
-    let transformedOutput = output;
     let redactions = 0;
     const trace: RedactionTrace[] = [];
 
@@ -229,7 +240,7 @@ export class OutputValidator {
 
     return {
       decision: 'allow',
-      output: transformedOutput,
+      output: redactions > 0 ? transformedOutput : output,
       matchedRuleIds,
       liftedRuleIds,
       redactions,
@@ -287,6 +298,7 @@ export class OutputValidator {
       context,
       {
         allowNestedObjectStringSearch: true,
+        searchesInside: (field) => this.toOutputPath(field) !== null,
         feedProvider: this.feedProvider,
         now: validationContext.now,
         nowMs: validationContext.nowMs,
@@ -301,35 +313,17 @@ export class OutputValidator {
       || (rule.output_condition_groups?.length ?? 0) > 0;
   }
 
+  /** Takes what a rule finds out of a copied result. */
   private applyRedaction(
     rule: OutputRule,
-    output: unknown
+    copy: unknown
   ): { output: unknown; redactions: number; trace: RedactionTrace[] } {
     const redactWith = rule.redact_with ?? DEFAULT_REDACT_WITH;
-    const candidateConditions = this.collectRedactionConditions(rule);
-    if (candidateConditions.length === 0) {
-      return { output, redactions: 0, trace: [] };
-    }
-
-    let mutableOutput = output;
-    let cloned = false;
+    let output = copy;
     let totalRedactions = 0;
     const trace: RedactionTrace[] = [];
 
-    const ensureClone = (): unknown => {
-      if (!cloned) {
-        const clonedOutput = this.cloneOutput(output);
-        if (clonedOutput === null) {
-          return null;
-        }
-
-        mutableOutput = clonedOutput;
-        cloned = true;
-      }
-      return mutableOutput;
-    };
-
-    for (const condition of candidateConditions) {
+    for (const condition of this.collectRedactionConditions(rule)) {
       const field = condition.field;
       const pattern = condition.value;
       if (!field || typeof pattern !== 'string') continue;
@@ -337,7 +331,7 @@ export class OutputValidator {
       const path = this.toOutputPath(field);
       if (path === null) continue;
 
-      const regex = createSafeRegex(pattern, 'g');
+      const regex = createSafeRegex(pattern, 'gi');
       if (!regex) {
         this.logger.warn('Skipping unsafe output redaction regex pattern', {
           ruleId: rule.id,
@@ -346,35 +340,23 @@ export class OutputValidator {
         continue;
       }
 
-      const clonedOutput = ensureClone();
-      if (clonedOutput === null) {
-        this.logger.warn('Skipping output redaction because output could not be cloned', {
-          ruleId: rule.id,
-        });
-        return { output, redactions: 0, trace: [] };
-      }
+      const result = this.redactAtPath(output, path, regex, redactWith);
+      output = result.value;
+      totalRedactions += result.count;
 
-      const result = this.redactAtPath(clonedOutput, path, regex, redactWith);
-      mutableOutput = result.output;
-      totalRedactions += result.redactions;
-
-      if (result.redactions > 0) {
+      if (result.count > 0) {
         trace.push({
           ruleId: rule.id,
           ruleName: rule.name,
           field,
           pattern,
-          redactedCount: result.redactions,
+          redactedCount: result.count,
           replacement: redactWith,
         });
       }
     }
 
-    if (!cloned) {
-      return { output, redactions: 0, trace: [] };
-    }
-
-    return { output: mutableOutput, redactions: totalRedactions, trace };
+    return { output, redactions: totalRedactions, trace };
   }
 
   private collectRedactionConditions(rule: OutputRule): RuleCondition[] {
@@ -389,12 +371,7 @@ export class OutputValidator {
   private toOutputPath(field: string): string | null {
     if (field === 'output') return '';
     if (field.startsWith('output.')) return field.slice('output.'.length);
-
-    if (field === 'tool_name' || field === 'toolName') {
-      return null;
-    }
-
-    return field;
+    return NOT_OUTPUT.has(field.split('.')[0]) ? null : field;
   }
 
   private redactAtPath(
@@ -402,105 +379,16 @@ export class OutputValidator {
     path: string,
     regex: RegExp,
     replacement: string
-  ): { output: unknown; redactions: number } {
-    if (path === '') {
-      if (typeof output === 'string') {
-        return this.redactStringValue(output, regex, replacement);
-      }
-
-      if (!output || typeof output !== 'object') {
-        return { output, redactions: 0 };
-      }
-
-      return {
-        output,
-        redactions: this.redactNestedStrings(output, regex, replacement),
-      };
-    }
+  ): { value: unknown; count: number } {
+    if (path === '') return hideInCopy(numberAsText(output), regex, replacement);
 
     const parentAndKey = this.resolveMutableParent(output, path);
-    if (!parentAndKey) {
-      return { output, redactions: 0 };
-    }
+    if (!parentAndKey) return { value: output, count: 0 };
 
     const { parent, key } = parentAndKey;
-    const current = parent[key];
-    if (typeof current === 'string') {
-      const result = this.redactStringValue(current, regex, replacement);
-      parent[key] = result.output;
-      return { output, redactions: result.redactions };
-    }
-
-    if (!current || typeof current !== 'object') {
-      return { output, redactions: 0 };
-    }
-
-    return {
-      output,
-      redactions: this.redactNestedStrings(current, regex, replacement),
-    };
-  }
-
-  private redactStringValue(
-    value: string,
-    regex: RegExp,
-    replacement: string
-  ): { output: string; redactions: number } {
-    let redactions = 0;
-    const output = value.replace(regex, () => {
-      redactions += 1;
-      return replacement;
-    });
-
-    return { output, redactions };
-  }
-
-  private redactNestedStrings(
-    value: unknown,
-    regex: RegExp,
-    replacement: string,
-    seen: Set<object> = new Set()
-  ): number {
-    if (!value || typeof value !== 'object') {
-      return 0;
-    }
-
-    if (seen.has(value)) {
-      return 0;
-    }
-
-    seen.add(value);
-
-    if (Array.isArray(value)) {
-      let total = 0;
-      for (let index = 0; index < value.length; index += 1) {
-        const current = value[index];
-        if (typeof current === 'string') {
-          const result = this.redactStringValue(current, regex, replacement);
-          value[index] = result.output;
-          total += result.redactions;
-          continue;
-        }
-
-        total += this.redactNestedStrings(current, regex, replacement, seen);
-      }
-
-      return total;
-    }
-
-    let total = 0;
-    for (const [key, current] of Object.entries(value as Record<string, unknown>)) {
-      if (typeof current === 'string') {
-        const result = this.redactStringValue(current, regex, replacement);
-        (value as Record<string, unknown>)[key] = result.output;
-        total += result.redactions;
-        continue;
-      }
-
-      total += this.redactNestedStrings(current, regex, replacement, seen);
-    }
-
-    return total;
+    const hidden = hideInCopy(numberAsText(parent[key]), regex, replacement);
+    if (hidden.count > 0) parent[key] = hidden.value;
+    return { value: output, count: hidden.count };
   }
 
   private resolveMutableParent(
@@ -524,17 +412,5 @@ export class OutputValidator {
       parent: current as Record<string, unknown>,
       key: parts[parts.length - 1],
     };
-  }
-
-  private cloneOutput(output: unknown): unknown | null {
-    try {
-      return structuredClone(output);
-    } catch {
-      try {
-        return JSON.parse(JSON.stringify(output)) as unknown;
-      } catch {
-        return null;
-      }
-    }
   }
 }

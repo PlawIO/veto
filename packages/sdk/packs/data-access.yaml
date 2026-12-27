@@ -53,9 +53,9 @@ output_rules:
       - fetch_customer
       - read_record
     output_conditions:
-      - field: output.email
+      - field: output
         operator: matches
-        value: '^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$'
+        value: '[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\.[A-Za-z]{2,}'
     redact_with: "[REDACTED_EMAIL]"
 
   - id: data-access-redact-ssn
@@ -68,8 +68,11 @@ output_rules:
       - query_database
       - fetch_customer
       - read_record
-    output_conditions:
-      - field: output.ssn
-        operator: matches
-        value: '^\\d{3}-\\d{2}-\\d{4}$'
+    output_condition_groups:
+      - - field: output
+          operator: matches
+          value: '\b\d{3}-\d{2}-\d{4}\b'
+      - - field: output
+          operator: matches
+          value: '(?i)(?:SSN|social[ _-]?security[ _-]?(?:number|no))[\s"''\\]{0,9}[:#=]?[\s"''\\]{0,9}\d{3}[ -]?\d{2}[ -]?\d{4}\b'
     redact_with: "[REDACTED_SSN]"

@@ -23,6 +23,15 @@ describe('OUTPUT_PATTERNS', () => {
     expect(new RegExp(OUTPUT_PATTERNS.creditCard).test(text)).toBe(false);
   });
 
+  it('email finds addresses, and is quick with long text full of dashes', () => {
+    const email = createSafeRegex(OUTPUT_PATTERNS.email, 'gi')!;
+
+    expect('Ann <ann.lee+x@mail.example.co.uk>, bo@example.com.'.replace(email, '#')).toBe('Ann <#>, #.');
+    const start = performance.now();
+    'a-'.repeat(100_000).replace(email, '#');
+    expect(performance.now() - start).toBeLessThan(2000);
+  });
+
   it('creditCard keeps card numbers out of a tool result', () => {
     const veto = Veto.fromRules({
       rules: [],

@@ -38,7 +38,7 @@ rules:
 output_rules:
   - id: comm-redact-pii-in-output
     name: Redact PII from messaging outputs
-    description: Redact phone numbers and emails from messaging tool outputs.
+    description: Redact US phone numbers from messaging tool outputs.
     enabled: true
     severity: medium
     action: redact
@@ -49,5 +49,5 @@ output_rules:
     output_conditions:
       - field: output
         operator: matches
-        value: '\\b\\d{3}[-.]?\\d{3}[-.]?\\d{4}\\b'
+        value: '(?:(?:\+1|\b1)[-. ]?(?:\([2-9]\d{2}\) ?|[2-9]\d{2}[-. ]?)|\([2-9]\d{2}\) ?|\b[2-9]\d{2}[-. ]?)\d{3}[-. ]?\d{4}\b'
     redact_with: "[REDACTED_PHONE]"

@@ -11,7 +11,8 @@ export const OUTPUT_PATTERN_OPENAI_API_KEY = '\\bsk-(?:proj-)?[A-Za-z0-9]{20,}\\
 export const OUTPUT_PATTERN_GITHUB_API_KEY =
   '(?:\\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}\\b|\\bgithub_pat_[A-Za-z0-9_]{82}\\b)';
 export const OUTPUT_PATTERN_AWS_API_KEY = '\\b(?:A3T|AKIA|ASIA|AGPA|AIDA|AROA|AIPA|ANPA|ANVA)[A-Z0-9]{16}\\b';
-export const OUTPUT_PATTERN_EMAIL = '\\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}\\b';
+/** Each part has a length limit. Without one, long text full of dots or dashes takes seconds to check. */
+export const OUTPUT_PATTERN_EMAIL = '[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,255}\\.[A-Za-z]{2,}';
 export const OUTPUT_PATTERN_US_PHONE =
   '\\b(?:\\+1[-.\\s]?)?(?:\\(?\\d{3}\\)?[-.\\s]?)\\d{3}[-.\\s]?\\d{4}\\b';
 

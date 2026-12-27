@@ -117,10 +117,13 @@ output_rules:
     enabled: true
     severity: critical
     action: redact
-    output_conditions:
-      - field: output
-        operator: matches
-        value: '(?i)\b(api[_-]?key|secret|token|password)\b\s*[:=]\s*[A-Za-z0-9_./+=-]{8,}'
+    output_condition_groups:
+      - - field: output
+          operator: matches
+          value: '(?i)(?:api[ _-]?key|authorization|passw(?:or)?d|secret(?:[_-]?(?:access[_-]?)?key)?|(?<!page)(?<!page_)(?<!next)(?<!next_)token)[\s"''\\]{0,9}[:=][\s"''\\]{0,9}(?:(?:basic|bearer)\s{1,9})?[^\s"''\\,;]{8,}'
+      - - field: output
+          operator: matches
+          value: '\b(?:sk-(?=[\w-]{0,40}\d)[\w-]{20,}|[rs]k_(?:live|test)_\w{16,}|gh[pousr]_\w{30,}|github_pat_\w{40,}|(?:AKIA|ASIA)[0-9A-Z]{16}\b|xox[abeoprs]-[\w-]{10,}|AIza[\w-]{30,})'
     redact_with: "[REDACTED_SECRET]"
 
   - id: soc2-redact-private-keys
@@ -132,5 +135,5 @@ output_rules:
     output_conditions:
       - field: output
         operator: matches
-        value: "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+        value: '-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY(?: BLOCK)?-----|[\s\S]*)'
     redact_with: "[REDACTED_PRIVATE_KEY]"

@@ -4,10 +4,17 @@ Tests for output validation and redaction.
 
 from __future__ import annotations
 
+from collections import defaultdict, namedtuple
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal
 from pathlib import Path
+from types import MappingProxyType
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import BaseModel, ConfigDict, computed_field
 
 from veto import Veto, VetoOptions
 from veto.cloud.client import VetoCloudClient
@@ -283,3 +290,272 @@ output_rules:
         wrapped = veto.wrap([MockTool()])
         with pytest.raises(RuntimeError, match="Output blocked by policy"):
             await wrapped[0].handler({})
+
+
+@dataclass(frozen=True)
+class Contact:
+    email: str
+
+
+class Customer(BaseModel):
+    name: str
+    contact: Contact
+
+
+class Greeting(BaseModel):
+    user: str
+
+    @computed_field
+    @property
+    def address(self) -> str:
+        return f"{self.user}@example.com"
+
+
+class Loose(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    name: str
+
+
+class Branch(BaseModel):
+    email: str
+    children: list["Branch"] = []
+
+
+class Note:
+    def __str__(self) -> str:
+        return "written by ann@example.com"
+
+
+class Closed:
+    def __str__(self) -> str:
+        raise OSError("connection closed")
+
+
+Row = namedtuple("Row", ["id", "email"])
+
+EMAIL = r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}"
+
+
+async def _with_rule(folder: Path, action: str, operator: str, value: str, field: str = "output", mode: str = "strict") -> Veto:
+    (folder / "rules").mkdir(parents=True)
+    (folder / "veto.config.yaml").write_text(
+        f'version: "1.0"\nmode: {mode}\nvalidation:\n  mode: local\nlogging:\n  level: silent\n',
+        encoding="utf-8",
+    )
+    (folder / "rules" / "results.yaml").write_text(
+        f"""
+version: "1.0"
+rules: []
+output_rules:
+  - id: a-rule
+    name: A rule for results
+    action: {action}
+    output_conditions:
+      - field: {field}
+        operator: {operator}
+        value: '{value}'
+    redact_with: "[hidden]"
+""",
+        encoding="utf-8",
+    )
+    return await Veto.init(VetoOptions(config_dir=str(folder)))
+
+
+class TestStructuredResults:
+    @pytest.mark.parametrize(
+        ("result", "expected"),
+        [
+            ({"contact": {"email": "ann@example.com"}}, {"contact": {"email": "[hidden]"}}),
+            ([{"email": "ann@example.com"}, {"email": None}], [{"email": "[hidden]"}, {"email": None}]),
+            (["Ann <ann@example.com>", 7], ["Ann <[hidden]>", 7]),
+            (("ann@example.com", {"id": 1}), ("[hidden]", {"id": 1})),
+            (Row(1, "ann@example.com"), Row(1, "[hidden]")),
+            ({"ann@example.com"}, {"[hidden]"}),
+            (Contact("ann@example.com"), Contact("[hidden]")),
+            (Customer(name="Ann", contact=Contact("ann@example.com")), Customer(name="Ann", contact=Contact("[hidden]"))),
+            ([Note()], ["written by [hidden]"]),
+        ],
+    )
+    async def test_redacts_inside_and_keeps_the_type(self, tmp_path: Path, result: Any, expected: Any) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        before = repr(result)
+
+        checked = veto.validate_output("any_tool", result)
+
+        assert checked.decision == "allow"
+        assert checked.output == expected
+        assert type(checked.output) is type(expected)
+        assert checked.redactions == 1
+        assert repr(result) == before
+
+    async def test_returns_the_same_object_when_nothing_matches(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        result = {"contact": Contact("none"), "rows": [1, 2.5, None, True]}
+
+        assert veto.validate_output("any_tool", result).output is result
+
+    async def test_redacts_a_result_that_holds_itself(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        result: dict[str, Any] = {"email": "ann@example.com", "child": {}}
+        result["child"]["parent"] = result
+
+        checked = veto.validate_output("any_tool", result)
+
+        assert checked.output["email"] == "[hidden]"
+        assert checked.output["child"]["parent"] is checked.output
+
+    async def test_reads_records_that_point_at_each_other_once(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        people = [{"email": "ann@example.com"} for _ in range(40)]
+        for person in people:
+            person["friends"] = [other for other in people if other is not person]  # type: ignore[assignment]
+
+        checked = veto.validate_output("any_tool", people)
+
+        assert checked.redactions == 40
+        assert all(person["email"] == "[hidden]" for person in checked.output)
+        assert checked.output[0]["friends"][0] is checked.output[1]
+
+    @pytest.mark.parametrize(
+        ("operator", "result"),
+        [
+            ("contains", {"file": "TOP SECRET plan"}),
+            ("contains", ["TOP SECRET plan"]),
+            ("contains", [{"file": {"text": "TOP SECRET plan"}}]),
+            ("matches", {"file": "TOP SECRET plan"}),
+            ("matches", [Contact("TOP SECRET plan")]),
+        ],
+    )
+    async def test_blocks_text_inside(self, tmp_path: Path, operator: str, result: Any) -> None:
+        veto = await _with_rule(tmp_path, "block", operator, "top secret")
+
+        assert veto.validate_output("any_tool", result).decision == "block"
+
+    async def test_not_contains_looks_inside(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "block", "not_contains", "approved")
+
+        assert veto.validate_output("any_tool", {"state": "Approved by Bo"}).decision == "allow"
+        assert veto.validate_output("any_tool", {"state": "draft"}).decision == "block"
+        assert veto.validate_output("any_tool", ["approved"]).decision == "allow"
+        assert veto.validate_output("any_tool", ["not approved"]).decision == "block"
+
+    async def test_redacts_in_any_case(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+
+        assert veto.validate_output("any_tool", "Write to ANN@Example.COM").output == "Write to [hidden]"
+
+    async def test_a_field_name_counts_as_the_label(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"\b(mrn|dob)\b\s*:?\s*[\d-]{4,}")
+        result = {"mrn": "00123456", "dob": date(1980, 2, 3), "old": {"MRN": [123456]}, "note": "mrn unknown", "id": 7001}
+
+        checked = veto.validate_output("any_tool", result)
+
+        assert checked.output == {
+            "mrn": "[hidden]",
+            "dob": "[hidden]",
+            "old": {"MRN": ["[hidden]"]},
+            "note": "mrn unknown",
+            "id": 7001,
+        }
+
+    @pytest.mark.parametrize("operator", ["contains", "matches"])
+    async def test_a_field_name_that_is_one_word_is_not_text(self, tmp_path: Path, operator: str) -> None:
+        veto = await _with_rule(tmp_path, "block", operator, "password")
+
+        assert veto.validate_output("any_tool", {"password_changed": "yesterday"}).decision == "allow"
+
+    async def test_redacts_an_email_address_used_as_a_name(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        result = {"total": 3, "ann@example.com": {"plan": "pro"}, "bo@example.com": 2, ("ann@example.com", 1): "x"}
+
+        checked = veto.validate_output("any_tool", result)
+
+        assert list(checked.output.items()) == [
+            ("total", 3),
+            ("[hidden]", {"plan": "pro"}),
+            ("[hidden] 2", 2),
+            ("['[hidden]', 1]", "x"),
+        ]
+        assert checked.redactions == 3
+
+    async def test_keeps_the_type_of_a_dict(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        result = defaultdict(list, {"ann@example.com": ["bo@example.com"]})
+
+        checked = veto.validate_output("any_tool", result)
+
+        assert checked.output == {"[hidden]": ["[hidden]"]}
+        assert checked.output["new"] == []
+        assert veto.validate_output("any_tool", MappingProxyType(result)).output == {"[hidden]": ["[hidden]"]}
+
+    async def test_redacts_fields_that_a_model_did_not_declare(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        given = Loose(name="Ann", **{"mail": "ann@example.com", "bo@example.com": "Bo"})
+
+        checked = veto.validate_output("any_tool", given)
+
+        assert isinstance(checked.output, Loose)
+        assert checked.output.model_dump() == {"name": "Ann", "mail": "[hidden]", "[hidden]": "Bo"}
+        assert given.model_dump() == {"name": "Ann", "mail": "ann@example.com", "bo@example.com": "Bo"}
+
+    async def test_reads_a_model_that_holds_itself(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        root = Branch(email="ann@example.com")
+        root.children.append(Branch(email="bo@example.com", children=[root]))
+
+        checked = veto.validate_output("any_tool", root)
+
+        assert checked.output.email == "[hidden]"
+        assert checked.output.children[0].email == "[hidden]"
+        assert checked.output.children[0].children[0] is checked.output
+        assert root.children[0].email == "bo@example.com"
+
+    async def test_redacts_one_field_of_an_object(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL, field="output.contact.email")
+        customer = Customer(name="ann@example.com", contact=Contact("ann@example.com"))
+
+        checked = veto.validate_output("any_tool", customer)
+
+        assert checked.output == Customer(name="ann@example.com", contact=Contact("[hidden]"))
+
+    @pytest.mark.parametrize("account", ["12345678", 12345678, Decimal("12345678")])
+    async def test_reads_a_number_in_the_field_a_rule_names(self, tmp_path: Path, account: Any) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"\d{8}", field="output.account")
+        result = {"account": account, "created": 20261227}
+
+        assert veto.validate_output("any_tool", result).output == {"account": "[hidden]", "created": 20261227}
+
+    async def test_does_not_take_a_number_without_its_name_for_text(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"\d{8}")
+        result = {"created": 20261227, "20261227": "x"}
+
+        assert veto.validate_output("any_tool", result).output is result
+
+    async def test_holds_back_a_result_it_cannot_read(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+
+        checked = veto.validate_output("any_tool", {"email": "ann@example.com", "page": Closed()})
+
+        assert checked.decision == "block"
+        assert checked.output is None
+        assert checked.reason == "The result can't be checked: connection closed"
+
+    async def test_holds_back_what_it_cannot_redact(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+
+        checked = veto.validate_output("any_tool", Greeting(user="ann"))
+
+        assert checked.decision == "block"
+        assert checked.output is None
+        assert checked.reason == "Veto couldn't hide what this rule found in the result: A rule for results"
+
+    @pytest.mark.parametrize("mode", ["log", "shadow"])
+    async def test_log_and_shadow_mode_only_warn(self, tmp_path: Path, mode: str) -> None:
+        veto = await _with_rule(tmp_path, "block", "contains", "top secret", mode=mode)
+
+        async def read_file() -> str:
+            return "TOP SECRET plan"
+
+        [wrapped] = veto.wrap([read_file])
+
+        assert await wrapped() == "TOP SECRET plan"

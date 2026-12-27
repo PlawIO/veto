@@ -1412,6 +1412,14 @@ class Veto:
     def _validate_output_or_throw(self, tool_name: str, output: Any) -> Any:
         result = self.validate_output(tool_name, output)
         if result.decision == "block":
+            if self._only_records:
+                self._logger.warn(
+                    "[shadow] Tool output would be blocked"
+                    if self._mode == "shadow"
+                    else "Tool output would be blocked (log mode)",
+                    {"tool": tool_name, "reason": result.reason},
+                )
+                return output
             raise RuntimeError(result.reason or f"Tool output blocked for {tool_name}")
         return result.output
 

@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from veto.deterministic.numbers import exceeds_percent_of, is_unreadable_number, read_number
 from veto.deterministic.regex_safety import is_safe_pattern
 from veto.rules.feed_provider import FeedProvider, is_condition_value_ref, resolve_feed_ref
+from veto.rules.nested_text import number_as_text, replace_matches, values_in
 from veto.utils.plain import PlainUrl
 
 # One-time log per pattern so a misconfigured rule emits a single
@@ -290,6 +291,11 @@ def _list_contains(value: list[Any], expected: Any) -> bool:
     return expected in value
 
 
+def _has_text(value: Any, expected: str) -> bool:
+    lower = expected.lower()
+    return any(lower in item.lower() for item, _ in values_in(value) if isinstance(item, str))
+
+
 def _list_spellings(value: Any) -> list[Any]:
     """List a value the ways a rule may write it. Only a URL without a path has two."""
     if isinstance(value, PlainUrl):
@@ -307,20 +313,27 @@ def evaluate_legacy_condition(
     operator: str,
     expected: Any,
     unreadable_number_matches: bool = False,
+    search_inside: bool = False,
 ) -> bool:
     """Evaluate a single legacy field/operator/value condition.
 
     ``unreadable_number_matches`` decides whether a limit counts as passed when the
     value to compare isn't a number, such as "12,000". Rules that stop a call set it,
     so that an amount Veto can't read doesn't get through.
+
+    With ``search_inside``, an operator that looks for text also looks inside lists
+    and dicts. Rules for results set it.
     """
     results = [
-        _compare(spelling, operator, expected, unreadable_number_matches) for spelling in _list_spellings(field_value)
+        _compare(spelling, operator, expected, unreadable_number_matches, search_inside)
+        for spelling in _list_spellings(field_value)
     ]
     return all(results) if operator in _NEGATIVE_OPERATORS else any(results)
 
 
-def _compare(field_value: Any, operator: str, expected: Any, unreadable_number_matches: bool) -> bool:
+def _compare(
+    field_value: Any, operator: str, expected: Any, unreadable_number_matches: bool, search_inside: bool
+) -> bool:
     if operator == "not_exists":
         return field_value is _MISSING
     if field_value is _MISSING:
@@ -336,15 +349,20 @@ def _compare(field_value: Any, operator: str, expected: Any, unreadable_number_m
     if operator == "contains":
         if isinstance(field_value, str) and isinstance(expected, str):
             return expected.lower() in field_value.lower()
-        if isinstance(field_value, list):
-            return _list_contains(field_value, expected)
-        return False
+        if isinstance(field_value, list) and _list_contains(field_value, expected):
+            return True
+        return search_inside and isinstance(expected, str) and _has_text(field_value, expected)
     if operator == "not_contains":
         if isinstance(field_value, str) and isinstance(expected, str):
             return expected.lower() not in field_value.lower()
         if isinstance(field_value, list):
             return not _list_contains(field_value, expected)
-        return False
+        return (
+            search_inside
+            and isinstance(expected, str)
+            and isinstance(field_value, Mapping)
+            and not _has_text(field_value, expected)
+        )
     if operator == "starts_with":
         return (
             isinstance(field_value, str)
@@ -358,7 +376,10 @@ def _compare(field_value: Any, operator: str, expected: Any, unreadable_number_m
             and field_value.lower().endswith(expected.lower())
         )
     if operator == "matches":
-        if not isinstance(field_value, str) or not isinstance(expected, str):
+        if search_inside:
+            field_value = number_as_text(field_value)
+        inside = search_inside and isinstance(field_value, (list, Mapping))
+        if not isinstance(expected, str) or not (inside or isinstance(field_value, str)):
             return False
         regex = create_safe_regex(expected, flags=re.IGNORECASE)
         if regex is None:
@@ -369,6 +390,8 @@ def _compare(field_value: Any, operator: str, expected: Any, unreadable_number_m
             # mutated at runtime.
             _report_unsafe_pattern(expected)
             return False
+        if inside:
+            return any(replace_matches(item, name, regex, "")[1] > 0 for item, name in values_in(field_value))
         return regex.search(field_value) is not None
     if operator in _COMPARISONS:
         number, limit = read_number(field_value), read_number(expected)
@@ -419,6 +442,7 @@ def evaluate_condition(
     feed_provider: Optional[FeedProvider] = None,
     unreadable_number_matches: bool = False,
     unreadable_feed_matches: bool = True,
+    search_inside: bool = False,
 ) -> bool:
     """Evaluate a condition supporting expression-based and legacy forms.
 
@@ -460,7 +484,7 @@ def evaluate_condition(
             )
 
         return bool(
-            evaluate_legacy_condition(field_value, operator, expected, unreadable_number_matches)
+            evaluate_legacy_condition(field_value, operator, expected, unreadable_number_matches, search_inside)
         )
 
     return False
@@ -475,6 +499,7 @@ def evaluate_condition_collections(
     feed_provider: Optional[FeedProvider] = None,
     unreadable_number_matches: bool = False,
     unreadable_feed_matches: bool = True,
+    search_inside: bool = False,
 ) -> bool:
     """
     Evaluate a rule-like condition collection.
@@ -494,6 +519,7 @@ def evaluate_condition_collections(
                 feed_provider=feed_provider,
                 unreadable_number_matches=unreadable_number_matches,
                 unreadable_feed_matches=unreadable_feed_matches,
+                search_inside=search_inside,
             )
             for condition in conditions
         )
@@ -509,6 +535,7 @@ def evaluate_condition_collections(
                     feed_provider=feed_provider,
                     unreadable_number_matches=unreadable_number_matches,
                     unreadable_feed_matches=unreadable_feed_matches,
+                    search_inside=search_inside,
                 )
                 for condition in group
             )

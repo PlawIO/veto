@@ -1,0 +1,119 @@
+# What a pack leaves of a tool's result. Both SDKs run every case.
+- pack: data-access
+  tool: fetch_customer
+  result: { name: Ann, email: ann@example.com, ssn: "123-45-6789" }
+  expected: { name: Ann, email: "[REDACTED_EMAIL]", ssn: "[REDACTED_SSN]" }
+- pack: data-access
+  tool: query_database
+  result:
+    [
+      { id: 5551234567, email: Ann@Example.COM, ssn: 123456789 },
+      { id: 2, email: null },
+    ]
+  expected:
+    [
+      { id: 5551234567, email: "[REDACTED_EMAIL]", ssn: "[REDACTED_SSN]" },
+      { id: 2, email: null },
+    ]
+- pack: data-access
+  tool: read_record
+  result: "Ann <ann@example.com>, SSN 123-45-6789"
+  expected: "Ann <[REDACTED_EMAIL]>, SSN [REDACTED_SSN]"
+- pack: data-access
+  tool: read_record
+  result: '{"email": "ann@example.com", "ssn": "123456789"}'
+  expected: '{"email": "[REDACTED_EMAIL]", "[REDACTED_SSN]"}'
+
+- pack: communication
+  tool: get_messages
+  result: "Call 415-555-0132, (415) 555-0132, +1 415 555 0132 or +14155550132."
+  expected: "Call [REDACTED_PHONE], [REDACTED_PHONE], [REDACTED_PHONE] or [REDACTED_PHONE]."
+- pack: communication
+  tool: read_email
+  result:
+    {
+      from: ann@example.com,
+      body: "Or 415.555.0132",
+      ts: "1766866000.123456",
+      date: "2026-12-27 10:15:00",
+    }
+  expected:
+    {
+      from: ann@example.com,
+      body: "Or [REDACTED_PHONE]",
+      ts: "1766866000.123456",
+      date: "2026-12-27 10:15:00",
+    }
+
+- pack: soc2-lite
+  tool: read_file
+  result: "APP_PORT=8080\nDB_PASSWORD=correct-horse-battery\nAWS_SECRET_ACCESS_KEY='correct/horse+battery'\nDEBUG=true"
+  expected: "APP_PORT=8080\nDB_[REDACTED_SECRET]\nAWS_[REDACTED_SECRET]'\nDEBUG=true"
+- pack: soc2-lite
+  tool: http_request
+  result: '{"access_token": "correct-horse-battery", "expires_in": 3600}'
+  expected: '{"access_[REDACTED_SECRET]", "expires_in": 3600}'
+- pack: soc2-lite
+  tool: http_request
+  result:
+    {
+      clientSecret: correct-horse-battery,
+      api-key: correct-horse-battery,
+      nextPageToken: correct-horse-battery,
+    }
+  expected:
+    {
+      clientSecret: "[REDACTED_SECRET]",
+      api-key: "[REDACTED_SECRET]",
+      nextPageToken: correct-horse-battery,
+    }
+- pack: soc2-lite
+  tool: http_request
+  result: "Authorization: Bearer correct-horse-battery"
+  expected: "[REDACTED_SECRET]"
+- pack: soc2-lite
+  tool: read_file
+  result: "before\n-----BEGIN RSA PRIVATE KEY-----\nY29ycmVjdA==\n-----END RSA PRIVATE KEY-----\nafter"
+  expected: "before\n[REDACTED_PRIVATE_KEY]\nafter"
+- pack: soc2-lite
+  tool: read_file
+  result: { files: ["-----BEGIN PRIVATE KEY-----\nY29ycmVjdA=="] }
+  expected: { files: ["[REDACTED_PRIVATE_KEY]"] }
+
+- pack: hipaa-lite
+  tool: read_record
+  result: "Patient ID: 12345678, MRN 00123456, SSN 123-45-6789, DOB: 1980-02-03"
+  expected: "[REDACTED_PATIENT_ID], [REDACTED_PATIENT_ID], SSN [REDACTED_SSN], [REDACTED_DOB]"
+- pack: hipaa-lite
+  tool: read_record
+  result:
+    {
+      name: Ann,
+      patient_id: P-123456,
+      mrn: 123456,
+      ssn: "123456789",
+      birthDate: "1980-02-03T00:00:00.000Z",
+      seen: "2026-12-27",
+    }
+  expected:
+    {
+      name: Ann,
+      patient_id: "[REDACTED_PATIENT_ID]",
+      mrn: "[REDACTED_PATIENT_ID]",
+      ssn: "[REDACTED_SSN]",
+      birthDate: "[REDACTED_DOB]",
+      seen: "2026-12-27",
+    }
+- pack: hipaa-lite
+  tool: read_record
+  result: '{"mrn": "00123456", "date_of_birth": "02/03/1980"}'
+  expected: '{"[REDACTED_PATIENT_ID]", "[REDACTED_DOB]"}'
+- pack: hipaa-lite
+  tool: read_record
+  result: "Date of birth: February 3, 1980. DOB 3 Feb 1980. The patient ID is missing."
+  expected: "[REDACTED_DOB]. [REDACTED_DOB]. The patient ID is missing."
+
+- pack: eu-ai-act-starter
+  tool: write_report
+  result: { text: "This system is EU AI Act compliant." }
+  expected: { text: "This system is [REVIEW_REQUIRED]." }

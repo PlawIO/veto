@@ -3,7 +3,6 @@ from __future__ import annotations
 from dataclasses import dataclass
 from collections.abc import Callable, Mapping
 from typing import Any, Literal, Optional
-import copy
 import re
 
 from veto.utils.logger import Logger
@@ -11,6 +10,7 @@ from veto.rules.condition_evaluator import (
     create_safe_regex,
     evaluate_condition_collections,
 )
+from veto.rules.nested_text import hide, read_result
 
 DEFAULT_REDACT_WITH = "[REDACTED]"
 
@@ -45,7 +45,16 @@ class OutputValidator:
                 redactions=0,
             )
 
-        context = self._build_evaluation_context(tool_name, output)
+        try:
+            context = self._build_evaluation_context(tool_name, output)
+        except Exception as error:
+            reason = f"The result can't be checked: {error}"
+            self._logger.warn(
+                "Tool output held back because it can't be checked",
+                {"tool": tool_name, "reason": reason},
+            )
+            return OutputValidationResult(decision="block", output=None, reason=reason, matched_rule_ids=[])
+
         matched_rules = [
             rule
             for rule in rules
@@ -110,7 +119,10 @@ class OutputValidator:
                 continue
 
             if action == "redact":
-                result = self._apply_redaction(rule=rule, output=transformed_output)
+                result = self._apply_redaction(tool_name=tool_name, rule=rule, output=transformed_output)
+                if result.decision == "block":
+                    result.matched_rule_ids = matched_rule_ids
+                    return result
                 transformed_output = result.output
                 redactions += result.redactions
 
@@ -157,11 +169,20 @@ class OutputValidator:
                 parsed_groups.append(parsed_group)
             condition_groups = parsed_groups
 
+        return self._matches(conditions, condition_groups, context)
+
+    def _matches(
+        self,
+        conditions: Optional[list[Mapping[str, Any]]],
+        condition_groups: Optional[list[list[Mapping[str, Any]]]],
+        context: Mapping[str, Any],
+    ) -> bool:
         return evaluate_condition_collections(
             conditions=conditions,
             condition_groups=condition_groups,
             context=context,
             unreadable_number_matches=True,
+            search_inside=True,
         )
 
     def _build_evaluation_context(
@@ -169,21 +190,17 @@ class OutputValidator:
         tool_name: str,
         output: Any,
     ) -> dict[str, Any]:
+        plain = read_result(output)
         base: dict[str, Any] = {
-            "output": output,
+            "output": plain,
             "tool_name": tool_name,
             "toolName": tool_name,
         }
-
-        if isinstance(output, dict):
-            context = dict(output)
-            context.update(base)
-            return context
-
-        return base
+        return {**plain, **base} if isinstance(plain, dict) else base
 
     def _apply_redaction(
         self,
+        tool_name: str,
         rule: Mapping[str, Any],
         output: Any,
     ) -> OutputValidationResult:
@@ -194,30 +211,10 @@ class OutputValidator:
             else DEFAULT_REDACT_WITH
         )
 
-        candidate_conditions = self._collect_redaction_conditions(rule)
-        if not candidate_conditions:
-            return OutputValidationResult(
-                decision="allow",
-                output=output,
-                matched_rule_ids=[],
-                redactions=0,
-            )
+        current = output
+        redactions = 0
 
-        mutable_output = output
-        has_cloned = False
-        total_redactions = 0
-
-        def ensure_clone() -> Any:
-            nonlocal mutable_output, has_cloned
-            if not has_cloned:
-                try:
-                    mutable_output = copy.deepcopy(output)
-                except Exception:
-                    mutable_output = output
-                has_cloned = True
-            return mutable_output
-
-        for condition in candidate_conditions:
+        for condition in self._collect_redaction_conditions(rule):
             field_raw = condition.get("field")
             pattern_raw = condition.get("value")
             if not isinstance(field_raw, str) or not isinstance(pattern_raw, str):
@@ -227,7 +224,7 @@ class OutputValidator:
             if path is None:
                 continue
 
-            regex = create_safe_regex(pattern_raw)
+            regex = create_safe_regex(pattern_raw, flags=re.IGNORECASE)
             if regex is None:
                 self._logger.warn(
                     "Skipping unsafe output redaction regex pattern",
@@ -238,29 +235,24 @@ class OutputValidator:
                 )
                 continue
 
-            cloned_output = ensure_clone()
-            redaction_result = self._redact_at_path(
-                output=cloned_output,
-                path=path,
-                regex=regex,
-                replacement=redact_with,
-            )
-            mutable_output = redaction_result.output
-            total_redactions += redaction_result.redactions
-
-        if not has_cloned:
-            return OutputValidationResult(
-                decision="allow",
-                output=output,
-                matched_rule_ids=[],
-                redactions=0,
-            )
+            hidden, count = hide(current, path, regex, redact_with)
+            if count > 0:
+                current = hidden
+                redactions += count
+            elif self._matches([condition], None, self._build_evaluation_context(tool_name, current)):
+                # A Pydantic model can compute text that isn't in any of its fields.
+                reason = f"Veto couldn't hide what this rule found in the result: {rule.get('name', 'Unnamed rule')}"
+                self._logger.warn(
+                    "Tool output held back because it couldn't be redacted",
+                    {"tool": tool_name, "rule_id": rule.get("id"), "reason": reason},
+                )
+                return OutputValidationResult(decision="block", output=None, reason=reason)
 
         return OutputValidationResult(
             decision="allow",
-            output=mutable_output,
+            output=current,
             matched_rule_ids=[],
-            redactions=total_redactions,
+            redactions=redactions,
         )
 
     def _collect_redaction_conditions(
@@ -292,99 +284,9 @@ class OutputValidator:
 
         return result
 
-    def _to_output_path(self, field: str) -> Optional[str]:
+    def _to_output_path(self, field: str) -> Optional[list[str]]:
         if field == "output":
-            return ""
-        if field.startswith("output."):
-            return field[len("output.") :]
+            return []
         if field in {"tool_name", "toolName"}:
             return None
-        return field
-
-    def _redact_at_path(
-        self,
-        output: Any,
-        path: str,
-        regex: re.Pattern[str],
-        replacement: str,
-    ) -> OutputValidationResult:
-        if path == "":
-            if not isinstance(output, str):
-                return OutputValidationResult(
-                    decision="allow",
-                    output=output,
-                    matched_rule_ids=[],
-                    redactions=0,
-                )
-
-            redactions = 0
-
-            def _replace(_: re.Match[str]) -> str:
-                nonlocal redactions
-                redactions += 1
-                return replacement
-
-            redacted = regex.sub(_replace, output)
-            return OutputValidationResult(
-                decision="allow",
-                output=redacted,
-                matched_rule_ids=[],
-                redactions=redactions,
-            )
-
-        parent_key = self._resolve_mutable_parent(output, path)
-        if parent_key is None:
-            return OutputValidationResult(
-                decision="allow",
-                output=output,
-                matched_rule_ids=[],
-                redactions=0,
-            )
-
-        parent, key = parent_key
-        current = parent.get(key)
-        if not isinstance(current, str):
-            return OutputValidationResult(
-                decision="allow",
-                output=output,
-                matched_rule_ids=[],
-                redactions=0,
-            )
-
-        redactions = 0
-
-        def _replace_nested(_: re.Match[str]) -> str:
-            nonlocal redactions
-            redactions += 1
-            return replacement
-
-        parent[key] = regex.sub(_replace_nested, current)
-        return OutputValidationResult(
-            decision="allow",
-            output=output,
-            matched_rule_ids=[],
-            redactions=redactions,
-        )
-
-    def _resolve_mutable_parent(
-        self,
-        root: Any,
-        path: str,
-    ) -> Optional[tuple[dict[str, Any], str]]:
-        if not isinstance(root, dict):
-            return None
-
-        parts = path.split(".")
-        if not parts:
-            return None
-
-        current: Any = root
-        for segment in parts[:-1]:
-            if not isinstance(current, dict):
-                return None
-            current = current.get(segment)
-
-        if not isinstance(current, dict):
-            return None
-
-        return current, parts[-1]
+        return field.removeprefix("output.").split(".")
