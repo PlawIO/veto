@@ -1,11 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import { parse } from 'yaml';
+import { createReplSessionContext } from '../../src/cli/repl-context.js';
+import { handleStudioEvent } from '../../src/cli/studio/actions.js';
 import {
+  createInitialStudioState,
   discoverWorkspaceCandidates,
   loadStudioPreferences,
   persistStudioPreferences,
   resolvePreferredWorkspaceIndex,
+  type StudioState,
 } from '../../src/cli/studio/state.js';
 
 const TEST_DIR = `/tmp/veto-studio-test-${Date.now()}`;
@@ -75,6 +80,50 @@ describe('veto studio', () => {
     );
 
     expect(candidates[index]?.path).toBe(resolve(TEST_DIR, 'node-app'));
+  });
+
+  describe('policy wizard', () => {
+    let state: StudioState;
+    const rulesDir = join(TEST_DIR, 'veto', 'rules');
+
+    beforeEach(async () => {
+      writeFixture('src/agent.ts', "const transfer = tool({ name: 'transfer_funds', execute: async ({ amount }) => amount });\n");
+      state = createInitialStudioState({ cwd: TEST_DIR, version: 'test', rendererPreference: 'ansi', demoTemplate: true });
+      state.context = await createReplSessionContext(TEST_DIR);
+    });
+
+    async function fillIn(threshold: string, prompt = ''): Promise<void> {
+      state.view = 'wizard';
+      state.wizard = { ...state.wizard, stage: 'threshold', thresholdInput: '', promptInput: '' };
+      for (const value of threshold) await handleStudioEvent(state, { type: 'character', value });
+      await handleStudioEvent(state, { type: 'enter' });
+      for (const value of prompt) await handleStudioEvent(state, { type: 'character', value });
+      await handleStudioEvent(state, { type: 'enter' });
+    }
+
+    it('saves each policy for the chosen tool and amount, and keeps the earlier ones', async () => {
+      for (const threshold of ['25k', '900']) {
+        await fillIn(threshold);
+        expect(state.view).toBe('review');
+        await handleStudioEvent(state, { type: 'enter' });
+      }
+
+      const saved = readdirSync(rulesDir).map((name) => parse(readFileSync(join(rulesDir, name), 'utf-8')).rules);
+      expect(saved).toHaveLength(2);
+      expect(saved).toEqual(expect.arrayContaining([25000, 900].map((value) => [expect.objectContaining({
+        action: 'block',
+        tools: ['transfer_funds'],
+        conditions: [{ field: 'arguments.amount', operator: 'greater_than', value }],
+      })])));
+    });
+
+    it('says what it does not understand and offers nothing to save', async () => {
+      await fillIn('', 'block transfers on weekends');
+
+      expect(state.view).toBe('setup');
+      expect(state.setup.message).toContain('Veto doesn\'t understand "weekends".');
+      expect(state.wizard.generatedYaml).toBeUndefined();
+    });
   });
 
   it('falls back to ANSI renderer with a runtime-specific message outside Bun', async () => {

@@ -7,11 +7,12 @@
  * @module cli/agent
  */
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
 import { parse as parseYaml, stringify } from 'yaml';
 import { init, type InitResult } from './init.js';
 import { scan, type ScanResult } from './scan.js';
+import { readRulesLocation, savePolicyBesideOthers } from './policy-paths.js';
 import { generatePolicyFromPrompt } from './repl-generate.js';
 import { analyzeToolImpact, type ToolImpact } from './repl.js';
 import { createReplSessionContext } from './repl-context.js';
@@ -46,6 +47,7 @@ export interface PolicyAddResult {
   file: string;
   rules: string[];
   impacts: ToolImpact[];
+  notes?: string;
 }
 
 /**
@@ -121,7 +123,7 @@ export async function agentInit(options: AgentOptions = {}): Promise<AgentResult
 export async function agentPolicyList(options: AgentOptions = {}): Promise<AgentResult<PolicyListItem[]>> {
   try {
     const cwd = resolve(options.directory ?? process.cwd());
-    const rulesDir = join(cwd, 'veto', 'rules');
+    const { rulesDir } = readRulesLocation(join(cwd, 'veto'));
 
     if (!existsSync(rulesDir)) {
       const result: PolicyListItem[] = [];
@@ -161,7 +163,7 @@ export async function agentPolicyList(options: AgentOptions = {}): Promise<Agent
               action: rule.action,
               tools: rule.tools ?? [],
               enabled: rule.enabled ?? true,
-              file: `veto/rules/${file}`,
+              file: relative(cwd, filePath),
             });
           }
         }
@@ -213,18 +215,13 @@ export async function agentPolicyAdd(prompt: string, options: AgentOptions = {})
     // Determine save path
     const ruleId = rules[0]?.id ?? 'policy';
     const safeId = ruleId.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
-    const savePath = join(cwd, 'veto', 'rules', `${safeId}.yaml`);
-
-    // Ensure directory exists
-    mkdirSync(join(cwd, 'veto', 'rules'), { recursive: true });
-
-    // Write the policy
-    writeFileSync(savePath, generated.yaml, 'utf-8');
+    const saved = savePolicyBesideOthers(join(context.rulesDir, `${safeId}.yaml`), generated.yaml);
 
     const result: PolicyAddResult = {
-      file: savePath,
+      file: saved.path,
       rules: rules.map((r) => r.id),
       impacts,
+      notes: [generated.notes, saved.note].filter(Boolean).join('\n') || undefined,
     };
 
     if (!options.format || options.format === 'json') {

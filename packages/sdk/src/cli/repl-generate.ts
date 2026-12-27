@@ -3,7 +3,10 @@ import { join, resolve } from 'node:path';
 import { parse as parseYaml, stringify } from 'yaml';
 import type { Rule } from '../rules/types.js';
 import type { DiscoveredTool } from './scan.js';
+import { readSentence } from './sentence-rules.js';
+import { findAmount, UnclearSentenceError } from './sentence-words.js';
 import { POLICY_IR_V1_SCHEMA } from '../rules/policy-ir-schema.js';
+import { findPolicyProblems } from '../rules/rule-problems.js';
 import { validatePolicyIR } from '../rules/schema-validator.js';
 
 interface ReplConfigFile {
@@ -500,31 +503,6 @@ function pickRuleIdFromInput(input: string, existingRules: readonly Rule[]): str
   return undefined;
 }
 
-function toSlug(value: string): string {
-  const lower = value.toLowerCase();
-  let slug = '';
-  let previousWasDash = false;
-
-  for (let i = 0; i < lower.length; i++) {
-    const code = lower.charCodeAt(i);
-    const isLetter = code >= 97 && code <= 122;
-    const isDigit = code >= 48 && code <= 57;
-
-    if (isLetter || isDigit) {
-      slug += lower[i];
-      previousWasDash = false;
-      continue;
-    }
-
-    if (slug.length > 0 && !previousWasDash) {
-      slug += '-';
-      previousWasDash = true;
-    }
-  }
-
-  return slug.endsWith('-') ? slug.slice(0, -1) : slug;
-}
-
 function includesAnyPhrase(value: string, phrases: readonly string[]): boolean {
   for (const phrase of phrases) {
     if (value.includes(phrase)) {
@@ -645,478 +623,7 @@ function extractEmailFromText(input: string): string | undefined {
   return flush();
 }
 
-function extractNumericAmount(prompt: string): number | null {
-  const normalized = prompt.toLowerCase();
-  const match = normalized.match(/(?:\$\s*)?(\d[\d,]*(?:\.\d+)?)(\s*[km])?/i);
-
-  if (!match) {
-    return null;
-  }
-
-  let value = Number(match[1].replace(/,/g, ''));
-  if (!Number.isFinite(value)) {
-    return null;
-  }
-
-  const suffix = match[2]?.trim().toLowerCase();
-  if (suffix === 'k') {
-    value *= 1_000;
-  } else if (suffix === 'm') {
-    value *= 1_000_000;
-  }
-
-  return value;
-}
-
-function isAsciiDigit(char: string | undefined): boolean {
-  return char !== undefined && char >= '0' && char <= '9';
-}
-
-function isWordChar(char: string | undefined): boolean {
-  return char !== undefined
-    && ((char >= 'a' && char <= 'z') || (char >= 'A' && char <= 'Z') || isAsciiDigit(char) || char === '_');
-}
-
-function skipWhitespace(input: string, index: number): number {
-  let cursor = index;
-
-  while (cursor < input.length) {
-    const char = input[cursor];
-    if (char !== ' ' && char !== '\t' && char !== '\n' && char !== '\r') {
-      break;
-    }
-    cursor += 1;
-  }
-
-  return cursor;
-}
-
-function parseNumberAt(
-  input: string,
-  startIndex: number
-): { value: number; nextIndex: number; hadCurrencySymbol: boolean; hadDecimal: boolean } | null {
-  let cursor = skipWhitespace(input, startIndex);
-  const hadCurrencySymbol = input[cursor] === '$';
-  if (hadCurrencySymbol) {
-    cursor += 1;
-    cursor = skipWhitespace(input, cursor);
-  }
-
-  const rawStart = cursor;
-  let sawDigit = false;
-  let sawDot = false;
-
-  while (cursor < input.length) {
-    const char = input[cursor];
-    if (isAsciiDigit(char)) {
-      sawDigit = true;
-      cursor += 1;
-      continue;
-    }
-    if (char === ',') {
-      cursor += 1;
-      continue;
-    }
-    if (char === '.' && !sawDot) {
-      sawDot = true;
-      cursor += 1;
-      continue;
-    }
-    break;
-  }
-
-  if (!sawDigit) {
-    return null;
-  }
-
-  let value = Number(input.slice(rawStart, cursor).replaceAll(',', ''));
-  if (!Number.isFinite(value)) {
-    return null;
-  }
-
-  let nextIndex = cursor;
-  const suffixIndex = skipWhitespace(input, cursor);
-  const suffix = input[suffixIndex]?.toLowerCase();
-  if (suffix === 'k') {
-    value *= 1_000;
-    nextIndex = suffixIndex + 1;
-  } else if (suffix === 'm') {
-    value *= 1_000_000;
-    nextIndex = suffixIndex + 1;
-  }
-
-  return {
-    value,
-    nextIndex,
-    hadCurrencySymbol,
-    hadDecimal: sawDot,
-  };
-}
-
-function findKeyword(
-  input: string,
-  keywords: readonly string[],
-  fromIndex = 0
-): { index: number; keyword: string } | null {
-  let bestMatch: { index: number; keyword: string } | null = null;
-
-  for (const keyword of keywords) {
-    let searchFrom = fromIndex;
-
-    while (searchFrom < input.length) {
-      const matchIndex = input.indexOf(keyword, searchFrom);
-      if (matchIndex === -1) {
-        break;
-      }
-
-      const before = matchIndex === 0 ? undefined : input[matchIndex - 1];
-      const afterIndex = matchIndex + keyword.length;
-      const after = afterIndex >= input.length ? undefined : input[afterIndex];
-      if (!isWordChar(before) && !isWordChar(after)) {
-        if (!bestMatch || matchIndex < bestMatch.index) {
-          bestMatch = { index: matchIndex, keyword };
-        }
-        break;
-      }
-
-      searchFrom = matchIndex + 1;
-    }
-  }
-
-  return bestMatch;
-}
-
-function hasKeywordAt(input: string, index: number, keyword: string): boolean {
-  const before = index === 0 ? undefined : input[index - 1];
-  const afterIndex = index + keyword.length;
-  const after = afterIndex >= input.length ? undefined : input[afterIndex];
-  return input.startsWith(keyword, index) && !isWordChar(before) && !isWordChar(after);
-}
-
-function detectAction(prompt: string): Rule['action'] {
-  const normalized = prompt.toLowerCase();
-
-  if (/(do\s+not|don't|never|cannot|can't|without)\s+approve|no\s+approval/.test(normalized)) {
-    return 'block';
-  }
-
-  if (/block|deny|forbid|prevent|disallow|stop/.test(normalized)) {
-    return 'block';
-  }
-
-  if (/require\s+approval|needs?\s+approval|ask\s+for\s+approval|manual\s+approval|human\s+approval/.test(normalized)) {
-    return 'require_approval';
-  }
-
-  if (/warn|alert/.test(normalized)) {
-    return 'warn';
-  }
-
-  if (/\blog\b/.test(normalized)) {
-    return 'log';
-  }
-
-  if (/\ballow\b|permit/.test(normalized)) {
-    return 'allow';
-  }
-
-  if (/\bapprove\b/.test(normalized)) {
-    return 'allow';
-  }
-
-  return 'require_approval';
-}
-
-function detectThreshold(prompt: string): { operator: 'greater_than' | 'less_than'; value: number } | null {
-  const normalized = prompt.toLowerCase();
-  const amount = extractNumericAmount(normalized);
-
-  if (amount === null) {
-    return null;
-  }
-
-  const operator: 'greater_than' | 'less_than' = /under|below|less than|max(?:imum)?/.test(normalized)
-    ? 'less_than'
-    : 'greater_than';
-
-  return {
-    operator,
-    value: amount,
-  };
-}
-
-function extractPercent(prompt: string): number | null {
-  const normalized = prompt.toLowerCase();
-
-  for (let index = 0; index < normalized.length; index += 1) {
-    if (!isAsciiDigit(normalized[index])) {
-      continue;
-    }
-
-    const parsed = parseNumberAt(normalized, index);
-    if (!parsed) {
-      continue;
-    }
-
-    const suffixIndex = skipWhitespace(normalized, parsed.nextIndex);
-    if (normalized[suffixIndex] === '%') {
-      return parsed.value;
-    }
-
-    index = parsed.nextIndex - 1;
-  }
-
-  return null;
-}
-
-function extractRemainingBudgetCap(prompt: string): number | null {
-  const normalized = prompt.toLowerCase();
-  if (!/remaining budget/.test(normalized) || !/position|trade|market/.test(normalized)) {
-    return null;
-  }
-
-  return extractPercent(normalized);
-}
-
-function extractVolumeFloor(prompt: string): number | null {
-  const normalized = prompt.toLowerCase();
-  const comparator = findKeyword(normalized, ['under', 'below', 'less than']);
-  if (!comparator) {
-    return null;
-  }
-
-  if (!findKeyword(normalized, ['volume'], comparator.index + comparator.keyword.length)) {
-    return null;
-  }
-
-  const parsed = parseNumberAt(normalized, comparator.index + comparator.keyword.length);
-  if (!parsed) {
-    return null;
-  }
-
-  const unitIndex = skipWhitespace(normalized, parsed.nextIndex);
-  return hasKeywordAt(normalized, unitIndex, 'volume') ? parsed.value : null;
-}
-
-function extractBuyPriceCap(prompt: string): number | null {
-  const normalized = prompt.toLowerCase();
-  const buyVerb = findKeyword(normalized, ['buying', 'buys', 'buy']);
-  if (!buyVerb) {
-    return null;
-  }
-
-  const comparator = findKeyword(normalized, ['above', 'over'], buyVerb.index + buyVerb.keyword.length);
-  if (!comparator) {
-    return null;
-  }
-
-  const parsed = parseNumberAt(normalized, comparator.index + comparator.keyword.length);
-  if (!parsed) {
-    return null;
-  }
-
-  const unitIndex = skipWhitespace(normalized, parsed.nextIndex);
-  if (hasKeywordAt(normalized, unitIndex, 'cents') || hasKeywordAt(normalized, unitIndex, 'cent')) {
-    const normalizedCents = parsed.value / 100;
-    return normalizedCents <= 1 ? normalizedCents : null;
-  }
-
-  if (!parsed.hadCurrencySymbol && !parsed.hadDecimal && parsed.value > 1 && parsed.value <= 100) {
-    return parsed.value / 100;
-  }
-
-  // Bare decimal caps are treated as Polymarket-style probabilities, so values above 1 are ignored.
-  return parsed.value <= 1 ? parsed.value : null;
-}
-
-function hasUnsupportedBuyPriceCap(prompt: string): boolean {
-  const normalized = prompt.toLowerCase();
-  const buyVerb = findKeyword(normalized, ['buying', 'buys', 'buy']);
-  if (!buyVerb) {
-    return false;
-  }
-
-  const comparator = findKeyword(normalized, ['above', 'over'], buyVerb.index + buyVerb.keyword.length);
-  if (!comparator) {
-    return false;
-  }
-
-  return parseNumberAt(normalized, comparator.index + comparator.keyword.length) !== null
-    && extractBuyPriceCap(prompt) === null;
-}
-
-function parseOrdinalValue(rawValue: string): number | null {
-  const normalized = rawValue.toLowerCase();
-  const numeric = Number(normalized.replace(/(?:st|nd|rd|th)$/i, ''));
-  if (Number.isFinite(numeric)) {
-    return numeric;
-  }
-
-  const ordinals: Record<string, number> = {
-    first: 1,
-    second: 2,
-    third: 3,
-    fourth: 4,
-    fifth: 5,
-    sixth: 6,
-    seventh: 7,
-    eighth: 8,
-    ninth: 9,
-    tenth: 10,
-  };
-
-  return ordinals[normalized] ?? null;
-}
-
-function extractApprovalPositionThreshold(prompt: string): number | null {
-  const normalized = prompt.toLowerCase();
-  if (!/require approval/.test(normalized) || !/position/.test(normalized)) {
-    return null;
-  }
-
-  const match = normalized.match(/(?:opening|open)\s+(?:a\s+)?([a-z]+|\d+(?:st|nd|rd|th)?)\s+position/);
-  if (!match) {
-    return null;
-  }
-
-  const ordinal = parseOrdinalValue(match[1]);
-  if (ordinal === null) {
-    return null;
-  }
-
-  return Math.max(0, ordinal - 1);
-}
-
-function selectTemplateTools(prompt: string, tools: readonly DiscoveredTool[]): string[] {
-  const directMatches = findMatchingToolNames(prompt, tools);
-  if (directMatches.length > 0) {
-    return directMatches;
-  }
-
-  const normalized = prompt.toLowerCase();
-  if (/(budget|market|position|buy|price|volume|trade)/.test(normalized)) {
-    const tradingTools = tools
-      .filter((tool) => /order|trade|position/.test(tool.name.toLowerCase()))
-      .map((tool) => tool.name);
-    if (tradingTools.length > 0) {
-      return tradingTools;
-    }
-  }
-
-  const fallbackTool = tools[0]?.name;
-  return fallbackTool ? [fallbackTool] : ['tool_call'];
-}
-
-function nextGeneratedRuleId(baseId: string, existingIds: Set<string>): string {
-  let candidate = toSlug(baseId);
-  let attempt = 1;
-
-  while (existingIds.has(candidate)) {
-    candidate = `${toSlug(baseId)}-${attempt}`;
-    attempt += 1;
-  }
-
-  existingIds.add(candidate);
-  return candidate;
-}
-
-function buildTradingTemplateRules(
-  prompt: string,
-  selectedTools: readonly string[],
-  existingIds: Set<string>
-): Rule[] {
-  const rules: Rule[] = [];
-  const budgetCap = extractRemainingBudgetCap(prompt);
-  const volumeFloor = extractVolumeFloor(prompt);
-  const buyPriceCap = extractBuyPriceCap(prompt);
-  const approvalThreshold = extractApprovalPositionThreshold(prompt);
-
-  if (budgetCap !== null) {
-    rules.push({
-      id: nextGeneratedRuleId('block-position-size-percent-of-budget', existingIds),
-      name: 'Block oversized position by budget',
-      description: `Generated from prompt: ${prompt}`,
-      enabled: true,
-      severity: 'high',
-      action: 'block',
-      tools: [...selectedTools],
-      conditions: [
-        {
-          field: 'arguments.amount_usd',
-          operator: 'percent_of',
-          value: budgetCap,
-          reference: 'budget.remaining',
-        },
-      ],
-    });
-  }
-
-  if (volumeFloor !== null) {
-    rules.push({
-      id: nextGeneratedRuleId('block-low-volume-markets', existingIds),
-      name: 'Block low-volume markets',
-      description: `Generated from prompt: ${prompt}`,
-      enabled: true,
-      severity: 'high',
-      action: 'block',
-      tools: [...selectedTools],
-      conditions: [
-        {
-          field: 'market.volume',
-          operator: 'less_than',
-          value: volumeFloor,
-        },
-      ],
-    });
-  }
-
-  if (buyPriceCap !== null) {
-    rules.push({
-      id: nextGeneratedRuleId('block-high-price-buys', existingIds),
-      name: 'Block high-price buys',
-      description: `Generated from prompt: ${prompt}`,
-      enabled: true,
-      severity: 'high',
-      action: 'block',
-      tools: [...selectedTools],
-      conditions: [
-        {
-          field: 'arguments.side',
-          operator: 'equals',
-          value: 'buy',
-        },
-        {
-          field: 'arguments.price',
-          operator: 'greater_than',
-          value: buyPriceCap,
-        },
-      ],
-    });
-  }
-
-  if (approvalThreshold !== null) {
-    rules.push({
-      id: nextGeneratedRuleId('require-approval-for-position-count', existingIds),
-      name: 'Require approval for additional positions',
-      description: `Generated from prompt: ${prompt}`,
-      enabled: true,
-      severity: 'medium',
-      action: 'require_approval',
-      tools: [...selectedTools],
-      conditions: [
-        {
-          field: 'portfolio.open_count',
-          operator: 'greater_than',
-          value: approvalThreshold,
-        },
-      ],
-    });
-  }
-
-  return rules;
-}
-
-function findMatchingToolNames(prompt: string, tools: readonly DiscoveredTool[]): string[] {
+function findNamedTools(prompt: string, tools: readonly DiscoveredTool[]): string[] {
   const normalized = prompt.toLowerCase();
   const matches = new Set<string>();
 
@@ -1133,73 +640,12 @@ function findMatchingToolNames(prompt: string, tools: readonly DiscoveredTool[])
     }
   }
 
-  if (matches.size > 0) {
-    return [...matches];
-  }
-
-  if (/transfer|payment|wire|fund/.test(normalized)) {
-    const financialTool = tools.find((tool) => /transfer|payment|wire|fund/.test(tool.name));
-    if (financialTool) {
-      return [financialTool.name];
-    }
-  }
-
-  if (/email|message|notify/.test(normalized)) {
-    const commTool = tools.find((tool) => /email|message|notify/.test(tool.name));
-    if (commTool) {
-      return [commTool.name];
-    }
-  }
-
-  return [];
+  return [...matches];
 }
 
-function buildTemplateRules(prompt: string, tools: readonly DiscoveredTool[], existingRules: readonly Rule[]): Rule[] {
-  const existingIds = new Set(existingRules.map((rule) => rule.id));
-  const selectedTools = selectTemplateTools(prompt, tools);
-  const tradingRules = buildTradingTemplateRules(prompt, selectedTools, existingIds);
-
-  if (tradingRules.length > 0) {
-    return tradingRules;
-  }
-
-  if (hasUnsupportedBuyPriceCap(prompt)) {
-    return [];
-  }
-
-  const action = detectAction(prompt);
-  const threshold = detectThreshold(prompt);
-  const generatedRules: Rule[] = [];
-
-  for (const toolName of selectedTools) {
-    const ruleId = nextGeneratedRuleId(
-      `${toolName}-${action}${threshold ? `-${threshold.value}` : ''}`,
-      existingIds
-    );
-
-    const conditions = threshold
-      ? [
-          {
-            field: 'arguments.amount',
-            operator: threshold.operator,
-            value: threshold.value,
-          },
-        ]
-      : undefined;
-
-    generatedRules.push({
-      id: ruleId,
-      name: `${action.replace('_', ' ')} ${toolName}`,
-      description: `Generated from prompt: ${prompt}`,
-      enabled: true,
-      severity: action === 'block' ? 'high' : 'medium',
-      action,
-      tools: [toolName],
-      conditions,
-    });
-  }
-
-  return generatedRules;
+function guessToolName(prompt: string, tools: readonly DiscoveredTool[]): string | undefined {
+  const topics = [/transfer|payment|wire|fund/, /email|message|notify/].filter((topic) => topic.test(prompt.toLowerCase()));
+  return topics.map((topic) => tools.find(({ name }) => topic.test(name))?.name).find(Boolean);
 }
 
 function toPolicyYaml(rules: readonly Rule[], prompt: string): string {
@@ -1303,11 +749,11 @@ function inferSimulationCall(
   tools: readonly DiscoveredTool[],
   existingRules: readonly Rule[]
 ): { toolName?: string; args: Record<string, unknown> } {
-  const toolNames = findMatchingToolNames(input, tools);
+  const toolName = findNamedTools(input, tools)[0] ?? guessToolName(input, tools);
   const args: Record<string, unknown> = {};
   const normalizedInput = input.toLowerCase();
 
-  const amount = extractNumericAmount(input);
+  const amount = findAmount(input);
   if (amount !== null) {
     args.amount = amount;
   }
@@ -1333,11 +779,8 @@ function inferSimulationCall(
     args.environment = 'production';
   }
 
-  if (toolNames.length > 0) {
-    return {
-      toolName: toolNames[0],
-      args,
-    };
+  if (toolName) {
+    return { toolName, args };
   }
 
   for (const rule of existingRules) {
@@ -1511,6 +954,10 @@ export function validateGeneratedYaml(yaml: string): Record<string, unknown> {
   }
 
   validatePolicyIR(parsed);
+  const { problems, localProblems } = findPolicyProblems(parsed);
+  if (problems.length > 0 || localProblems.length > 0) {
+    throw new Error(`Veto can't use this policy: ${[...problems, ...localProblems].join('\n')}`);
+  }
   return parsed;
 }
 
@@ -1532,31 +979,40 @@ export function buildTemplateExplanation(rule: Rule): string {
   return `${action} calls to ${tools} when configured conditions match.`;
 }
 
+/** @throws {UnclearSentenceError} when the prompt isn't fully understood. */
+function generateFromSentence(
+  prompt: string,
+  tools: readonly DiscoveredTool[],
+  existingRules: readonly Rule[],
+  isToolGiven: boolean
+): GeneratePolicyResult {
+  const { rules, notes } = readSentence(prompt, tools, existingRules, isToolGiven);
+  const yaml = toPolicyYaml(rules, prompt);
+  validateGeneratedYaml(yaml);
+
+  return {
+    mode: 'template',
+    yaml,
+    notes: notes.join('\n'),
+    warnings: [
+      'No cloud, self-hosted, or kernel generation endpoint configured. Using local deterministic template fallback; review the generated YAML before enforcing it.',
+      'No prompt or policy data leaves this machine in template fallback. Configure VETO_API_KEY, llm.baseUrl, or kernel mode for LLM-assisted generation.',
+    ],
+  };
+}
+
+/** Reads a prompt without a model. When it isn't fully understood there are no rules, and a warning says why. */
 export function generateTemplatePolicy(
   prompt: string,
   tools: readonly DiscoveredTool[],
   existingRules: readonly Rule[]
 ): GeneratePolicyResult {
-  const rules = buildTemplateRules(prompt, tools, existingRules);
-  const yaml = toPolicyYaml(rules, prompt);
-  validateGeneratedYaml(yaml);
-
-  const warnings = [
-    'No cloud, self-hosted, or kernel generation endpoint configured. Using local deterministic template fallback; review the generated YAML before enforcing it.',
-    'No prompt or policy data leaves this machine in template fallback. Configure VETO_API_KEY, llm.baseUrl, or kernel mode for LLM-assisted generation.',
-  ];
-
-  if (hasUnsupportedBuyPriceCap(prompt)) {
-    warnings.push(
-      'Template fallback could not infer the buy price cap. Use cents (e.g. "85 cents") or a probability between 0 and 1.'
-    );
+  try {
+    return generateFromSentence(prompt, tools, existingRules, false);
+  } catch (error) {
+    if (!(error instanceof UnclearSentenceError)) throw error;
+    return { mode: 'template', yaml: toPolicyYaml([], prompt), warnings: [error.message] };
   }
-
-  return {
-    mode: 'template',
-    yaml,
-    warnings,
-  };
 }
 
 export async function interpretNaturalLanguageIntent(options: {
@@ -1653,24 +1109,25 @@ export async function generatePolicyFromPrompt(options: {
       ]
     : options.tools;
 
+  const fallBack = (...reasons: string[]): GeneratePolicyResult => {
+    try {
+      const generated = generateFromSentence(options.prompt, generationTools, options.existingRules, Boolean(requestedTool));
+      return { ...generated, warnings: [...reasons, ...generated.warnings] };
+    } catch (error) {
+      if (!(error instanceof UnclearSentenceError)) throw error;
+      throw new UnclearSentenceError([...reasons, `No rule was written. ${error.message}`].join('\n'));
+    }
+  };
+
   if (!endpoint) {
     if (!allowTemplateFallback) {
       throw new Error(
         'No generation endpoint configured. Configure VETO_API_KEY, kernel mode, or self-hosted llm.baseUrl, or allow local deterministic template fallback.'
       );
     }
-    const fallback = generateTemplatePolicy(options.prompt, generationTools, options.existingRules);
-    if (options.modeHint === 'llm') {
-      return {
-        ...fallback,
-        warnings: [
-          'Mode hint "llm" requested, but no generation endpoint is configured; using local deterministic template fallback.',
-          ...fallback.warnings,
-        ],
-      };
-    }
-
-    return fallback;
+    return options.modeHint === 'llm'
+      ? fallBack('Mode hint "llm" requested, but no generation endpoint is configured; using local deterministic template fallback.')
+      : fallBack();
   }
 
   if (endpoint.mode === 'kernel') {
@@ -1689,14 +1146,9 @@ export async function generatePolicyFromPrompt(options: {
         );
       }
 
-      const fallback = generateTemplatePolicy(options.prompt, generationTools, options.existingRules);
-      return {
-        ...fallback,
-        warnings: [
-          `Kernel generation failed, using template fallback: ${error instanceof Error ? error.message : String(error)}`,
-          ...fallback.warnings,
-        ],
-      };
+      return fallBack(
+        `Kernel generation failed, using template fallback: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 
@@ -1714,22 +1166,18 @@ export async function generatePolicyFromPrompt(options: {
   };
 
   if (endpoint.mode === 'cloud') {
-    const matchedTools = findMatchingToolNames(options.prompt, generationTools);
-    const selectedToolName = requestedTool ?? matchedTools[0] ?? generationTools[0]?.name;
-
-    if (!selectedToolName) {
-      if (!allowTemplateFallback) {
-        throw new Error('Cloud generation requires at least one discovered tool in the workspace.');
-      }
-
-      return generateTemplatePolicy(options.prompt, generationTools, options.existingRules);
+    const namedTools = requestedTool ? [requestedTool] : findNamedTools(options.prompt, generationTools);
+    if (namedTools.length !== 1) {
+      const reason = "Cloud generation writes rules for one tool at a time, and the prompt doesn't name exactly one.";
+      if (!allowTemplateFallback) throw new Error(reason);
+      return fallBack(`${reason} Using local deterministic template fallback.`);
     }
 
     try {
       const response = await postJson<GeneratePolicyResponse>(
         `${endpoint.baseUrl}/v1/policies/generate`,
         {
-          toolName: selectedToolName,
+          toolName: namedTools[0],
           prompt: options.prompt,
           modeHint: options.modeHint ?? 'auto',
         },
@@ -1754,14 +1202,9 @@ export async function generatePolicyFromPrompt(options: {
         );
       }
 
-      const fallback = generateTemplatePolicy(options.prompt, options.tools, options.existingRules);
-      return {
-        ...fallback,
-        warnings: [
-          `Generation endpoint failed, falling back to template mode: ${error instanceof Error ? error.message : String(error)}`,
-          ...fallback.warnings,
-        ],
-      };
+      return fallBack(
+        `Generation endpoint failed, falling back to template mode: ${error instanceof Error ? error.message : String(error)}`
+      );
     }
   }
 
@@ -1790,14 +1233,9 @@ export async function generatePolicyFromPrompt(options: {
       );
     }
 
-    const fallback = generateTemplatePolicy(options.prompt, options.tools, options.existingRules);
-    return {
-      ...fallback,
-      warnings: [
-        `Generation endpoint failed, falling back to template mode: ${error instanceof Error ? error.message : String(error)}`,
-        ...fallback.warnings,
-      ],
-    };
+    return fallBack(
+      `Generation endpoint failed, falling back to template mode: ${error instanceof Error ? error.message : String(error)}`
+    );
   }
 }
 

@@ -8,6 +8,7 @@ import {
   CustomError,
 } from '../custom/types.js';
 import { createSafeRegex } from '../rules/condition-evaluator.js';
+import { savePolicyBesideOthers } from './policy-paths.js';
 import { createReplSessionContext } from './repl-context.js';
 import { generatePolicyFromPrompt, validateGeneratedYaml } from './repl-generate.js';
 
@@ -457,26 +458,17 @@ function shouldUseLegacyProvider(options: CompileOptions): boolean {
   return options.provider !== undefined || detectProvider() !== null;
 }
 
-function resolveCompileOutputPath(options: CompileOptions): string {
+function saveCompiledPolicy(options: CompileOptions, yaml: string): { path: string; note?: string } {
   const outputPath = resolve(options.output);
-  const outputDir = dirname(outputPath);
-
-  if (!existsSync(outputDir)) {
-    mkdirSync(outputDir, { recursive: true });
+  const isFile = extname(outputPath) === '.yaml' || extname(outputPath) === '.yml';
+  if (!isFile && !options.file) {
+    return savePolicyBesideOthers(resolve(outputPath, 'compiled.yaml'), yaml);
   }
 
-  if (extname(outputPath) === '.yaml' || extname(outputPath) === '.yml') {
-    return outputPath;
-  }
-
-  if (!existsSync(outputPath)) {
-    mkdirSync(outputPath, { recursive: true });
-  }
-
-  const name = options.file
-    ? basename(options.file, extname(options.file))
-    : 'compiled';
-  return resolve(outputPath, `${name}.yaml`);
+  const path = isFile ? outputPath : resolve(outputPath, `${basename(options.file!, extname(options.file!))}.yaml`);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, yaml, 'utf-8');
+  return { path };
 }
 
 function countGeneratedRules(yaml: string): { inputRules: number; outputRules: number } {
@@ -510,11 +502,10 @@ async function compileWithSharedGeneration(
 
     validateGeneratedYaml(generated.yaml);
 
-    const finalPath = resolveCompileOutputPath(options);
-    writeFileSync(finalPath, generated.yaml, 'utf-8');
+    const saved = saveCompiledPolicy(options, generated.yaml);
 
     result.yaml = generated.yaml;
-    result.outputPath = finalPath;
+    result.outputPath = saved.path;
     result.success = true;
 
     const counts = countGeneratedRules(generated.yaml);
@@ -522,12 +513,13 @@ async function compileWithSharedGeneration(
       ? `  Generated ${counts.inputRules} input rule(s), ${counts.outputRules} output rule(s)`
       : `  Generated ${counts.inputRules} rule(s)`;
     log(generatedSummary, quiet);
-    log(`  Output: ${finalPath}`, quiet);
+    log(`  Output: ${saved.path}`, quiet);
+    if (saved.note) log(`  ${saved.note}`, quiet);
 
     if (generated.notes) {
       log('', quiet);
       log('  Notes from generator:', quiet);
-      log(`  ${generated.notes}`, quiet);
+      for (const note of generated.notes.split('\n')) log(`  ${note}`, quiet);
       result.messages.push(generated.notes);
     }
 
@@ -625,10 +617,8 @@ export async function compile(options: CompileOptions): Promise<CompileResult> {
 
   result.yaml = yaml;
 
-  const finalPath = resolveCompileOutputPath(options);
-
-  writeFileSync(finalPath, yaml, 'utf-8');
-  result.outputPath = finalPath;
+  const saved = saveCompiledPolicy(options, yaml);
+  result.outputPath = saved.path;
   result.success = true;
 
   const outputRuleCount = output.output_rules?.length ?? 0;
@@ -636,7 +626,8 @@ export async function compile(options: CompileOptions): Promise<CompileResult> {
     ? `  Generated ${output.rules.length} input rule(s), ${outputRuleCount} output rule(s)`
     : `  Generated ${output.rules.length} rule(s)`;
   log(generatedSummary, quiet);
-  log(`  Output: ${finalPath}`, quiet);
+  log(`  Output: ${saved.path}`, quiet);
+  if (saved.note) log(`  ${saved.note}`, quiet);
 
   if (output.notes) {
     log('', quiet);

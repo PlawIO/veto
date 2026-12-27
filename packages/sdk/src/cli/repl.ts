@@ -1042,9 +1042,10 @@ async function handleGenerationPrompt(
   const suggestedRuleId = parsedRules.length === 1 && parsedRules[0]?.id
     ? parsedRules[0].id
     : undefined;
-  const suggestedSavePath = suggestedRuleId
-    ? `./veto/rules/${toSlug(suggestedRuleId)}.yaml`
-    : DEFAULT_EXPORT_PATH;
+  const suggestedSavePath = join(
+    context.rulesDir,
+    suggestedRuleId ? `${toSlug(suggestedRuleId)}.yaml` : 'repl.generated.yaml'
+  );
 
   const impacts = analyzeToolImpact(parsedRules, context.discoveredTools);
 

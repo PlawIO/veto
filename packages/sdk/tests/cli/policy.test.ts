@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { parse as parseYaml } from 'yaml';
-import { runCloudOrgUseCommand, runGuardCheckCommand, runPolicyGenerateCommand } from '../../src/cli/headless.js';
+import {
+  resolvePolicySavePath,
+  runCloudOrgUseCommand,
+  runGuardCheckCommand,
+  runPolicyApplyCommand,
+  runPolicyGenerateCommand,
+} from '../../src/cli/headless.js';
 import { Veto } from '../../src/core/veto.js';
 
 const TEST_DIR = '/tmp/veto-policy-cli-test-' + Date.now();
@@ -174,6 +180,77 @@ rules:
       rules: Array<{ tools: string[] }>;
     };
     expect(parsed.rules[0]?.tools).toEqual(['approve_invoice']);
+  });
+
+  it('saves nothing when part of the prompt is not understood, and says which part', async () => {
+    const result = await runPolicyGenerateCommand({
+      projectDir: TEST_DIR,
+      tool: 'send_email',
+      prompt: 'only allow emails to @company.com',
+      target: 'local',
+      savePath: 'veto/rules/generated.yaml',
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.error?.message).toContain('No rule was written. Veto doesn\'t understand "@company.com".');
+    expect(existsSync(join(TEST_DIR, 'veto', 'rules', 'generated.yaml'))).toBe(false);
+  });
+
+  it('keeps an earlier rule when another one is generated for the same tool', async () => {
+    const generate = (prompt: string) => runPolicyGenerateCommand({
+      projectDir: TEST_DIR,
+      tool: 'transfer_funds',
+      prompt,
+      target: 'local',
+      savePath: resolvePolicySavePath(TEST_DIR, 'transfer_funds'),
+      keepOthers: true,
+    });
+
+    const block = await generate('block transfer_funds over $500');
+    const ask = await generate('require approval for transfer_funds over $200');
+    const again = await generate('block transfer_funds over $500');
+    expect(ask.data?.savedTo).not.toBe(block.data?.savedTo);
+    expect(ask.data?.warnings).toContain(
+      'transfer-funds.generated.yaml already holds another policy, so this one is in transfer-funds-2.generated.yaml. Both apply.'
+    );
+    expect(again.data?.savedTo).toBe(block.data?.savedTo);
+
+    const veto = await Veto.init({ configDir: join(TEST_DIR, 'veto') });
+    expect((await veto.guard('transfer_funds', { amount: 100 })).decision).toBe('allow');
+    expect((await veto.guard('transfer_funds', { amount: 300 })).decision).toBe('require_approval');
+    expect((await veto.guard('transfer_funds', { amount: 600 })).decision).toBe('deny');
+  });
+
+  it('saves and applies rules in the directory the config names', async () => {
+    writeFixture('veto/veto.config.yaml', 'version: "1.0"\nrules:\n  directory: "./policies"\n');
+    writeFixture('refunds.yaml', 'version: "1.0"\nname: refunds\nrules: []\n');
+
+    const applied = await runPolicyApplyCommand({ projectDir: TEST_DIR, filePath: 'refunds.yaml', target: 'local' });
+
+    expect(applied.data?.appliedFile).toBe(join(TEST_DIR, 'veto', 'policies', 'refunds.yaml'));
+    expect(dirname(resolvePolicySavePath(TEST_DIR, 'transfer_funds'))).toBe(join(TEST_DIR, 'veto', 'policies'));
+  });
+
+  it('refuses to apply a policy that Veto could not load', async () => {
+    writeFixture('broken.yaml', `version: "1.0"
+name: broken
+rules:
+  - id: bad-pattern
+    name: Bad pattern
+    enabled: true
+    severity: high
+    action: block
+    tools: [transfer_funds]
+    conditions:
+      - field: arguments.to
+        operator: matches
+        value: "("
+`);
+
+    const applied = await runPolicyApplyCommand({ projectDir: TEST_DIR, filePath: 'broken.yaml', target: 'local' });
+
+    expect(applied.error?.message).toContain('rule "bad-pattern"');
+    expect(existsSync(join(TEST_DIR, 'veto', 'rules', 'broken.yaml'))).toBe(false);
   });
 
   it('fails local guard checks when configured rules cannot be loaded', async () => {

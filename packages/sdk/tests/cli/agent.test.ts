@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agentConfig } from '../../src/cli/agent.js';
+import { agentConfig, agentPolicyAdd } from '../../src/cli/agent.js';
 
 const TEST_DIR = `/tmp/veto-agent-cli-test-${Date.now()}`;
 
@@ -18,6 +18,19 @@ describe('agent cli commands', () => {
     if (existsSync(TEST_DIR)) {
       rmSync(TEST_DIR, { recursive: true, force: true });
     }
+  });
+
+  it('adds a policy where the config keeps its rules, and nothing when the prompt is unclear', async () => {
+    writeFileSync(join(TEST_DIR, 'veto', 'veto.config.yaml'), 'version: "1.0"\nrules:\n  directory: ./policies\n');
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+
+    const added = await agentPolicyAdd('block transfer_funds over $500', { directory: TEST_DIR });
+    const unclear = await agentPolicyAdd('block transfer_funds on weekends', { directory: TEST_DIR });
+
+    expect(added.data?.file).toBe(join(TEST_DIR, 'veto', 'policies', 'transfer-funds-block-500.yaml'));
+    expect(existsSync(added.data!.file)).toBe(true);
+    expect(unclear.success).toBe(false);
+    expect(unclear.error).toContain('Veto doesn\'t understand "weekends".');
   });
 
   it('redacts secret-like configuration keys recursively', async () => {

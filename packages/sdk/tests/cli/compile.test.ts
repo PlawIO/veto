@@ -371,13 +371,39 @@ describe('compile', () => {
       expect(parsed.version).toBe('1.0');
       expect(parsed.rules[0]).toMatchObject({
         action: 'block',
-        tools: ['tool_call'],
+        tools: ['transfer_funds'],
       });
       expect(parsed.rules[0].conditions[0]).toMatchObject({
         field: 'arguments.amount',
         operator: 'greater_than',
         value: 1000,
       });
+    });
+
+    it('should write nothing when the policy is only partly understood', async () => {
+      process.chdir(TEST_DIR);
+
+      const result = await compile({
+        input: 'block transfer_funds over $1000 on weekends',
+        output: join(TEST_DIR, 'out.yaml'),
+        quiet: true,
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.messages.join('\n')).toContain('No rule was written. Veto doesn\'t understand "weekends".');
+      expect(existsSync(join(TEST_DIR, 'out.yaml'))).toBe(false);
+    });
+
+    it('should keep an earlier policy when compiling into the same directory again', async () => {
+      process.chdir(TEST_DIR);
+
+      const outDir = join(TEST_DIR, 'rules');
+      const first = await compile({ input: 'block transfer_funds over $1000', output: outDir, quiet: true });
+      const second = await compile({ input: 'block issue_refund over $500', output: outDir, quiet: true });
+
+      expect(first.outputPath).toBe(join(outDir, 'compiled.yaml'));
+      expect(second.outputPath).toBe(join(outDir, 'compiled-2.yaml'));
+      expect(readFileSync(first.outputPath!, 'utf-8')).toContain('transfer_funds');
     });
 
     it('should write fallback YAML to a directory with an auto-generated filename', async () => {

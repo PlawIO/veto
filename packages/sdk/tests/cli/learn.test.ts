@@ -1,4 +1,10 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Readable } from 'node:stream';
+import { runCli } from '../../src/cli/runner.js';
+import { Veto } from '../../src/core/veto.js';
 import {
   Observer,
   PolicyGenerator,
@@ -476,5 +482,71 @@ describe('end-to-end: observe and generate', () => {
     const tagsConstraint = tagPolicy.constraints.find((c) => c.argumentName === 'tags')!;
     expect(tagsConstraint.minItems).toBeDefined();
     expect(tagsConstraint.maxItems).toBeDefined();
+  });
+});
+
+describe('veto learn', () => {
+  const originalCwd = process.cwd();
+  let testDir: string;
+
+  beforeEach(() => {
+    testDir = mkdtempSync(join(tmpdir(), 'veto-learn-'));
+    mkdirSync(join(testDir, 'veto'));
+    writeFileSync(join(testDir, 'veto', 'veto.config.yaml'), 'version: "1.0"\nvalidation:\n  mode: local\nlogging:\n  level: silent\n');
+    process.chdir(testDir);
+  });
+
+  afterEach(() => {
+    process.chdir(originalCwd);
+    vi.restoreAllMocks();
+    rmSync(testDir, { recursive: true, force: true });
+  });
+
+  async function learn(calls: readonly Record<string, unknown>[]): Promise<void> {
+    const lines = calls.map((args) => `${JSON.stringify({ tool: 'issue_refund', args })}\n`);
+    vi.spyOn(process, 'stdin', 'get').mockReturnValue(Readable.from(lines) as unknown as typeof process.stdin);
+    await expect(runCli(['learn', '--runs', String(calls.length), '--quiet'])).resolves.toBe(0);
+  }
+
+  async function decide(calls: readonly Record<string, unknown>[]): Promise<string[]> {
+    const veto = await Veto.init({ configDir: join(testDir, 'veto') });
+    const results = await Promise.all(calls.map((args) => veto.guard('issue_refund', args)));
+    return results.map(({ decision }) => decision);
+  }
+
+  const usual = Array.from({ length: 24 }, (_, index) => ({
+    amount: 10 + index,
+    currency: index % 2 ? 'EUR' : 'USD',
+    note: index % 5 ? `Order ${100 + index}\nwas late` : null,
+    reference: index % 2 ? index : `ref-${index}`,
+    ...(index % 3 ? { reason: index % 2 ? 'late' : 'broken', tags: ['late', 'vip'], count: index } : {}),
+  }));
+
+  it('lets every call through that it learned from', async () => {
+    await learn(usual);
+    await expect(decide(usual)).resolves.toEqual(usual.map(() => 'allow'));
+  });
+
+  it('blocks calls that look different', async () => {
+    await learn(usual);
+    await expect(decide([
+      { ...usual[1], amount: 5000 },
+      { ...usual[1], amount: 'lots' },
+      { ...usual[1], amount: null },
+      { ...usual[1], currency: 'GBP' },
+      { ...usual[1], note: 'x'.repeat(5000) },
+      { ...usual[1], reason: 'because' },
+      { ...usual[1], tags: Array(50).fill('vip') },
+      { currency: 'EUR' },
+    ])).resolves.toEqual(Array(8).fill('deny'));
+  });
+
+  it('keeps an earlier file when it learns something else', async () => {
+    await learn(usual);
+    const earlier = readFileSync(join(testDir, 'veto', 'rules', 'learned.yaml'), 'utf-8');
+    await learn([{ amount: 1 }]);
+
+    expect(readFileSync(join(testDir, 'veto', 'rules', 'learned.yaml'), 'utf-8')).toBe(earlier);
+    expect(readFileSync(join(testDir, 'veto', 'rules', 'learned-2.yaml'), 'utf-8')).not.toBe(earlier);
   });
 });

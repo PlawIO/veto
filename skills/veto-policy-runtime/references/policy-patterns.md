@@ -6,7 +6,7 @@ Use deterministic policies by default when constraints are structurally expressi
 
 Prompt:
 
-`do not approve invoices above 50 dollars`
+`do not approve invoices above $50`
 
 Expected action:
 
@@ -18,7 +18,7 @@ Expected action:
 
 Prompt:
 
-`require approval for transfer_funds above 1000`
+`require approval for transfer_funds above $1000`
 
 Expected action:
 
@@ -28,18 +28,34 @@ Expected action:
 
 ## Domain Allowlist
 
-Prompt:
+Without a model, `policy generate` doesn't write this one. Write the YAML yourself:
 
-`only allow outbound_email to company.com and partner.org`
+```yaml
+version: "1.0"
+name: outbound-email
+rules:
+  - id: outbound-email-known-domains
+    name: Email only company.com and partner.org
+    enabled: true
+    severity: high
+    action: block
+    tools: [outbound_email]
+    condition_groups:
+      # Anything but one address at an allowed domain.
+      - - field: arguments.to
+          operator: matches
+          value: '^(?![^@\s,;<>]+@(company\.com|partner\.org)$)'
+      # A list of addresses, which the pattern above can't check.
+      - - field: arguments.to.0
+          operator: matches
+          value: "."
+```
 
-Expected deterministic strategy:
-
-- `block` on non-matching domains
-- Condition on `arguments.to` using allowlist logic
+Check the argument's name and shape first. A rule on `arguments.to` never matches a tool that calls it `recipient`.
 
 ## Time Window Restriction
 
-Prompt:
+Without a model, `policy generate` doesn't write this one either. With an endpoint, the prompt can be:
 
 `deny deployment actions outside business hours`
 

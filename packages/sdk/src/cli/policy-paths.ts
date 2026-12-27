@@ -1,5 +1,5 @@
-import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { parseConfig } from '../rules/rule-files.js';
 
@@ -57,4 +57,21 @@ export function readRulesLocation(vetoDir: string, requireExists = false): { rul
     rulesDir: resolvePolicyRulesDirectory({ vetoDir, configuredDirectory: rules?.directory, requireExists }),
     recursiveRules: typeof rules?.recursive === 'boolean' ? rules.recursive : true,
   };
+}
+
+/** Saves a policy under the first free name, such as refund-2.yaml, so that it never replaces a different one. */
+export function savePolicyBesideOthers(path: string, yaml: string): { path: string; note?: string } {
+  for (let copy = 1; ; copy += 1) {
+    const candidate = copy === 1 ? path : join(dirname(path), basename(path).replace('.', `-${copy}.`));
+    if (!existsSync(candidate)) {
+      mkdirSync(dirname(candidate), { recursive: true });
+      writeFileSync(candidate, yaml, 'utf-8');
+    } else if (readFileSync(candidate, 'utf-8') !== yaml) {
+      continue;
+    }
+    return copy === 1 ? { path } : {
+      path: candidate,
+      note: `${basename(path)} already holds another policy, so this one is in ${basename(candidate)}. Both apply.`,
+    };
+  }
 }
