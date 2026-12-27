@@ -14,7 +14,7 @@ import {
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
 import { compile, evaluate, EvaluationError } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
-import { HistoryTracker, type HistoryStats } from '../core/history.js';
+import { CallHistory, type HistoryStats } from '../core/call-history.js';
 import { BudgetTracker, describeBudgetProblem, type BudgetStatus } from '../core/budget.js';
 import { createBlockedOutput, OutputValidator, type OutputValidationResult } from '../core/output-validator.js';
 import { ToolCallDeniedError } from '../core/interceptor.js';
@@ -260,7 +260,7 @@ export class Veto {
   private readonly customContext?: Record<string, unknown>;
   private readonly feedProvider?: FeedProvider;
   private readonly validationEngine: ValidationEngine;
-  private readonly historyTracker: HistoryTracker;
+  private readonly historyTracker: CallHistory;
   private readonly budgetTracker: BudgetTracker | null;
   private readonly budgetProblem?: string;
   private readonly outputValidator: OutputValidator;
@@ -314,7 +314,7 @@ export class Veto {
     this.onApprovalRequired = options.onApprovalRequired;
     this.onDecisionMade = options.onDecisionMade;
 
-    this.historyTracker = new HistoryTracker({
+    this.historyTracker = new CallHistory({
       maxSize: 100,
       logger: this.logger,
     });
@@ -637,10 +637,11 @@ export class Veto {
         }
       }
 
-      const isCounted = context.previousArguments !== undefined
-        && this.matchedBefore(rule, this.buildEvaluationContext(toolName, context.previousArguments, context));
-      if (rule.rate_limits && rule.rate_limits.length > 0 && !isCounted) {
-        const rateLimitDenial = await evaluateRateLimits(
+      let reason = unread ?? describeMatch(rule, evaluationContext);
+      if (unread === undefined && rule.rate_limits && rule.rate_limits.length > 0) {
+        const isCounted = context.previousArguments !== undefined
+          && this.matchedBefore(rule, this.buildEvaluationContext(toolName, context.previousArguments, context));
+        const overLimit = isCounted ? null : await evaluateRateLimits(
           rule.rate_limits,
           {
             agentId: this.resolveAgentId(context),
@@ -649,13 +650,15 @@ export class Veto {
           },
           toolName,
           this.logger,
+          rule.id,
         );
-        if (rateLimitDenial !== null) {
-          return this.applyRule(toolName, rule, 'deny', rateLimitDenial, source);
+        // A rule that allows calls up to a limit stops the ones over it. Any other rule is only about the ones over it.
+        if (overLimit === null && rule.action !== 'allow') continue;
+        if (overLimit !== null && rule.action === 'allow') {
+          return this.applyRule(toolName, rule, 'deny', overLimit, source);
         }
+        reason = overLimit ?? reason;
       }
-
-      const reason = unread ?? describeMatch(rule, evaluationContext);
 
       if (rule.action === 'block') {
         return this.applyRule(toolName, rule, 'deny', reason, source);
