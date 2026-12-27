@@ -149,17 +149,27 @@ describe('rules from sentences', () => {
     expect(readSentence('block refunds over $500', shop, []).notes).toEqual(['Blocks issue_refund when "amount" is over 500.']);
     expect(readSentence('ask me about refunds over $0', shop, []).rules)
       .toMatchObject([{ conditions: [{ field: 'arguments.amount', operator: 'greater_than', value: 0 }] }]);
+    expect(readSentence('ask me when quantity is over 0', [{ name: 'place_order', parameters: ['quantity'] }], []).rules)
+      .toMatchObject([{ conditions: [{ field: 'arguments.quantity', operator: 'greater_than', value: 0 }] }]);
   });
 
   it('looks for a cut amount in sentences about trades too', () => {
     const order: KnownTool = { name: 'place_order', parameters: ['side', 'price', 'amount_usd'] };
-    for (const sentence of ['skip markets under 0k volume', "don't buy above 0"]) {
+    for (const sentence of ['skip markets under 0k volume', "don't buy above 0", 'block buys above 0 USD', 'block buys above 0 cents']) {
       expect(() => readSentence(sentence, [order], [])).toThrow('The amount is 0. If you typed one such as $50');
     }
-    expect(readSentence('skip markets under 500 volume', [order], []).notes)
-      .toContain('If you typed $ before 500, the start of the amount is missing. Put the sentence in single quotes.');
+    for (const [sentence, left] of [['skip markets under 500 volume', 500], ['block buys above 1 USD', 1], ['block buys above 0.85', 0.85]] as const) {
+      expect(readSentence(sentence, [order], []).notes)
+        .toContain(`If you typed $ before ${left}, the start of the amount is missing. Put the sentence in single quotes.`);
+    }
     expect(readSentence('skip markets under $500 volume, block buys above 85 cents', [order], []).notes.join())
       .not.toContain('If you typed $');
+  });
+
+  it('writes no rule for a price or a volume in the wrong unit', () => {
+    const order: KnownTool = { name: 'place_order', parameters: ['side', 'price', 'amount_usd'] };
+    expect(() => readSentence('block buys above 1%', [order], [])).toThrow('Use cents (e.g. "85 cents")');
+    expect(() => readSentence('skip markets under 50 cents volume', [order], [])).toThrow("Veto doesn't understand");
   });
 
   it('numbers a rule whose id is taken by a different one, and keeps the id of the same one', () => {

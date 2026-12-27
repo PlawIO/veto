@@ -28,8 +28,10 @@ export interface Check {
   says?: string;
   /** What the app has to pass in, because it isn't part of the call. */
   fromApp?: string;
-  /** What to check again, because the sentence may have changed on its way here. */
-  doubt?: string;
+  /** The amount as written, which a shell may have cut. */
+  amount?: Amount;
+  /** Set when a limit of zero makes sense, as for a quantity. */
+  canBeZero?: boolean;
   conditionsFor(tool: KnownTool, operator: ConditionOperator): RuleCondition[];
 }
 
@@ -49,18 +51,21 @@ function findAmountArgument(tool: KnownTool): string | undefined {
 }
 
 /**
- * In double quotes, a shell drops a dollar sign and the digit after it: "$1500" arrives as "500", and "$50" as "0".
+ * Says what to look at again when a shell may have cut the amount. In double quotes, it drops a dollar sign and the
+ * digit after it: "$1500" arrives as "500", and "$50" as "0".
  *
  * @throws {UnclearSentenceError} for a zero, unless it makes sense for what is counted.
  */
-function doubtAbout({ value, hasSign }: Amount, canBeZero = false): string | undefined {
-  if (hasSign) return undefined;
-  if (value === 0 && !canBeZero) {
+export function doubtAbout({ amount, canBeZero }: Check): string | undefined {
+  if (!amount || amount.hasSign) return undefined;
+  const { value, unit } = amount;
+  if (value === 0 && !(canBeZero && unit === 'none')) {
     throw new UnclearSentenceError(
       'The amount is 0. If you typed one such as $50, put the sentence in single quotes: '
       + 'in double quotes, your shell reads $5 as a variable. If you mean zero, write $0.'
     );
   }
+  if (unit === 'cents') return undefined;
   return `If you typed $ before ${value}, the start of the amount is missing. Put the sentence in single quotes.`;
 }
 
@@ -75,13 +80,13 @@ export function readLimit(words: readonly Word[], at: number, tools: readonly Kn
   const { value, unit } = amount;
   if (unit === 'percent' || unit === 'cents') return null;
 
-  const isMoney = !isNamed || unit === 'money' || AMOUNT_NAME.test(nameWords(words[at].written).join('_'));
   return {
     kind: 'limit',
     length: start - at + compared.length,
     comparison,
     id: String(value),
-    doubt: doubtAbout(amount, !isMoney),
+    amount,
+    canBeZero: isNamed && !AMOUNT_NAME.test(nameWords(words[at].written).join('_')),
     conditionsFor: (tool, operator) => {
       if (unit === 'none' && !isNamed) {
         throw new UnclearSentenceError(
@@ -148,7 +153,7 @@ export function readTrade(words: readonly Word[], at: number, tools: readonly Kn
   if (compared) {
     const { comparison, amount: { value, unit }, length } = compared;
     const budget = unit === 'percent' ? phraseLength(words, at + length, 'of my|our|the? remaining budget') : 0;
-    const volume = unit === 'percent' ? 0 : phraseLength(words, at + length, 'volume');
+    const volume = unit === 'percent' || unit === 'cents' ? 0 : phraseLength(words, at + length, 'volume');
     if (volume > 0) {
       return {
         kind: 'trade',
@@ -156,7 +161,7 @@ export function readTrade(words: readonly Word[], at: number, tools: readonly Kn
         comparison,
         id: `${value} volume`,
         fromApp: 'market.volume',
-        doubt: doubtAbout(compared.amount),
+        amount: compared.amount,
         conditionsFor: (_, operator) => [{ field: 'market.volume', operator, value }],
       };
     }
@@ -190,7 +195,7 @@ export function readTrade(words: readonly Word[], at: number, tools: readonly Kn
     const isCents = unit === 'cents'
       || (unit === 'none' && value > 1 && Number.isInteger(value) && tools.some((tool) => findArgument(tool, 'side')));
     const price = isCents ? value / 100 : value;
-    if (price > 1) {
+    if (price > 1 || unit === 'percent') {
       throw new UnclearSentenceError(
         'Template fallback could not infer the buy price cap. Use cents (e.g. "85 cents") or a probability between 0 and 1.'
       );
@@ -200,7 +205,7 @@ export function readTrade(words: readonly Word[], at: number, tools: readonly Kn
       length: buying + priced.length,
       comparison: priced.comparison,
       id: `buys ${price}`,
-      doubt: unit === 'none' && Number.isInteger(value) ? doubtAbout(priced.amount) : undefined,
+      amount: priced.amount,
       conditionsFor: (_, operator) => [IS_BUY, { field: 'arguments.price', operator, value: price }],
     };
   }

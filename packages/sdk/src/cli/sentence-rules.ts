@@ -10,7 +10,7 @@
 import type { ConditionOperator, Rule, RuleAction, RuleCondition } from '../rules/types.js';
 import { show } from '../utils/show.js';
 import {
-  isTradingTool, readCommand, readLimit, readTrade, runsCommands, type Check, type KnownTool,
+  doubtAbout, isTradingTool, readCommand, readLimit, readTrade, runsCommands, type Check, type KnownTool,
 } from './sentence-checks.js';
 import {
   asWritten, isSameWord, listed, nameWords, phraseLength, splitWords, UnclearSentenceError, type Comparison, type Word,
@@ -161,6 +161,8 @@ interface Part {
   isOnly: boolean;
   tools: KnownTool[];
   check?: Check;
+  /** What to look at again, because the sentence may have changed on its way here. */
+  doubt?: string;
 }
 
 function readPart(words: readonly Word[], tools: readonly KnownTool[], isToolGiven: boolean, earlier?: Part): Part {
@@ -186,6 +188,7 @@ function readPart(words: readonly Word[], tools: readonly KnownTool[], isToolGiv
     if (checked) {
       if (part.check) throw new UnclearSentenceError('It has more than one condition. Write a sentence for each.');
       part.check = checked;
+      part.doubt = doubtAbout(checked);
       return checked.length;
     }
 
@@ -334,7 +337,7 @@ function toRules(words: readonly Word[], part: Part, tools: readonly KnownTool[]
   });
 
   if (check?.fromApp) notes.add(`This only works if your app passes in ${check.fromApp}.`);
-  if (check?.doubt) notes.add(check.doubt);
+  if (part.doubt) notes.add(part.doubt);
   if (isForTheRest) notes.add('It is written as a block, because a call runs when no rule stops it.');
   if (check?.kind === 'command') notes.add('The same command written another way still runs.');
   return { rules, notes: [...notes] };
