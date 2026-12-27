@@ -13,6 +13,7 @@ from typing import Any, Optional
 from veto.utils.plain import to_plain
 
 _WORD = re.compile(r"[\w$]+")
+_DIGIT = re.compile(r"\d")
 
 
 class _Record(dict[str, Any]):
@@ -102,9 +103,9 @@ def values_in(
 ) -> Iterator[tuple[Any, Optional[str]]]:
     """Yield what a result from ``read_result`` holds, each with the name of its field.
 
-    A name of more than one word, such as an email address, is text of its own.
-    Other names only are with ``every_name``, or a rule for "password" would stop
-    each result that has a field ``password_changed``.
+    A name of more than one word or with a digit, such as an email address or a
+    key, is text of its own. Other names only are with ``every_name``, or a rule for
+    "password" would stop each result that has a field ``password_changed``.
     """
     seen = set() if seen is None else seen
     if not isinstance(value, (dict, list)):
@@ -118,8 +119,9 @@ def values_in(
         for item in value:
             yield from values_in(item, every_name, name, seen)
         return
+    fixed = getattr(value, "fixed", ())
     for field, item in value.items():
-        if not _WORD.fullmatch(field) or (every_name and field not in getattr(value, "fixed", ())):
+        if not _WORD.fullmatch(field) or (field not in fixed and (every_name or _DIGIT.search(field))):
             yield field, None
         yield from values_in(item, every_name, field, seen)
 

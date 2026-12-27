@@ -364,6 +364,49 @@ class Masked(BaseModel):
         return ["guest", "admin"][value]
 
 
+class LeftOut(BaseModel):
+    risk: int = Field(exclude=True)
+    level: str = Field(exclude=True)
+    tags: list[str] = Field(exclude=True)
+    limit: int = 100
+
+
+class Emptied(BaseModel):
+    risk: int
+    level: str
+    tags: list[str]
+    limit: int = 100
+
+    @field_serializer("risk", "level", "tags")
+    def empty(self, _: Any) -> None:
+        return None
+
+
+class Price:
+    def __init__(self, amount: int) -> None:
+        self.amount = amount
+
+    def __str__(self) -> str:
+        return f"{self.amount} EUR"
+
+
+class Invoice(BaseModel):
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+    total: Price
+
+    @field_serializer("total")
+    def show_amount(self, value: Price) -> int:
+        return value.amount
+
+
+class Reply(BaseModel):
+    user: str
+
+    @model_serializer
+    def wrap(self) -> dict[str, Any]:
+        return {"ok": True, "user": self.user}
+
+
 class Signature(BaseModel):
     user: str
 
@@ -383,7 +426,12 @@ class Note:
 
 class Closed:
     def __str__(self) -> str:
-        raise OSError("connection closed")
+        raise OSError("connection closed for ann@example.com")
+
+
+@dataclass(frozen=True)
+class Address:
+    line1: str
 
 
 Row = namedtuple("Row", ["id", "email"])
@@ -414,6 +462,13 @@ output_rules:
         encoding="utf-8",
     )
     return await Veto.init(VetoOptions(config_dir=str(folder)))
+
+
+def _decide(result: Any, field: str, operator: str, value: Any, **more: Any) -> str:
+    condition = {"field": field, "operator": operator, "value": value, **more}
+    rule = {"id": "a-rule", "name": "A rule for results", "action": "block", "output_conditions": [condition]}
+    validator = OutputValidator(OutputValidatorOptions(logger=MagicMock(), get_rules_for_tool=lambda _: [rule]))
+    return validator.validate("any_tool", result).decision
 
 
 class TestStructuredResults:
@@ -518,6 +573,14 @@ class TestStructuredResults:
         veto = await _with_rule(tmp_path, "block", operator, "password")
 
         assert veto.validate_output("any_tool", {"password_changed": "yesterday"}).decision == "allow"
+
+    @pytest.mark.parametrize(("operator", "value"), [("contains", "AKIA"), ("matches", r"\bAKIA[0-9A-Z]{16}\b")])
+    def test_a_name_with_a_digit_such_as_a_key_is_text(self, operator: str, value: str) -> None:
+        assert _decide({"users": {"AKIAIOSFODNN7EXAMPLE": "ann"}}, "output", operator, value) == "block"
+
+    def test_a_name_with_a_digit_that_a_class_gives_is_not_text(self) -> None:
+        assert _decide(Loose(name="Ann", line1="Main St"), "output", "contains", "line1") == "block"
+        assert _decide(Address(line1="Main St"), "output", "contains", "line1") == "allow"
 
     async def test_hides_what_a_redact_rule_finds_in_a_name_of_one_word(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", r"bluebird|\d{10}")
@@ -652,6 +715,43 @@ class TestStructuredResults:
         assert veto.validate_output("any_tool", Masked(email="none", level=1)).decision == "allow"
         assert veto.validate_output("any_tool", Masked(email="none", level=0)).decision == "block"
 
+    @pytest.mark.parametrize("model", [LeftOut, Emptied])
+    @pytest.mark.parametrize(
+        ("field", "operator", "value"),
+        [
+            ("output.risk", "equals", 95),
+            ("output.risk", "in", [95, 96]),
+            ("output.risk", "greater_than", 80),
+            ("output.level", "not_contains", "public"),
+            ("output.tags", "not_contains", "public"),
+            ("output.tags", "length_greater_than", 1),
+        ],
+    )
+    def test_compares_a_value_that_a_dump_leaves_out(self, model: Any, field: str, operator: str, value: Any) -> None:
+        assert _decide(model(risk=95, level="internal", tags=["internal", "draft"]), field, operator, value) == "block"
+        assert _decide(model(risk=10, level="public", tags=["public"]), field, operator, value) == "allow"
+
+    @pytest.mark.parametrize("model", [LeftOut, Emptied])
+    def test_compares_with_a_value_that_a_dump_leaves_out(self, model: Any) -> None:
+        rule = {"field": "output.limit", "operator": "percent_of", "value": 200, "reference": "output.risk"}
+
+        assert _decide(model(risk=10, level="", tags=[]), **rule) == "block"
+        assert _decide(model(risk=95, level="", tags=[]), **rule) == "allow"
+
+    @pytest.mark.parametrize(("operator", "value"), [("equals", 1), ("equals", "admin"), ("in", [1]), ("in", ["admin"])])
+    def test_finds_a_value_in_the_form_of_the_dump_or_as_printed(self, operator: str, value: Any) -> None:
+        assert _decide(Masked(email="none", level=1), "output.level", operator, value) == "block"
+        assert _decide(Masked(email="none", level=0), "output.level", operator, value) == "allow"
+
+    def test_compares_the_number_in_a_dump_when_the_printed_value_is_not_one(self) -> None:
+        assert _decide(Invoice(total=Price(5000)), "output.total", "greater_than", 1000) == "block"
+        assert _decide(Invoice(total=Price(12)), "output.total", "greater_than", 1000) == "allow"
+
+    @pytest.mark.parametrize(("operator", "value"), [("not_equals", True), ("not_in", [True]), ("not_exists", None)])
+    def test_does_not_miss_a_field_that_only_the_dump_has(self, operator: str, value: Any) -> None:
+        assert _decide(Reply(user="ann"), "output.ok", operator, value) == "allow"
+        assert _decide(Loose(name="Ann"), "output.ok", operator, value) == "block"
+
     async def test_reads_a_root_model_as_what_it_holds(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", r"mrn:\s*\d{8}")
         shared = Whole(12345678)
@@ -710,7 +810,7 @@ class TestStructuredResults:
 
         assert checked.decision == "block"
         assert checked.output is None
-        assert checked.reason == "The result can't be checked: connection closed"
+        assert checked.reason == "The result can't be checked, because reading it failed. Veto's log says why."
 
     @pytest.mark.parametrize("result", [Greeting(user="ann"), Signature(user="ann"), Team(user="ann", members=[])])
     async def test_holds_back_what_it_cannot_redact(self, tmp_path: Path, result: Any) -> None:

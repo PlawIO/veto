@@ -170,9 +170,12 @@ export class OutputValidator {
     try {
       transformedOutput = copyResult(output);
     } catch (error) {
-      const reason = `The result can't be checked: ${error instanceof Error ? error.message : String(error)}`;
-      this.logger.warn("Tool output held back because it can't be checked", { tool: toolName, reason });
-      return createBlockedOutput(reason);
+      // The agent sees the reason, and the error can quote the text that a rule hides.
+      this.logger.warn("Tool output held back because it can't be checked", {
+        tool: toolName,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return createBlockedOutput("The result can't be checked, because reading it failed. Veto's log says why.");
     }
 
     const context = buildOutputEvaluationContext(toolName, transformedOutput, validationContext);

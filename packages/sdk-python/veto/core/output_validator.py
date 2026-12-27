@@ -6,12 +6,10 @@ from typing import Any, Literal, Optional
 import re
 
 from veto.utils.logger import Logger
-from veto.rules.condition_evaluator import create_safe_regex, evaluate_condition
+from veto.rules.condition_evaluator import create_safe_regex, evaluate_condition, resolve_field_path
 from veto.rules.nested_text import hide, read_result, still_shows
 
 DEFAULT_REDACT_WITH = "[REDACTED]"
-
-_TEXT_OPERATORS = frozenset({"contains", "starts_with", "ends_with", "matches"})
 
 
 @dataclass
@@ -47,11 +45,12 @@ class OutputValidator:
         try:
             contexts = self._build_evaluation_contexts(tool_name, output)
         except Exception as error:
-            reason = f"The result can't be checked: {error}"
+            # The agent sees the reason, and the error can quote the text that a rule hides.
             self._logger.warn(
                 "Tool output held back because it can't be checked",
-                {"tool": tool_name, "reason": reason},
+                {"tool": tool_name, "error": str(error)},
             )
+            reason = "The result can't be checked, because reading it failed. Veto's log says why."
             return OutputValidationResult(decision="block", output=None, reason=reason, matched_rule_ids=[])
 
         matched_rules = [
@@ -180,21 +179,38 @@ class OutputValidator:
     def _all_match(
         self, conditions: list[Mapping[str, Any]], contexts: list[dict[str, Any]], search_names: bool
     ) -> bool:
-        return all(
-            any(
-                evaluate_condition(
-                    condition, context, unreadable_number_matches=True, search_inside=True, search_names=search_names
-                )
-                for context in (contexts if condition.get("operator") in _TEXT_OPERATORS else contexts[:1])
+        return all(self._is_met(condition, contexts, search_names) for condition in conditions)
+
+    def _is_met(self, condition: Mapping[str, Any], contexts: list[dict[str, Any]], search_names: bool) -> bool:
+        """Tell whether a condition is met by the result as it's dumped or as it's printed.
+
+        A dump can show a value in another form, such as "admin" for 1. So a condition that says
+        what a value isn't would always be met by the printed one. It only reads that for a field
+        that the dump leaves out.
+        """
+
+        def is_met_by(context: dict[str, Any], unreadable_number_matches: bool) -> bool:
+            return evaluate_condition(
+                condition,
+                context,
+                unreadable_number_matches=unreadable_number_matches,
+                search_inside=True,
+                search_names=search_names,
             )
-            for condition in conditions
-        )
+
+        dumped, printed = contexts[0], contexts[-1]
+        if is_met_by(dumped, unreadable_number_matches=True):
+            return True
+        if printed is dumped:
+            return False
+        names = (condition.get("field"), condition.get("reference"))
+        is_left_out = any(isinstance(name, str) and resolve_field_path(name, dumped) is None for name in names)
+        if str(condition.get("operator")).startswith("not_") and not is_left_out:
+            return False
+        return is_met_by(printed, unreadable_number_matches=is_left_out)
 
     def _build_evaluation_contexts(self, tool_name: str, output: Any) -> list[dict[str, Any]]:
-        """Return the result as Pydantic dumps it and, if that's not the same, as Python prints it.
-
-        A rule that looks for text reads both. The others compare a value with the first.
-        """
+        """Return the result as Pydantic dumps it and, if that's not the same, as Python prints it."""
         dumped, printed = read_result(output)
         base = {"tool_name": tool_name, "toolName": tool_name}
         return [

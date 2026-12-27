@@ -587,13 +587,13 @@ output_rules:
     const veto = await Veto.init({ configDir: VETO_DIR });
     const output = {
       note: 'contains SECRET value',
-      toJSON: () => { throw new Error('connection closed'); },
+      toJSON: () => { throw new Error('connection closed after "contains SECRET value"'); },
     };
 
     const result = veto.validateOutput('report_tool', output);
 
     expect(result.decision).toBe('block');
-    expect(result.reason).toBe("The result can't be checked: connection closed");
+    expect(result.reason).toBe("The result can't be checked, because reading it failed. Veto's log says why.");
     expect(result.redactions).toBe(0);
     expect(result.trace).toEqual([]);
     expect(result.output).toBeNull();
@@ -1153,6 +1153,13 @@ describe('structured results', () => {
 
   it.each(['contains', 'matches'] as const)('does not take a name of one word for text with %s', (operator) => {
     expect(check({ password_changed: 'yesterday' }, ['block', operator, 'password']).decision).toBe('allow');
+  });
+
+  it.each([
+    ['contains', 'AKIA'],
+    ['matches', '\\bAKIA[0-9A-Z]{16}\\b'],
+  ] as const)('takes a name with a digit, such as a key, for text with %s', (operator, value) => {
+    expect(check({ users: { AKIAIOSFODNN7EXAMPLE: 'ann' } }, ['block', operator, value]).decision).toBe('block');
   });
 
   it('hides what a redact rule finds in a name of one word', () => {

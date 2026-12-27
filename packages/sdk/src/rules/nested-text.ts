@@ -1,6 +1,7 @@
 /** Finds text inside a tool's result, and takes it out. */
 
 const ONE_WORD = /^[\p{L}\p{N}_$]+$/u;
+const DIGIT = /\p{Nd}/u;
 
 /** The names under which a list was read. Every record is read once. */
 type Seen = Map<object, Set<string | undefined>>;
@@ -47,9 +48,9 @@ export function copyResult(
 
 /**
  * Gives what a result holds, each with the name of its field. A name of more
- * than one word, such as an email address, is text of its own. Other names only
- * are with `everyName`, or a rule for "password" would stop each result that has
- * a field `password_changed`.
+ * than one word or with a digit, such as an email address or a key, is text of
+ * its own. Other names only are with `everyName`, or a rule for "password"
+ * would stop each result that has a field `password_changed`.
  */
 export function* valuesIn(
   value: unknown,
@@ -67,7 +68,7 @@ export function* valuesIn(
     return;
   }
   for (const [key, item] of Object.entries(value)) {
-    if (everyName || !ONE_WORD.test(key)) yield [key];
+    if (everyName || !ONE_WORD.test(key) || DIGIT.test(key)) yield [key];
     yield* valuesIn(item, everyName, key, seen);
   }
 }
