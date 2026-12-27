@@ -64,6 +64,8 @@ describe('rules from sentences', () => {
     await expect(decide('block rm -rf', 'bash', calls)).resolves.toEqual(['allow', 'allow', 'deny', 'deny']);
     await expect(decide('block "sudo" on bash', 'bash', [{ command: 'sudo ls' }, { command: 'ls pseudo' }]))
       .resolves.toEqual(['deny', 'allow']);
+    await expect(decide('block "chmod 000 /etc"', 'bash', [{ command: 'chmod 000 /etc' }, { command: 'chmod 644 /etc' }]))
+      .resolves.toEqual(['deny', 'allow']);
   });
 
   it('covers every tool in a list, and no tool that is not in it', async () => {
@@ -98,6 +100,9 @@ describe('rules from sentences', () => {
     ['block emails over $5', "It isn't clear which argument of send_email to look at. It has to and subject."],
     ['block refunds over 00', 'An amount has lost its first digits. Put the sentence in single quotes'],
     ['block refunds over ,000.', 'An amount has lost its first digits. Put the sentence in single quotes'],
+    ['block refunds over 00.50', 'An amount has lost its first digits. Put the sentence in single quotes'],
+    ['ask me when the amount is over 0', 'The amount is 0. If you typed one such as $50, put the sentence in single quotes'],
+    ['block refunds over 0k', 'The amount is 0. If you typed one such as $50, put the sentence in single quotes'],
     ['', 'The sentence is empty.'],
   ])('writes nothing for "%s" and says why', (sentence, reason) => {
     expect(() => readSentence(sentence, shop, [])).toThrow(reason);
@@ -135,6 +140,15 @@ describe('rules from sentences', () => {
       'This only works if refund_order has an argument called "amount".',
     ]);
     expect(readSentence('block rm -rf', [bash], []).notes).toContain('The same command written another way still runs.');
+  });
+
+  it('warns when a shell may have cut an amount, and accepts a zero with a sign', () => {
+    const cut = 'If you typed $ before 500, the start of the amount is missing. Put the sentence in single quotes.';
+    expect(readSentence('block refunds when the amount is over 500', shop, []).notes).toContain(cut);
+    expect(readSentence('block refunds over 500 USD', shop, []).notes).toContain(cut);
+    expect(readSentence('block refunds over $500', shop, []).notes).toEqual(['Blocks issue_refund when "amount" is over 500.']);
+    expect(readSentence('ask me about refunds over $0', shop, []).rules)
+      .toMatchObject([{ conditions: [{ field: 'arguments.amount', operator: 'greater_than', value: 0 }] }]);
   });
 
   it('numbers a rule whose id is taken by a different one, and keeps the id of the same one', () => {

@@ -8,7 +8,7 @@ import { isSafePattern } from '../deterministic/regex-safety.js';
 import type { ConditionOperator, RuleCondition } from '../rules/types.js';
 import { show } from '../utils/show.js';
 import {
-  listed, nameWords, phraseLength, readComparison, UnclearSentenceError, type Comparison, type Word,
+  listed, nameWords, phraseLength, readComparison, UnclearSentenceError, type Amount, type Comparison, type Word,
 } from './sentence-words.js';
 
 /** A tool a sentence can be about. The arguments are empty when nobody could tell them. */
@@ -28,6 +28,8 @@ export interface Check {
   says?: string;
   /** What the app has to pass in, because it isn't part of the call. */
   fromApp?: string;
+  /** What to check again, because the sentence may have changed on its way here. */
+  doubt?: string;
   conditionsFor(tool: KnownTool, operator: ConditionOperator): RuleCondition[];
 }
 
@@ -46,6 +48,11 @@ function findAmountArgument(tool: KnownTool): string | undefined {
   return findArgument(tool, 'amount') ?? (likely.length === 1 ? likely[0] : undefined);
 }
 
+/** In double quotes, a shell drops a dollar sign and the digit after it, so "$1500" arrives as "500". */
+const doubtAbout = ({ value, hasSign }: Amount): string | undefined => hasSign
+  ? undefined
+  : `If you typed $ before ${value}, the start of the amount is missing. Put the sentence in single quotes.`;
+
 export function readLimit(words: readonly Word[], at: number, tools: readonly KnownTool[]): Check | null {
   const { text } = words[at];
   const isNamed = text === 'amount' || (text.length > 2 && tools.some((tool) => findArgument(tool, text) !== undefined));
@@ -53,19 +60,29 @@ export function readLimit(words: readonly Word[], at: number, tools: readonly Kn
   const compared = readComparison(words, start);
   if (!compared) return null;
 
-  const { comparison, amount: { value, unit } } = compared;
+  const { comparison, amount } = compared;
+  const { value, unit } = amount;
   if (unit === 'percent' || unit === 'cents') return null;
+
+  const isMoney = !isNamed || unit === 'money' || AMOUNT_NAME.test(nameWords(words[at].written).join('_'));
+  if (value === 0 && isMoney && !amount.hasSign) {
+    throw new UnclearSentenceError(
+      'The amount is 0. If you typed one such as $50, put the sentence in single quotes: '
+      + 'in double quotes, your shell reads $5 as a variable. If you mean zero, write $0.'
+    );
+  }
 
   return {
     kind: 'limit',
     length: start - at + compared.length,
     comparison,
     id: String(value),
+    doubt: doubtAbout(amount),
     conditionsFor: (tool, operator) => {
       if (unit === 'none' && !isNamed) {
         throw new UnclearSentenceError(
           `It isn't clear what ${value} counts. Write "$${value}" or "when the amount is ${comparison} ${value}". `
-          + 'In a shell, put the sentence in single quotes, or the $ gets lost.'
+          + 'In a shell, put the sentence in single quotes, or part of the amount gets lost.'
         );
       }
       const argument = isNamed && text !== 'amount' ? findArgument(tool, text) : findAmountArgument(tool);
@@ -135,6 +152,7 @@ export function readTrade(words: readonly Word[], at: number, tools: readonly Kn
         comparison,
         id: `${value} volume`,
         fromApp: 'market.volume',
+        doubt: doubtAbout(compared.amount),
         conditionsFor: (_, operator) => [{ field: 'market.volume', operator, value }],
       };
     }

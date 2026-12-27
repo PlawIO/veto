@@ -78,7 +78,7 @@ const ACTIONS = new Map<string, RuleAction>([
 ]);
 
 /** What double quotes in a shell leave of "$500" or "$1,000": they read "$5" and "$1" as variables. */
-const LOST_DIGITS = /(?:^|\s)(?:00+|0*,\d{3}[\d,]*)(?=[\s.;]|$)/;
+const LOST_DIGITS = /^(?:00+|0*,\d{3}[\d,]*)(?:\.\d+)?$/;
 
 /** Words that change nothing about what a rule does. */
 const FILLERS = new Set((
@@ -334,6 +334,7 @@ function toRules(words: readonly Word[], part: Part, tools: readonly KnownTool[]
   });
 
   if (check?.fromApp) notes.add(`This only works if your app passes in ${check.fromApp}.`);
+  if (check?.doubt) notes.add(check.doubt);
   if (isForTheRest) notes.add('It is written as a block, because a call runs when no rule stops it.');
   if (check?.kind === 'command') notes.add('The same command written another way still runs.');
   return { rules, notes: [...notes] };
@@ -351,28 +352,29 @@ export function readSentence(
   existingRules: readonly Rule[],
   isToolGiven = false
 ): SentenceRules {
-  if (LOST_DIGITS.test(sentence)) {
+  const words = splitWords(sentence);
+  if (words.some(({ text }) => LOST_DIGITS.test(text))) {
     throw new UnclearSentenceError(
       'An amount has lost its first digits. Put the sentence in single quotes: in double quotes, your shell reads $5 as a variable.'
     );
   }
 
-  const parts = splitParts(splitWords(sentence));
+  const parts = splitParts(words);
   const written: Rule[] = [];
   const said = new Set<string>();
   const problems: string[] = [];
   let earlier: Part | undefined;
 
-  for (const words of parts) {
+  for (const partWords of parts) {
     try {
-      const part = readPart(words, tools, isToolGiven, earlier);
-      const { rules, notes } = toRules(words, part, tools, [...existingRules, ...written]);
+      const part = readPart(partWords, tools, isToolGiven, earlier);
+      const { rules, notes } = toRules(partWords, part, tools, [...existingRules, ...written]);
       written.push(...rules);
       for (const note of notes) said.add(note);
       earlier = part;
     } catch (error) {
       if (!(error instanceof UnclearSentenceError)) throw error;
-      problems.push(parts.length > 1 ? `In ${show(asWritten(words))}: ${error.message}` : error.message);
+      problems.push(parts.length > 1 ? `In ${show(asWritten(partWords))}: ${error.message}` : error.message);
     }
   }
 

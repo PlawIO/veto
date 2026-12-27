@@ -105,6 +105,8 @@ export function isSameWord(one: string, other: string): boolean {
 export interface Amount {
   value: number;
   unit: 'money' | 'percent' | 'cents' | 'none';
+  /** Whether a currency sign is written next to it. */
+  hasSign: boolean;
   length: number;
 }
 
@@ -134,6 +136,7 @@ export function readAmount(words: readonly Word[], at: number): Amount | null {
   return {
     value: Number(value.toPrecision(15)),
     unit: UNITS.get(before || after) ?? unitWord ?? 'none',
+    hasSign: /[$€£]/.test(before + after),
     length: next - at,
   };
 }
