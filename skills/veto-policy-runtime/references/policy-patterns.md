@@ -46,9 +46,9 @@ rules:
           operator: matches
           value: '^(?![^@\s,;<>]+@(company\.com|partner\.org)$)'
       # A list of addresses, which the pattern above can't check.
-      - - field: arguments.to.0
-          operator: matches
-          value: "."
+      - - field: arguments.to
+          operator: not_contains
+          value: "@"
 ```
 
 Check the argument's name and shape first. A rule on `arguments.to` never matches a tool that calls it `recipient`.
