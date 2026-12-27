@@ -1,5 +1,19 @@
 # veto-sdk
 
+## 2.16.0
+
+### Minor Changes
+
+- [#270](https://github.com/PlawIO/veto/pull/270) [`2298fda`](https://github.com/PlawIO/veto/commit/2298fda31d37cb33626980b69942ea6726e53918) Thanks [@yazcaleb](https://github.com/yazcaleb)! - A new rule no longer replaces an earlier one. A second `veto policy generate` for the same tool used to overwrite the first rule. Now it's saved beside it, for example as `issue-refund-2.generated.yaml`, and both apply. To replace a file, name it with `--save`. `veto compile` into a folder, Studio and `veto agent policy add` keep earlier files too. `veto policy generate`, `veto policy apply`, `veto agent policy add` and the interactive prompt now save in the folder your config names under `rules.directory`. Before, they always used `veto/rules`, where Veto might not look.
+
+- [#270](https://github.com/PlawIO/veto/pull/270) [`2298fda`](https://github.com/PlawIO/veto/commit/2298fda31d37cb33626980b69942ea6726e53918) Thanks [@yazcaleb](https://github.com/yazcaleb)! - `veto learn` writes rules that Veto can load. Before, it used a format Veto can't read, so Veto refused every call once the file was in your rules folder. Delete a `learned.yaml` from an earlier version and run `veto learn` again. An argument that isn't always the same kind of value, such as a number in one call and text in the next, no longer gets a limit that calls like those would break.
+
+- [#270](https://github.com/PlawIO/veto/pull/270) [`2298fda`](https://github.com/PlawIO/veto/commit/2298fda31d37cb33626980b69942ea6726e53918) Thanks [@yazcaleb](https://github.com/yazcaleb)! - `veto policy generate` now writes a rule only when it understands the whole sentence. Without a model, it used to leave out the part it didn't understand and write a rule anyway. "only allow emails to @company.com" allowed every address, "block rm -rf" blocked every command, and "allow refunds up to 100 dollars" stopped nothing. Now it saves nothing, exits with an error and names the part it doesn't understand. When it does write a rule, it says in plain words what the rule does and what it needs to work. The same goes for `veto compile`, `veto agent policy add`, Studio and the interactive prompt. If you made rules this way, try them with `veto guard check`. Put the sentence in single quotes: in double quotes, your shell turns `$500` into `00`, and our own examples got that wrong. Veto refuses an amount that arrives as `00` or `0`. `$1500` arrives as `500`, so there it saves the rule and warns you.
+
+### Patch Changes
+
+- [#271](https://github.com/PlawIO/veto/pull/271) [`6afedbe`](https://github.com/PlawIO/veto/commit/6afedbe7f5b8b3944ead71a24e743cb34e0a94a2) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The browser version can be built again. Since 2.3.0, build tools such as Vite and esbuild stopped with an error, because it loaded code that only runs on a server. That also happened to front-end code that imports `veto-sdk`. Limits on how often a tool runs now work in the browser as well: a rule with `action: block` and `rate_limits` stopped every call there, and now stops only the calls over the limit. Two limits on one tool no longer share a count.
+
 ## 2.15.1
 
 ### Patch Changes
