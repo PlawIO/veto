@@ -49,9 +49,12 @@ rules:
       - - field: arguments.to
           operator: not_contains
           value: "@"
+      - - field: arguments.to
+          operator: length_greater_than
+          value: 1
 ```
 
-Check the argument's name and shape first. A rule on `arguments.to` never matches a tool that calls it `recipient`.
+Check the argument's name and shape first. A rule on `arguments.to` never matches a tool that calls it `recipient`, and this one doesn't stop an object such as `{ "address": "x@evil.example" }`.
 
 ## Time Window Restriction
 
