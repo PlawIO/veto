@@ -1,5 +1,12 @@
 # veto
 
+## 1.16.32
+
+### Patch Changes
+
+- Updated dependencies [[`e5503b5`](https://github.com/PlawIO/veto/commit/e5503b50fade312b4d0ad66991c9fff1b34fcc62)]:
+  - veto-sdk@2.15.1
+
 ## 1.16.31
 
 ### Patch Changes
