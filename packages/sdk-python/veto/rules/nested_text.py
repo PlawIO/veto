@@ -39,6 +39,13 @@ def read_result(value: Any, done: Optional[dict[int, tuple[Any, Any]]] = None) -
     return to_plain(value)
 
 
+def value_at(result: Any, path: list[str]) -> Any:
+    """Return what a result from ``read_result`` holds at ``path``."""
+    for name in path:
+        result = result.get(name) if isinstance(result, dict) else None
+    return result
+
+
 def values_in(
     value: Any, name: Optional[str] = None, seen: Optional[set[tuple[int, Optional[str]]]] = None
 ) -> Iterator[tuple[Any, Optional[str]]]:
@@ -79,20 +86,26 @@ def replace_matches(
     A number without its label isn't text, or a pattern for card numbers would
     find every timestamp.
     """
-    if isinstance(value, str):
-        text, count = pattern.subn(lambda _: replacement, value)
-        if count > 0:
-            return text, count
-    elif not _is_number(value):
+    if not isinstance(value, str) and not _is_number(value):
         return value, 0
 
-    if name is None:
+    text = str(value)
+    spans = [match.span() for match in pattern.finditer(text)] if isinstance(value, str) else []
+    if name is not None:
+        offset = len(name) + 2
+        for match in pattern.finditer(f"{name}: {text}"):
+            if match.start() < len(name) and match.end() > offset:
+                end = match.end() - offset
+                end = max(end, *(stop for start, stop in spans if start < end), 0)
+                spans = [(0, end), *(span for span in spans if span[0] >= end)]
+    if not spans:
         return value, 0
-    labelled = f"{name}: {value}"
-    for match in pattern.finditer(labelled):
-        if match.start() < len(name) and match.end() > len(name) + 2:
-            return replacement + labelled[match.end() :], 1
-    return value, 0
+
+    shown, position = "", 0
+    for start, stop in spans:
+        shown += text[position:start] + replacement
+        position = stop
+    return shown + text[position:], len(spans)
 
 
 def hide(value: Any, path: list[str], pattern: re.Pattern[str], replacement: str) -> tuple[Any, int]:
@@ -128,9 +141,9 @@ def shows_more(shown: Any, expected: Any, pattern: re.Pattern[str]) -> bool:
     Both come from ``read_result``. The pattern alone can't tell, because it can also
     find the replacement: "[REDACTED]" holds a word of eight letters.
     """
-    allowed = {(str(item), name) for item, name in values_in(expected)}
+    allowed = {(repr(item), name) for item, name in values_in(expected)}
     return any(
-        (str(item), name) not in allowed and replace_matches(item, name, pattern, "")[1] > 0
+        (repr(item), name) not in allowed and replace_matches(item, name, pattern, "")[1] > 0
         for item, name in values_in(shown)
     )
 
@@ -204,7 +217,7 @@ class _HidingCopier:
                 repeats[hidden] = repeats.get(hidden, 1) + 1
                 free = f"{hidden} {repeats[hidden]}"
             taken.add(free)
-            clone[free] = self.copy(item)
+            clone[free] = self.copy(item, name)
 
     def _replace(self, value: Any, name: Optional[str] = None) -> Optional[str]:
         hidden, count = replace_matches(value, name, self._pattern, self._replacement)

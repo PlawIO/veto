@@ -10,7 +10,7 @@ from veto.rules.condition_evaluator import (
     create_safe_regex,
     evaluate_condition_collections,
 )
-from veto.rules.nested_text import hide, read_result, shows_more
+from veto.rules.nested_text import hide, read_result, shows_more, value_at
 
 DEFAULT_REDACT_WITH = "[REDACTED]"
 
@@ -119,7 +119,9 @@ class OutputValidator:
                 continue
 
             if action == "redact":
-                result = self._apply_redaction(tool_name=tool_name, rule=rule, output=transformed_output)
+                result = self._apply_redaction(
+                    tool_name=tool_name, rule=rule, output=transformed_output, context=context
+                )
                 if result.decision == "block":
                     result.matched_rule_ids = matched_rule_ids
                     return result
@@ -203,7 +205,9 @@ class OutputValidator:
         tool_name: str,
         rule: Mapping[str, Any],
         output: Any,
+        context: Mapping[str, Any],
     ) -> OutputValidationResult:
+        """Hide what a rule finds. ``context`` holds the result as it was before any rule hid something."""
         redact_with_raw = rule.get("redact_with")
         redact_with = (
             redact_with_raw
@@ -238,10 +242,10 @@ class OutputValidator:
             hidden, count = hide(current, path, regex, redact_with)
             if count > 0:
                 expected, _ = hide(read_result(current), path, regex, redact_with)
-                is_left = shows_more(read_result(hidden), expected, regex)
+                is_left = shows_more(value_at(read_result(hidden), path), value_at(expected, path), regex)
             else:
                 is_left = self._matches([condition], None, self._build_evaluation_context(tool_name, current))
-            if is_left and self._matches(group, None, self._build_evaluation_context(tool_name, output)):
+            if is_left and self._matches(group, None, context):
                 # A Pydantic model can compute text that isn't in any of its fields.
                 reason = f"Veto couldn't hide what this rule found in the result: {rule.get('name', 'Unnamed rule')}"
                 self._logger.warn(

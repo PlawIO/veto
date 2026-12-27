@@ -2,6 +2,9 @@
 
 const ONE_WORD = /^[\p{L}\p{N}_$]+$/u;
 
+/** The names under which a list was read. Every record is read once. */
+type Seen = Map<object, Set<string | undefined>>;
+
 /** What JSON shows for a value. A date, for example, is its text. */
 export function asWritten(value: unknown): unknown {
   const toJSON = (value as { toJSON?: unknown } | null | undefined)?.toJSON;
@@ -49,14 +52,13 @@ export function copyResult(
 export function* valuesIn(
   value: unknown,
   name?: string,
-  seen: Set<object> = new Set()
+  seen: Seen = new Map()
 ): Generator<[value: unknown, name?: string]> {
   if (!isListOrRecord(value)) {
     yield [asWritten(value), name];
     return;
   }
-  if (seen.has(value)) return;
-  seen.add(value);
+  if (wasRead(value, name, seen)) return;
   if (Array.isArray(value)) {
     for (const item of value) yield* valuesIn(item, name, seen);
     return;
@@ -86,26 +88,35 @@ export function replaceMatches(
   pattern: RegExp,
   replacement: string
 ): { value: unknown; count: number } {
-  if (typeof value === 'string') {
-    let count = 0;
-    const text = value.replace(pattern, () => {
-      count += 1;
-      return replacement;
-    });
-    if (count > 0) return { value: text, count };
-  } else if (typeof value !== 'number' && typeof value !== 'bigint') {
+  if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'bigint') {
     return { value, count: 0 };
   }
 
-  if (name === undefined) return { value, count: 0 };
-  const labelled = `${name}: ${value}`;
-  for (const match of labelled.matchAll(pattern)) {
-    const end = match.index + match[0].length;
-    if (match.index < name.length && end > name.length + 2) {
-      return { value: replacement + labelled.slice(end), count: 1 };
+  const text = String(value);
+  let spans = typeof value === 'string' ? spansOf(text, pattern) : [];
+  if (name !== undefined) {
+    const offset = name.length + 2;
+    const labelled = spansOf(`${name}: ${text}`, pattern)
+      .find(([start, stop]) => start < name.length && stop > offset);
+    if (labelled) {
+      const reach = labelled[1] - offset;
+      const end = Math.max(reach, ...spans.filter(([start]) => start < reach).map(([, stop]) => stop));
+      spans = [[0, end], ...spans.filter(([start]) => start >= end)];
     }
   }
-  return { value, count: 0 };
+  if (spans.length === 0) return { value, count: 0 };
+
+  let shown = '';
+  let position = 0;
+  for (const [start, stop] of spans) {
+    shown += text.slice(position, start) + replacement;
+    position = stop;
+  }
+  return { value: shown + text.slice(position), count: spans.length };
+}
+
+function spansOf(text: string, pattern: RegExp): [start: number, stop: number][] {
+  return Array.from(text.matchAll(pattern), (match) => [match.index, match.index + match[0].length]);
 }
 
 /**
@@ -117,14 +128,13 @@ export function hideInCopy(
   pattern: RegExp,
   replacement: string,
   name?: string,
-  seen: Set<object> = new Set()
+  seen: Seen = new Map()
 ): { value: unknown; count: number } {
   if (!isListOrRecord(value)) {
     const hidden = replaceMatches(asWritten(value), name, pattern, replacement);
     return hidden.count > 0 ? hidden : { value, count: 0 };
   }
-  if (seen.has(value)) return { value, count: 0 };
-  seen.add(value);
+  if (wasRead(value, name, seen)) return { value, count: 0 };
 
   let total = 0;
   const hide = (item: unknown, itemName?: string): unknown => {
@@ -145,6 +155,15 @@ export function hideInCopy(
   ));
   if (total > 0) replaceFields(value, entries);
   return { value, count: total };
+}
+
+/** A list that holds itself can be read without a name first, and then as a field. */
+function wasRead(value: object, name: string | undefined, seen: Seen): boolean {
+  const label = Array.isArray(value) ? name : undefined;
+  const labels = seen.get(value) ?? new Set();
+  if (labels.has(label)) return true;
+  seen.set(value, labels.add(label));
+  return false;
 }
 
 export function isListOrRecord(value: unknown): value is object {

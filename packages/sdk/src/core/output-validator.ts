@@ -209,6 +209,10 @@ export class OutputValidator {
       };
     }
 
+    // Decided before anything is hidden, because one rule can hide what the next one reads.
+    const mustHide = new Set(
+      matchedRules.flatMap((rule) => this.matchedConditions(rule, context, validationContext))
+    );
     let redactions = 0;
     const trace: RedactionTrace[] = [];
 
@@ -223,7 +227,7 @@ export class OutputValidator {
       }
 
       if (rule.action === 'redact') {
-        const redactResult = this.applyRedaction(toolName, rule, transformedOutput, validationContext);
+        const redactResult = this.applyRedaction(toolName, rule, transformedOutput, mustHide, validationContext);
         if (!redactResult) {
           const reason = `Veto couldn't hide what this rule found in the result: ${rule.name}`;
           this.logger.warn("Tool output held back because it couldn't be redacted", {
@@ -317,6 +321,21 @@ export class OutputValidator {
     );
   }
 
+  /** The conditions of each group that matches as a whole. */
+  private matchedConditions(
+    rule: OutputRule,
+    context: Record<string, unknown>,
+    validationContext: OutputValidationContext
+  ): RuleCondition[] {
+    return [rule.output_conditions ?? [], ...(rule.output_condition_groups ?? [])]
+      .filter((group) => this.matchesRule(
+        { ...rule, output_conditions: group, output_condition_groups: undefined },
+        context,
+        validationContext
+      ))
+      .flat();
+  }
+
   private hasFallbackConditions(rule: OutputRule): boolean {
     return (rule.output_conditions?.length ?? 0) > 0
       || (rule.output_condition_groups?.length ?? 0) > 0;
@@ -327,16 +346,10 @@ export class OutputValidator {
     toolName: string,
     rule: OutputRule,
     copy: unknown,
+    mustHide: ReadonlySet<RuleCondition>,
     validationContext: OutputValidationContext
   ): { output: unknown; redactions: number; trace: RedactionTrace[] } | null {
     const redactWith = rule.redact_with ?? DEFAULT_REDACT_WITH;
-    const matches = (conditions: RuleCondition[], result: unknown) => this.matchesRule(
-      { ...rule, output_conditions: conditions, output_condition_groups: undefined },
-      buildOutputEvaluationContext(toolName, result, validationContext),
-      validationContext
-    );
-    const groups = [rule.output_conditions ?? [], ...(rule.output_condition_groups ?? [])];
-    const mustHide = new Set(groups.filter((group) => matches(group, copy)).flat());
     let output = copy;
     let totalRedactions = 0;
     const trace: RedactionTrace[] = [];
@@ -374,7 +387,9 @@ export class OutputValidator {
         continue;
       }
 
-      if (mustHide.has(condition) && matches([condition], output)) return null;
+      const context = buildOutputEvaluationContext(toolName, output, validationContext);
+      const alone = { ...rule, output_conditions: [condition], output_condition_groups: undefined };
+      if (mustHide.has(condition) && this.matchesRule(alone, context, validationContext)) return null;
     }
 
     return { output, redactions: totalRedactions, trace };

@@ -1128,6 +1128,23 @@ describe('structured results', () => {
     expect(check({ other: numbers, mrn: numbers }, ['block', 'matches', rule[2]]).decision).toBe('block');
   });
 
+  it('hides a value found by its label next to one found in the text', () => {
+    const rule = ['redact', 'matches', 'mrn:\\s*\\d{8}'] as const;
+
+    expect(check({ mrn: '00123456 (old MRN: 00999999)' }, [...rule]))
+      .toMatchObject({ output: { mrn: '[hidden] (old [hidden])' }, redactions: 2 });
+    expect(check({ id: '00123456' }, ['redact', 'matches', '(id: 00)?1234?']).output).toEqual({ id: '[hidden]56' });
+  });
+
+  it('reads a list again under its name when the result leads back to it', () => {
+    const result: { mrn: unknown[] } = { mrn: ['00123456'] };
+    result.mrn.push(result);
+
+    const checked = check(result, ['redact', 'matches', 'mrn:\\s*\\d{8}'], { field: 'output.mrn' });
+
+    expect((checked.output as typeof result).mrn[0]).toBe('[hidden]');
+  });
+
   it.each(['contains', 'matches'] as const)('does not take a name of one word for text with %s', (operator) => {
     expect(check({ password_changed: 'yesterday' }, ['block', operator, 'password']).decision).toBe('allow');
   });
@@ -1146,6 +1163,13 @@ describe('structured results', () => {
 
     expect(check(result, ['redact', 'matches', EMAIL]).output)
       .toEqual({ '[hidden] 3': 1, '[hidden]': 2, '[hidden] 2': 3, '[hidden] 4': 4 });
+  });
+
+  it('hides a value found by a name that is hidden too', () => {
+    const result = { 'ann@example.com': [4155550123], id: 4155550123 };
+
+    expect(check(result, ['redact', 'matches', '[\\w.]+@[\\w.]+(: \\d+)?']).output)
+      .toEqual({ '[hidden]': ['[hidden]'], id: 4155550123 });
   });
 
   it('reads a record that shows a new object each time once', () => {
@@ -1195,6 +1219,35 @@ describe('structured results', () => {
     expect(veto.validateOutput('any_tool', { kind: 'public', at, ssn: '123-45-6789' }))
       .toMatchObject({ decision: 'allow', output: { kind: 'public', at, ssn: '[hidden]' } });
     expect(veto.validateOutput('any_tool', { kind: 'internal', at, ssn: '123-45-6789' }).decision).toBe('block');
+  });
+
+  it('holds back what the second rule can\'t hide after the first one hid what it looks at', () => {
+    const veto = Veto.fromRules({
+      logLevel: 'silent',
+      rules: [],
+      outputRules: [
+        {
+          id: 'kind',
+          name: 'Kinds are hidden',
+          enabled: true,
+          action: 'redact',
+          output_conditions: [{ field: 'output.kind', operator: 'matches', value: 'internal' }],
+        },
+        {
+          id: 'internal-emails',
+          name: 'Internal results show no email addresses',
+          enabled: true,
+          action: 'redact',
+          output_conditions: [
+            { field: 'output.kind', operator: 'equals', value: 'internal' },
+            { field: 'output.at.by', operator: 'matches', value: EMAIL },
+          ],
+        },
+      ],
+    });
+    const at = Object.assign(new Date(0), { by: 'ann@example.com' });
+
+    expect(veto.validateOutput('any_tool', { kind: 'internal', at }).decision).toBe('block');
   });
 
   it.each(['12345678', 12345678, 12345678n])('reads %s in the field that a rule names', (account) => {

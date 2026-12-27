@@ -312,6 +312,16 @@ class Greeting(BaseModel):
         return f"{self.user}@example.com"
 
 
+class Account(BaseModel):
+    bank: str
+    number: str
+
+    @computed_field
+    @property
+    def account(self) -> str:
+        return self.bank + self.number
+
+
 class Reading(BaseModel):
     email: str
 
@@ -499,6 +509,13 @@ class TestStructuredResults:
             "[hidden] 4": 4,
         }
 
+    async def test_hides_a_value_found_by_a_name_that_is_hidden_too(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"[\w.]+@[\w.]+(: \d+)?")
+
+        checked = veto.validate_output("any_tool", {"ann@example.com": [4155550123], "id": 4155550123})
+
+        assert checked.output == {"[hidden]": ["[hidden]"], "id": 4155550123}
+
     async def test_counts_each_name_of_a_list_that_stands_in_two_fields(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", r"mrn:\s*\d{8}")
         numbers = ["00123456"]
@@ -605,6 +622,52 @@ class TestStructuredResults:
 
         assert validator.validate("any_tool", result).output == {**result, "ssn": "[hidden]"}
         assert validator.validate("any_tool", {**result, "kind": "internal"}).decision == "block"
+
+    async def test_holds_back_what_the_second_rule_cannot_hide_after_the_first_hid_what_it_looks_at(self) -> None:
+        rules = [
+            {
+                "id": "kind",
+                "name": "Kinds are hidden",
+                "action": "redact",
+                "output_conditions": [{"field": "output.kind", "operator": "matches", "value": "internal"}],
+            },
+            {
+                "id": "internal-emails",
+                "name": "Internal results show no email addresses",
+                "action": "redact",
+                "output_conditions": [
+                    {"field": "output.kind", "operator": "equals", "value": "internal"},
+                    {"field": "output", "operator": "matches", "value": EMAIL},
+                ],
+            },
+        ]
+        validator = OutputValidator(OutputValidatorOptions(logger=MagicMock(), get_rules_for_tool=lambda _: rules))
+
+        checked = validator.validate("any_tool", {"kind": "internal", "greeting": Greeting(user="ann")})
+
+        assert checked.decision == "block"
+        assert checked.output is None
+
+    async def test_does_not_take_text_it_cannot_hide_for_a_number_that_stays(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"\d{8}")
+        result = [{"account": 12345678}, {"account": "87654321"}, Account(bank="1234", number="5678")]
+
+        assert veto.validate_output("any_tool", result[:2]).output == [{"account": 12345678}, {"account": "[hidden]"}]
+        assert veto.validate_output("any_tool", result).decision == "block"
+
+    async def test_does_not_take_text_it_cannot_hide_for_the_same_text_in_another_field(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"\d{8}", field="output.mine")
+        mine = [{"account": "87654321"}, Account(bank="1234", number="5678")]
+
+        assert veto.validate_output("any_tool", {"other": {"account": "12345678"}, "mine": mine}).decision == "block"
+
+    async def test_hides_a_value_found_by_its_label_next_to_one_found_in_the_text(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"mrn:\s*\d{8}")
+
+        checked = veto.validate_output("any_tool", {"mrn": "00123456 (old MRN: 00999999)"})
+
+        assert checked.output == {"mrn": "[hidden] (old [hidden])"}
+        assert checked.redactions == 2
 
     async def test_does_not_hold_back_a_result_for_a_number_that_is_not_equal_to_itself(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", r"[\w@.: ]{6,}", field="output.email")
