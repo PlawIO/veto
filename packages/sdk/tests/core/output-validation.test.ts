@@ -1120,6 +1120,14 @@ describe('structured results', () => {
     });
   });
 
+  it('counts each name of a list that stands in two fields', () => {
+    const numbers = ['00123456'];
+    const rule = ['redact', 'matches', 'mrn:\\s*\\d{8}'] as const;
+
+    expect(check({ other: numbers, mrn: numbers }, [...rule]).output).toMatchObject({ mrn: ['[hidden]'] });
+    expect(check({ other: numbers, mrn: numbers }, ['block', 'matches', rule[2]]).decision).toBe('block');
+  });
+
   it.each(['contains', 'matches'] as const)('does not take a name of one word for text with %s', (operator) => {
     expect(check({ password_changed: 'yesterday' }, ['block', operator, 'password']).decision).toBe('allow');
   });
@@ -1131,6 +1139,36 @@ describe('structured results', () => {
 
     expect(JSON.stringify(output)).toBe('{"total":3,"[hidden]":{"plan":"pro"},"[hidden] 2":2,"__proto__":{"to":"[hidden]"}}');
     expect(redactions).toBe(3);
+  });
+
+  it('keeps every value when a hidden name is already taken', () => {
+    const result = { 'ann@example.com': 1, '[hidden]': 2, '[hidden] 2': 3, 'bo@example.com': 4 };
+
+    expect(check(result, ['redact', 'matches', EMAIL]).output)
+      .toEqual({ '[hidden] 3': 1, '[hidden]': 2, '[hidden] 2': 3, '[hidden] 4': 4 });
+  });
+
+  it('reads a record that shows a new object each time once', () => {
+    const ann = { toJSON: (): unknown => ({ email: 'ann@example.com', self: ann }) };
+
+    expect(check(ann, ['redact', 'matches', EMAIL])).toMatchObject({
+      decision: 'allow', output: { email: '[hidden]', self: { email: '[hidden]' } },
+    });
+  });
+
+  it.each([
+    ['output.at.by', EMAIL],
+    ['output.bytes.0', '42'],
+  ])('holds back %s, which it cannot hide without changing what the tool holds', (field, pattern) => {
+    const result = { at: Object.assign(new Date(0), { by: 'ann@example.com' }), bytes: new Uint8Array([42]) };
+
+    expect(check(result, ['redact', 'matches', pattern], { field })).toMatchObject({
+      decision: 'block',
+      output: null,
+      reason: "Veto couldn't hide what this rule found in the result: A rule for results",
+    });
+    expect(result.at.by).toBe('ann@example.com');
+    expect(result.bytes[0]).toBe(42);
   });
 
   it.each(['12345678', 12345678, 12345678n])('reads %s in the field that a rule names', (account) => {

@@ -10,7 +10,7 @@ from veto.rules.condition_evaluator import (
     create_safe_regex,
     evaluate_condition_collections,
 )
-from veto.rules.nested_text import hide, read_result
+from veto.rules.nested_text import hide, read_result, shows_more
 
 DEFAULT_REDACT_WITH = "[REDACTED]"
 
@@ -237,9 +237,11 @@ class OutputValidator:
 
             hidden, count = hide(current, path, regex, redact_with)
             if count > 0:
-                current = hidden
-                redactions += count
-            elif self._matches([condition], None, self._build_evaluation_context(tool_name, current)):
+                expected, _ = hide(read_result(current), path, regex, redact_with)
+                is_left = shows_more(read_result(hidden), expected, regex)
+            else:
+                is_left = self._matches([condition], None, self._build_evaluation_context(tool_name, current))
+            if is_left:
                 # A Pydantic model can compute text that isn't in any of its fields.
                 reason = f"Veto couldn't hide what this rule found in the result: {rule.get('name', 'Unnamed rule')}"
                 self._logger.warn(
@@ -247,6 +249,8 @@ class OutputValidator:
                     {"tool": tool_name, "rule_id": rule.get("id"), "reason": reason},
                 )
                 return OutputValidationResult(decision="block", output=None, reason=reason)
+            current = hidden
+            redactions += count
 
         return OutputValidationResult(
             decision="allow",

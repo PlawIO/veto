@@ -122,6 +122,19 @@ def hide(value: Any, path: list[str], pattern: re.Pattern[str], replacement: str
     return clone, count
 
 
+def shows_more(shown: Any, expected: Any, pattern: re.Pattern[str]) -> bool:
+    """Tell whether ``pattern`` finds something in ``shown`` that isn't in ``expected``.
+
+    Both come from ``read_result``. The pattern alone can't tell, because it can also
+    find the replacement: "[REDACTED]" holds a word of eight letters.
+    """
+    allowed = set(values_in(expected))
+    return any(
+        (item, name) not in allowed and replace_matches(item, name, pattern, "")[1] > 0
+        for item, name in values_in(shown)
+    )
+
+
 class _HidingCopier:
     """Copies a result without the text that a pattern finds in it."""
 
@@ -178,6 +191,7 @@ class _HidingCopier:
         return self._copies[key][1]
 
     def _copy_fields(self, fields: Mapping[Any, Any], clone: dict[Any, Any]) -> None:
+        taken = {_show_name(key) for key in fields}
         repeats: dict[str, int] = {}
         for key, item in fields.items():
             name = _show_name(key)
@@ -185,9 +199,12 @@ class _HidingCopier:
             if hidden is None:
                 clone[key] = self.copy(item, name)
                 continue
-            repeats[hidden] = repeats.get(hidden, 0) + 1
-            number = f" {repeats[hidden]}" if repeats[hidden] > 1 else ""
-            clone[hidden + number] = self.copy(item)
+            free = hidden
+            while free in taken:
+                repeats[hidden] = repeats.get(hidden, 1) + 1
+                free = f"{hidden} {repeats[hidden]}"
+            taken.add(free)
+            clone[free] = self.copy(item)
 
     def _replace(self, value: Any, name: Optional[str] = None) -> Optional[str]:
         hidden, count = replace_matches(value, name, self._pattern, self._replacement)

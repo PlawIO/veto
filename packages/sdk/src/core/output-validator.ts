@@ -4,7 +4,7 @@ import {
   evaluateCondition,
   evaluateConditionCollections,
 } from '../rules/condition-evaluator.js';
-import { copyResult, hideInCopy, numberAsText } from '../rules/nested-text.js';
+import { copyResult, hideInCopy, isListOrRecord, numberAsText } from '../rules/nested-text.js';
 import type { FeedProvider, OutputRule, RuleCondition } from '../rules/types.js';
 import { isConditionValueRef } from '../rules/types.js';
 import { isSemanticOutputRule } from './output-rule-detectors.js';
@@ -223,7 +223,16 @@ export class OutputValidator {
       }
 
       if (rule.action === 'redact') {
-        const redactResult = this.applyRedaction(rule, transformedOutput);
+        const redactResult = this.applyRedaction(toolName, rule, transformedOutput, validationContext);
+        if (!redactResult) {
+          const reason = `Veto couldn't hide what this rule found in the result: ${rule.name}`;
+          this.logger.warn("Tool output held back because it couldn't be redacted", {
+            tool: toolName,
+            ruleId: rule.id,
+            reason,
+          });
+          return { ...createBlockedOutput(reason), matchedRuleIds, liftedRuleIds, liftTrace };
+        }
         transformedOutput = redactResult.output;
         redactions += redactResult.redactions;
         trace.push(...redactResult.trace);
@@ -313,11 +322,13 @@ export class OutputValidator {
       || (rule.output_condition_groups?.length ?? 0) > 0;
   }
 
-  /** Takes what a rule finds out of a copied result. */
+  /** Takes what a rule finds out of a copied result. Gives null if something it finds has to stay. */
   private applyRedaction(
+    toolName: string,
     rule: OutputRule,
-    copy: unknown
-  ): { output: unknown; redactions: number; trace: RedactionTrace[] } {
+    copy: unknown,
+    validationContext: OutputValidationContext
+  ): { output: unknown; redactions: number; trace: RedactionTrace[] } | null {
     const redactWith = rule.redact_with ?? DEFAULT_REDACT_WITH;
     let output = copy;
     let totalRedactions = 0;
@@ -353,7 +364,12 @@ export class OutputValidator {
           redactedCount: result.count,
           replacement: redactWith,
         });
+        continue;
       }
+
+      const context = buildOutputEvaluationContext(toolName, output, validationContext);
+      const alone = { ...rule, output_conditions: [condition], output_condition_groups: undefined };
+      if (this.matchesRule(alone, context, validationContext)) return null;
     }
 
     return { output, redactions: totalRedactions, trace };
@@ -407,7 +423,8 @@ export class OutputValidator {
       current = (current as Record<string, unknown>)[segment];
     }
 
-    if (!current || typeof current !== 'object') return null;
+    // A date, for example, isn't a copy. Changing it would change the tool's own result.
+    if (!isListOrRecord(current)) return null;
     return {
       parent: current as Record<string, unknown>,
       key: parts[parts.length - 1],

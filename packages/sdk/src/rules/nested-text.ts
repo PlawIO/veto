@@ -2,6 +2,9 @@
 
 const ONE_WORD = /^[\p{L}\p{N}_$]+$/u;
 
+/** The names under which a list was read. Every record is read once. */
+type Seen = Map<object, Set<string | undefined>>;
+
 /** What JSON shows for a value. A date, for example, is its text. */
 export function asWritten(value: unknown): unknown {
   const toJSON = (value as { toJSON?: unknown } | null | undefined)?.toJSON;
@@ -12,15 +15,15 @@ export function asWritten(value: unknown): unknown {
  * Copies a result the way JSON shows it, except that dates stay dates and what
  * JSON leaves out stays in.
  */
-export function copyResult(value: unknown, copies: Map<object, unknown> = new Map()): unknown {
+export function copyResult(value: unknown, copies: Map<unknown, unknown> = new Map()): unknown {
   if (value instanceof Date || ArrayBuffer.isView(value)) return value;
+  if (copies.has(value)) return copies.get(value);
   const written = asWritten(value);
   if (!written || typeof written !== 'object') return written;
-  if (copies.has(written)) return copies.get(written);
 
   if (Array.isArray(written)) {
     const items: unknown[] = [];
-    copies.set(written, items);
+    copies.set(value, items);
     for (const item of written) items.push(copyResult(item, copies));
     return items;
   }
@@ -28,7 +31,7 @@ export function copyResult(value: unknown, copies: Map<object, unknown> = new Ma
   const entries = Object.entries(written);
   if (entries.length === 0) return written;
   const record = {};
-  copies.set(written, record);
+  copies.set(value, record);
   for (const [key, item] of entries) setField(record, key, copyResult(item, copies));
   return record;
 }
@@ -40,14 +43,13 @@ export function copyResult(value: unknown, copies: Map<object, unknown> = new Ma
 export function* valuesIn(
   value: unknown,
   name?: string,
-  seen: Set<object> = new Set()
+  seen: Seen = new Map()
 ): Generator<[value: unknown, name?: string]> {
   if (!isListOrRecord(value)) {
     yield [asWritten(value), name];
     return;
   }
-  if (seen.has(value)) return;
-  seen.add(value);
+  if (wasRead(value, name, seen)) return;
   if (Array.isArray(value)) {
     for (const item of value) yield* valuesIn(item, name, seen);
     return;
@@ -108,14 +110,13 @@ export function hideInCopy(
   pattern: RegExp,
   replacement: string,
   name?: string,
-  seen: Set<object> = new Set()
+  seen: Seen = new Map()
 ): { value: unknown; count: number } {
   if (!isListOrRecord(value)) {
     const hidden = replaceMatches(asWritten(value), name, pattern, replacement);
     return hidden.count > 0 ? hidden : { value, count: 0 };
   }
-  if (seen.has(value)) return { value, count: 0 };
-  seen.add(value);
+  if (wasRead(value, name, seen)) return { value, count: 0 };
 
   let total = 0;
   const hide = (item: unknown, itemName?: string): unknown => {
@@ -132,25 +133,40 @@ export function hideInCopy(
   }
 
   const entries = Object.entries(value).map(([key, item]) => (
-    [ONE_WORD.test(key) ? key : hide(key) as string, hide(item, key)] as const
+    [key, ONE_WORD.test(key) ? key : hide(key) as string, hide(item, key)] as const
   ));
   if (total > 0) replaceFields(value, entries);
   return { value, count: total };
 }
 
-function isListOrRecord(value: unknown): value is object {
+/** A list is read again under another name, because the name is the label of its items. */
+function wasRead(value: object, name: string | undefined, seen: Seen): boolean {
+  const label = Array.isArray(value) ? name : undefined;
+  const labels = seen.get(value) ?? new Set();
+  if (labels.has(label)) return true;
+  seen.set(value, labels.add(label));
+  return false;
+}
+
+export function isListOrRecord(value: unknown): value is object {
   return typeof value === 'object' && value !== null
     && !(value instanceof Date) && !ArrayBuffer.isView(value);
 }
 
-/** Numbers names that are now the same, so that no value gets lost. */
-function replaceFields(record: object, entries: (readonly [string, unknown])[]): void {
-  for (const key of Object.keys(record)) Reflect.deleteProperty(record, key);
+/** Numbers a hidden name that another field already has, so that no value gets lost. */
+function replaceFields(record: object, entries: (readonly [key: string, name: string, value: unknown])[]): void {
+  const taken = new Set(Object.keys(record));
   const repeats = new Map<string, number>();
-  for (const [name, value] of entries) {
-    const repeat = (repeats.get(name) ?? 0) + 1;
-    repeats.set(name, repeat);
-    setField(record, repeat === 1 ? name : `${name} ${repeat}`, value);
+  for (const key of taken) Reflect.deleteProperty(record, key);
+  for (const [key, name, value] of entries) {
+    let free = name;
+    while (name !== key && taken.has(free)) {
+      const repeat = (repeats.get(name) ?? 1) + 1;
+      repeats.set(name, repeat);
+      free = `${name} ${repeat}`;
+    }
+    taken.add(free);
+    setField(record, free, value);
   }
 }
 

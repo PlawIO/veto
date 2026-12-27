@@ -478,6 +478,25 @@ class TestStructuredResults:
         ]
         assert checked.redactions == 3
 
+    async def test_keeps_every_value_when_a_hidden_name_is_already_taken(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+        result = {"ann@example.com": 1, "[hidden]": 2, "[hidden] 2": 3, "bo@example.com": 4}
+
+        assert veto.validate_output("any_tool", result).output == {
+            "[hidden] 3": 1,
+            "[hidden]": 2,
+            "[hidden] 2": 3,
+            "[hidden] 4": 4,
+        }
+
+    async def test_counts_each_name_of_a_list_that_stands_in_two_fields(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", r"mrn:\s*\d{8}")
+        numbers = ["00123456"]
+
+        checked = veto.validate_output("any_tool", {"other": numbers, "mrn": numbers})
+
+        assert checked.output == {"other": ["00123456"], "mrn": ["[hidden]"]}
+
     async def test_keeps_the_type_of_a_dict(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
         result = defaultdict(list, {"ann@example.com": ["bo@example.com"]})
@@ -548,6 +567,21 @@ class TestStructuredResults:
         assert checked.decision == "block"
         assert checked.output is None
         assert checked.reason == "Veto couldn't hide what this rule found in the result: A rule for results"
+
+    async def test_holds_back_what_it_can_only_redact_in_part(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
+
+        checked = veto.validate_output("any_tool", {"email": "bo@example.com", "greeting": Greeting(user="ann")})
+
+        assert checked.decision == "block"
+        assert checked.output is None
+
+    async def test_shows_a_replacement_that_the_pattern_finds_too(self, tmp_path: Path) -> None:
+        veto = await _with_rule(tmp_path, "redact", "matches", "[a-z]{6,}")
+
+        checked = veto.validate_output("any_tool", {"keys": {"abcdefgh", "ijklmnop"}, "one": "qrstuvwx yz"})
+
+        assert checked.output == {"keys": {"[hidden]"}, "one": "[hidden] yz"}
 
     @pytest.mark.parametrize("mode", ["log", "shadow"])
     async def test_log_and_shadow_mode_only_warn(self, tmp_path: Path, mode: str) -> None:
