@@ -1,5 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { savePolicyBesideOthers } from '../policy-paths.js';
 import { executeReplInput, startRepl } from '../repl.js';
 import {
   createReplSessionContext,
@@ -85,29 +86,17 @@ function getSelectedToolName(state: StudioState): string | null {
 }
 
 function buildWizardPrompt(state: StudioState): string {
-  const toolName = getSelectedToolName(state) ?? 'tool_call';
+  const toolName = getSelectedToolName(state) ?? '';
   const action = STUDIO_POLICY_ACTIONS[state.wizard.selectedActionIndex] ?? 'block';
-  const thresholdText = state.wizard.thresholdInput.trim();
-  const threshold = Number.parseFloat(thresholdText);
-  const hasThreshold = Number.isFinite(threshold);
+  const threshold = state.wizard.thresholdInput.trim();
 
   const customPrompt = state.wizard.promptInput.trim();
   if (customPrompt) {
     return customPrompt;
   }
 
-  if (hasThreshold) {
-    if (action === 'require_approval') {
-      return `require approval for ${toolName} above ${threshold}`;
-    }
-    return `${action} ${toolName} above ${threshold}`;
-  }
-
-  if (action === 'require_approval') {
-    return `require approval for ${toolName}`;
-  }
-
-  return `${action} ${toolName}`;
+  const instruction = action === 'require_approval' ? 'require approval for' : action;
+  return `${instruction} ${toolName}${threshold ? ` when the amount is over ${threshold}` : ''}`;
 }
 
 function getRuleIdsFromYaml(yaml: string): string[] {
@@ -224,9 +213,9 @@ async function startWizardGeneration(state: StudioState): Promise<void> {
     }
   }
 
-  const prompt = buildWizardPrompt(state);
   const generated = await generatePolicyFromPrompt({
-    prompt,
+    prompt: buildWizardPrompt(state),
+    toolName: getSelectedToolName(state) ?? undefined,
     projectDir: workspaceDir,
     rulesDirectory: context.rulesDir,
     tools: context.discoveredTools,
@@ -237,7 +226,7 @@ async function startWizardGeneration(state: StudioState): Promise<void> {
   const generatedPath = join(context.rulesDir, 'studio.generated.yaml');
   state.wizard.generatedYaml = generated.yaml;
   state.wizard.generatedSavePath = generatedPath;
-  state.wizard.generatedWarnings = generated.warnings;
+  state.wizard.generatedWarnings = [...(generated.notes?.split('\n') ?? []), ...generated.warnings];
   state.wizard.generatedRuleIds = getRuleIdsFromYaml(generated.yaml);
   state.view = 'review';
 }
@@ -249,19 +238,21 @@ async function saveGeneratedPolicy(state: StudioState): Promise<void> {
     return;
   }
 
-  const savePath = resolve(state.wizard.generatedSavePath ?? join(context.rulesDir, 'studio.generated.yaml'));
   const beforeCovered = context.scanReport.summary.covered;
   const beforeTotal = context.scanReport.summary.total;
 
-  mkdirSync(dirname(savePath), { recursive: true });
-  writeFileSync(savePath, state.wizard.generatedYaml, 'utf-8');
+  const saved = savePolicyBesideOthers(
+    resolve(state.wizard.generatedSavePath ?? join(context.rulesDir, 'studio.generated.yaml')),
+    state.wizard.generatedYaml
+  );
   await reloadReplContext(context);
 
   const afterCovered = context.scanReport.summary.covered;
   const afterTotal = context.scanReport.summary.total;
 
   state.messageLines = [
-    `Saved generated policy to ${toRelative(context.projectDir, savePath)}`,
+    `Saved generated policy to ${toRelative(context.projectDir, saved.path)}`,
+    ...(saved.note ? [saved.note] : []),
     `Coverage impact: ${beforeCovered}/${beforeTotal} -> ${afterCovered}/${afterTotal}`,
     `Rules generated: ${state.wizard.generatedRuleIds.length}`,
   ];
@@ -846,7 +837,7 @@ function buildReviewLines(state: StudioState): string[] {
 
   if (state.wizard.generatedWarnings.length > 0) {
     lines.push('');
-    lines.push('Warnings:');
+    lines.push('Notes:');
     lines.push(...state.wizard.generatedWarnings.map((warning) => `- ${warning}`));
   }
 

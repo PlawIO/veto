@@ -75,25 +75,38 @@ veto studio --legacy                     # line-based REPL instead of TUI
 
 ### Generate
 
-Convert a plain-language description into policy YAML. This is the canonical NL-to-YAML command.
+Turn a sentence into a rule.
 
 ```bash
 veto policy generate \
   --tool transfer_funds \
-  --prompt "block transfers over $500 to unverified recipients" \
+  --prompt 'block transfers over $500' \
   --save ./veto/rules/financial.yaml
 
 veto policy generate \
-  --tool send_email \
-  --prompt "only allow emails to @company.com" \
-  --mode-hint deterministic \
-  --target cloud \
+  --tool transfer_funds \
+  --prompt 'ask me about transfers over $200' \
   --json
 ```
 
-`--mode-hint` accepts `auto`, `deterministic`, or `llm`; local generation passes it through to configured endpoints and records review warnings when fallback is used. `--target` accepts `local` (default) or `cloud`.
+Put the sentence in single quotes. In double quotes, your shell reads `$5` as a variable, and Veto gets `00` instead of `$500`.
 
-Keyless local generation tries configured endpoints in order: Veto Cloud via `VETO_API_KEY`, self-hosted `llm.baseUrl`, then kernel/Ollama when kernel mode is configured. If none is available, it uses local deterministic template fallback with warnings to review the YAML. No customer prompt or policy data leaves the machine in fallback. Use `--no-template-fallback` to fail instead of falling back; `--demo-template` remains a compatibility alias.
+Without `--save`, the rule goes into your rules folder as `transfer-funds.generated.yaml`. If a different policy already has that name, both are kept and the new one is saved as `transfer-funds-2.generated.yaml`. A saved rule applies at once. When several rules match a call, a block wins over an approval, and an approval wins over an allow.
+
+Veto uses the first endpoint you have configured: Veto Cloud with `VETO_API_KEY`, your own server with `llm.baseUrl`, or a kernel model in kernel mode. Without one it reads the sentence itself, and nothing leaves your machine. It understands limits on an amount, commands and whole tools:
+
+| Sentence                               | What the rule does                               |
+| -------------------------------------- | ------------------------------------------------ |
+| `block refunds over $500`              | Blocks calls with an `amount` over 500           |
+| `allow refunds up to $100`             | Blocks calls with an `amount` over 100           |
+| `refunds over $200 need a manager`     | Asks for approval when `amount` is over 200      |
+| `block rm -rf`                         | Blocks a `command` that contains `rm -rf`        |
+| `block "git push --force"`             | Blocks a `command` that contains that text       |
+| `block delete_user`                    | Blocks every call to `delete_user`               |
+
+It writes a rule only when it understands every word. For anything else it saves nothing, exits with an error and names the part it doesn't understand, such as `"@company.com"` in `only allow emails to @company.com`. Write that rule as YAML, or configure an endpoint.
+
+`--mode-hint` accepts `auto`, `deterministic`, or `llm` and is passed on to the endpoint. `--target` accepts `local` (default) or `cloud`. With `--no-template-fallback`, the command fails when there is no endpoint. `--demo-template` is still accepted and changes nothing.
 
 ### Apply
 
@@ -240,7 +253,7 @@ veto mcp init --output ./veto/mcp.config.yaml --json
 
 ## Learn
 
-Observe live tool calls and generate deterministic policies from observed behavior. Reads newline-delimited JSON from stdin.
+Write rules from calls your agent has already made. For each argument, a rule blocks later calls where it looks different: an amount outside the usual range, a value that isn't on the list, a longer text. Give it only calls you would allow again. It reads one JSON object per line from stdin.
 
 ```bash
 cat calls.jsonl | veto learn --runs 100 --output ./veto/rules/learned.yaml
@@ -258,15 +271,15 @@ Input format (one JSON object per line):
 | ------------ | --------------------------- | --------------------------------------------------------- |
 | `--runs`     | --                          | Stop after N observed calls (required if no `--duration`) |
 | `--duration` | --                          | Stop after duration: `30s`, `10m`, `1h`, `500ms`          |
-| `--output`   | `./veto/rules/learned.yaml` | Output path for generated YAML                            |
-| `--margin`   | `0.1`                       | Boundary margin (0-1) for numeric/string constraints      |
+| `--output`   | `learned.yaml` in your rules folder | File to write. An existing file is replaced only when you name it here |
+| `--margin`   | `0.1`                       | How far values may go past what was seen (0-1)            |
 
 ## Compile
 
 Compatibility command for older NL-to-YAML workflows. Prefer `veto policy generate`; `compile` now uses the same shared local generation stack by default and preserves legacy provider behavior when `--provider` is passed or provider environment variables are configured.
 
 ```bash
-veto compile --input "block external emails" --output ./veto/rules/
+veto compile --input 'block transfer_funds over $1000' --output ./veto/rules/
 veto compile --file ./policy.txt --output ./veto/rules/compiled.yaml
 veto compile --file ./policy.txt --output ./rules/ --provider anthropic --model claude-sonnet-4-5-20250929
 ```
@@ -279,7 +292,7 @@ veto compile --file ./policy.txt --output ./rules/ --provider anthropic --model 
 | `--provider` | optional legacy  | `openai`, `anthropic`, `gemini`, or `openrouter` |
 | `--model`    | provider default | Model to use for compilation                     |
 
-Provider auto-detection checks environment variables in order: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`. Without those provider env vars, `compile` is keyless and uses the policy-as-prose fallback behavior described under `policy generate`.
+Provider auto-detection checks environment variables in order: `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`. Without those provider env vars, `compile` works like `policy generate`: it needs no key, and writes rules only when it understands the whole text. Name the tool in the text. With a directory as `--output`, an earlier `compiled.yaml` is kept.
 
 ## Replay
 

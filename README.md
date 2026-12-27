@@ -44,7 +44,7 @@ npx --package veto-cli@latest veto policy generate --tool bash --prompt "block r
 node examples/60-second-denied-call/denied-call.mjs
 ```
 
-This path is local-only: no provider SDK or API key is required. For prose generation, Veto tries configured cloud/self-hosted/kernel endpoints first, then uses a local deterministic template fallback with review warnings; in fallback, no prompt or policy data leaves your machine.
+This path is local-only: no provider SDK or API key is required. To turn a sentence into a rule, Veto uses Veto Cloud or your own model endpoint when one is configured. Otherwise it reads the sentence itself, and nothing leaves your machine. It writes a rule only when it understands every word. Otherwise it names the part it doesn't understand.
 
 For a finance-style irreversible action demo with portable receipts:
 
@@ -119,11 +119,13 @@ npx --package veto-cli@latest veto init
 
 `npx --package veto-cli@latest veto init` creates `./veto/veto.config.yaml` and `./veto/rules/defaults.yaml`. The default local rules are strict and include deterministic denials for sensitive paths and destructive shell commands.
 
-Prefer prose for new rules, then review the generated YAML:
+Describe a new rule in a sentence, then review the YAML it turns into:
 
 ```bash
-npx --package veto-cli@latest veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml
+npx --package veto-cli@latest veto policy generate --tool transfer_funds --prompt 'block transfers over $1,000'
 ```
+
+Keep the single quotes. In double quotes, your shell reads `$1` as a variable and drops it. The rule is saved in your rules folder and applies at once. You can also write one yourself:
 
 ```yaml
 # veto/rules/transfers.yaml

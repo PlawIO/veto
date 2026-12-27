@@ -40,21 +40,26 @@ npx -y --package veto-cli@latest veto init
 ```bash
 npx -y --package veto-cli@latest veto policy generate \
   --tool approve_invoice \
-  --prompt "do not approve invoices above 50 dollars" \
+  --prompt 'do not approve invoices above $50' \
   --mode-hint deterministic \
   --save ./veto/rules/approve-invoice-over-50.generated.yaml \
   --json
 ```
 
-Keyless local generation tries configured cloud/self-hosted/kernel endpoints first, then uses local deterministic template fallback with warnings. In fallback, no prompt or policy data leaves the machine. Use `--no-template-fallback` if strict endpoint-only behavior is required.
+Put the prompt in single quotes. In double quotes, the shell turns `$50` into `0`.
 
-3. If semantics are too broad for strict constraints, use LLM generation explicitly:
+The command uses a configured cloud, self-hosted or kernel endpoint first. Without one, Veto reads the sentence itself and no data leaves the machine. It then writes a rule only when it understands every word. Otherwise it saves nothing, exits with code 1 and names the part it doesn't understand. Don't drop that part to get a rule: write the YAML yourself (see `references/policy-patterns.md`), or use an endpoint.
+
+Read `notes` in the output. It says in plain words what each rule does and what it needs, such as an argument called `amount`.
+
+3. If semantics are too broad for strict constraints, use LLM generation explicitly. This needs a configured endpoint:
 
 ```bash
 npx -y --package veto-cli@latest veto policy generate \
   --tool outbound_email \
-  --prompt "deny sending customer data outside approved domains" \
+  --prompt 'deny sending customer data outside approved domains' \
   --mode-hint llm \
+  --no-template-fallback \
   --save ./veto/rules/outbound-email-sensitive.generated.yaml \
   --json
 ```
@@ -96,7 +101,7 @@ Use cloud target for draft creation and review flows without destructive changes
 ```bash
 npx -y --package veto-cli@latest veto policy generate \
   --tool approve_invoice \
-  --prompt "require approval for invoices over 1000" \
+  --prompt 'require approval for invoices over $1000' \
   --target cloud \
   --mode-hint deterministic \
   --json

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   existsSync,
   mkdirSync,
@@ -283,7 +283,7 @@ rules:
     expect(rules.some((rule) => {
       const conditions = Array.isArray(rule.conditions) ? rule.conditions as Array<Record<string, unknown>> : [];
       return rule.action === 'require_approval'
-        && conditions.some((condition) => condition.field === 'portfolio.open_count' && condition.operator === 'greater_than' && condition.value === 3);
+        && conditions.some((condition) => condition.field === 'portfolio.open_count' && condition.operator === 'greater_than_or_equal' && condition.value === 3);
     })).toBe(true);
   });
 
@@ -508,6 +508,19 @@ studio:
     expect(saveLine).toBeTruthy();
     const savedPath = saveLine?.replace('Saved generated rules to ', '').trim();
     expect(savedPath ? existsSync(savedPath) : false).toBe(true);
+  });
+
+  it('asks nothing and saves nothing when a sentence is only partly understood', async () => {
+    writeFixture('src/agent.ts', "const transfer = tool({ name: 'transfer_funds', execute: async ({ amount }) => amount });\n");
+    writeFixture('veto/veto.config.yaml', 'version: "1.0"\nvalidation:\n  mode: "local"\n');
+
+    const context = await createReplSessionContext(TEST_DIR);
+    const ask = vi.fn(async () => 'y');
+
+    await expect(executeReplInput('block transfer_funds over $25000 to unverified recipients', context, { ask }))
+      .rejects.toThrow('Veto doesn\'t understand "unverified recipients".');
+    expect(ask).not.toHaveBeenCalled();
+    expect(existsSync(join(TEST_DIR, 'veto/rules'))).toBe(false);
   });
 
   it('routes natural language what-if prompts to simulation', async () => {

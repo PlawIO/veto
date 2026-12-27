@@ -9,6 +9,7 @@ import {
   validateGeneratedYaml,
 } from './repl-generate.js';
 import { createReplSessionContext } from './repl-context.js';
+import { readRulesLocation, savePolicyBesideOthers } from './policy-paths.js';
 
 const DEFAULT_CLOUD_BASE_URL = 'https://api.veto.so';
 const DEVICE_POLL_INTERVAL_SECONDS = 5;
@@ -62,6 +63,8 @@ interface PolicyGenerateCommandOptions {
   modeHint?: 'auto' | 'deterministic' | 'llm';
   target: 'local' | 'cloud';
   savePath?: string;
+  /** Set when nobody chose the path. A different policy that is already there then keeps its file. */
+  keepOthers?: boolean;
   demoTemplate?: boolean;
   allowTemplateFallback?: boolean;
 }
@@ -355,6 +358,7 @@ export async function runPolicyGenerateCommand(
   yaml: string;
   ruleCount: number;
   mode?: string;
+  notes?: string;
   warnings: string[];
   savedTo?: string;
 }>> {
@@ -386,8 +390,14 @@ export async function runPolicyGenerateCommand(
       let savedTo: string | undefined;
       if (options.savePath) {
         savedTo = resolve(projectDir, options.savePath);
-        mkdirSync(resolve(savedTo, '..'), { recursive: true });
-        writeFileSync(savedTo, generated.yaml, 'utf-8');
+        if (options.keepOthers) {
+          const saved = savePolicyBesideOthers(savedTo, generated.yaml);
+          savedTo = saved.path;
+          if (saved.note) warnings.push(saved.note);
+        } else {
+          mkdirSync(resolve(savedTo, '..'), { recursive: true });
+          writeFileSync(savedTo, generated.yaml, 'utf-8');
+        }
       }
 
       return ok({
@@ -397,6 +407,7 @@ export async function runPolicyGenerateCommand(
         yaml: generated.yaml,
         ruleCount: getRuleCount(parsed),
         mode: generated.mode,
+        notes: generated.notes,
         warnings,
         savedTo,
       });
@@ -500,7 +511,7 @@ export async function runPolicyApplyCommand(
   const rules = Array.isArray(parsedPolicy.rules) ? parsedPolicy.rules : [];
 
   if (options.target === 'local') {
-    const rulesDir = resolve(projectDir, 'veto', 'rules');
+    const { rulesDir } = readRulesLocation(resolve(projectDir, 'veto'));
     const targetFile = resolve(rulesDir, basename(sourceFile));
 
     if (targetFile !== sourceFile) {
@@ -1033,5 +1044,5 @@ export function resolvePolicySavePath(projectDir: string, toolName: string, expl
     return resolve(projectDir, explicitPath);
   }
 
-  return resolve(projectDir, 'veto', 'rules', toRuleFileName(toolName));
+  return resolve(readRulesLocation(resolve(projectDir, 'veto')).rulesDir, toRuleFileName(toolName));
 }

@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { init } from './init.js';
-import { Observer, PolicyGenerator, parseDuration, policiesToYaml } from './learn.js';
+import { learnedRulesToYaml, Observer, PolicyGenerator, parseDuration } from './learn.js';
 import { runTests } from '../testing/runner.js';
 import { computeChainHash, GENESIS_HASH } from '../audit/chain.js';
 import { colors } from './colors.js';
@@ -32,6 +32,7 @@ import { agentConfig, agentInit, agentPolicyAdd, agentPolicyList, agentScan } fr
 import { formatInstallResult, runInstallCommand } from './install.js';
 import { runMcpConnectCommand, runMcpDoctorCommand, runMcpInitCommand, runMcpServeCommand } from './mcp.js';
 import { runMcpImportCommand } from './mcp-import.js';
+import { readRulesLocation, savePolicyBesideOthers } from './policy-paths.js';
 import { runReceiptsExportCommand, runReceiptsShowCommand, runReceiptsVerifyCommand } from './receipts.js';
 import { startProxyServer } from '../proxy/server.js';
 
@@ -117,7 +118,7 @@ Examples:
   veto init --cloud --api-key veto_sk_xxx
   veto studio --renderer ink
   veto repl --legacy
-  veto policy generate --tool approve_invoice --prompt "do not approve invoices above 50" --save ./veto/rules/invoices.yaml
+  veto policy generate --tool approve_invoice --prompt 'do not approve invoices above $50' --save ./veto/rules/invoices.yaml
   veto policy apply --file ./veto/rules/invoices.yaml --target cloud --json
   veto validate --tool approve_invoice --args '{"amount":120}' --mode local --json
   veto login
@@ -373,7 +374,9 @@ async function runLearn(flags: Record<string, boolean>, values: Record<string, s
     throw new Error('--margin must be a number between 0 and 1');
   }
 
-  const outputPath = resolve(values.output ?? './veto/rules/learned.yaml');
+  const outputPath = values.output
+    ? resolve(values.output)
+    : resolve(readRulesLocation(resolve('veto')).rulesDir, 'learned.yaml');
 
   const observer = new Observer(stopCondition);
   observer.start();
@@ -436,14 +439,20 @@ async function runLearn(flags: Record<string, boolean>, values: Record<string, s
     return 0;
   }
 
-  const yaml = policiesToYaml(policies);
-  mkdirSync(dirname(outputPath), { recursive: true });
-  writeFileSync(outputPath, yaml, 'utf-8');
+  const yaml = learnedRulesToYaml(policies);
+  let saved: { path: string; note?: string } = { path: outputPath };
+  if (values.output) {
+    mkdirSync(dirname(outputPath), { recursive: true });
+    writeFileSync(outputPath, yaml, 'utf-8');
+  } else {
+    saved = savePolicyBesideOthers(outputPath, yaml);
+  }
 
   if (!quiet) {
     console.log('');
     console.log(`Generated ${policies.length} policies from ${observer.callCount} observations.`);
-    console.log(`Output: ${outputPath}`);
+    console.log(`Output: ${saved.path}`);
+    if (saved.note) console.log(saved.note);
     console.log('');
     for (const policy of policies) {
       console.log(`  ${policy.toolName}: ${policy.constraints.length} constraints`);
@@ -487,6 +496,7 @@ async function runPolicyCommand(
       modeHint,
       target,
       savePath,
+      keepOthers: !values.save,
       demoTemplate: flags['demo-template'],
       allowTemplateFallback: !flags['no-template-fallback'],
     });

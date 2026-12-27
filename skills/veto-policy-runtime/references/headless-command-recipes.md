@@ -7,21 +7,22 @@ Use these commands for non-interactive agent workflows.
 ```bash
 npx -y --package veto-cli@latest veto policy generate \
   --tool <tool_name> \
-  --prompt "<policy_intent>" \
+  --prompt '<policy_intent>' \
   --mode-hint deterministic \
   --save ./veto/rules/<tool_name>-<intent>.generated.yaml \
   --json
 ```
 
-Without a configured generation endpoint, this uses local deterministic template fallback with review warnings. No prompt or policy data leaves the machine in fallback. Add `--no-template-fallback` for endpoint-only strict mode.
+Keep the single quotes, or the shell turns `$500` into `00`. Without a configured generation endpoint, Veto reads the sentence itself and no data leaves the machine. When it doesn't understand every word, it saves nothing, exits with code 1 and says which part. Add `--no-template-fallback` for endpoint-only strict mode.
 
 ## Create Policy (LLM-Assisted)
 
 ```bash
 npx -y --package veto-cli@latest veto policy generate \
   --tool <tool_name> \
-  --prompt "<policy_intent>" \
+  --prompt '<policy_intent>' \
   --mode-hint llm \
+  --no-template-fallback \
   --save ./veto/rules/<tool_name>-<intent>.generated.yaml \
   --json
 ```
