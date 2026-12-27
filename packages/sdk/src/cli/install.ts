@@ -40,16 +40,16 @@ function unsafeFailOpenEnabled() {
   return process.env.VETO_HOOK_FAIL_OPEN === '1';
 }
 
-function allowNotConfigured(reason) {
-  process.stderr.write('[veto-hook] ' + reason + '\\n');
-  respond('allow', reason);
+function leaveToClaudeCode(reason) {
+  if (reason) {
+    process.stderr.write('[veto-hook] ' + reason + '\\n');
+  }
+  process.exit(0);
 }
 
 function failClosed(reason) {
   if (unsafeFailOpenEnabled()) {
-    const unsafeReason = reason + ' VETO_HOOK_FAIL_OPEN=1 is set; allowing call unsafely.';
-    process.stderr.write('[veto-hook] ' + unsafeReason + '\\n');
-    respond('allow', unsafeReason);
+    leaveToClaudeCode(reason + ' VETO_HOOK_FAIL_OPEN=1 is set; leaving the call to Claude Code unchecked.');
     return;
   }
 
@@ -79,7 +79,7 @@ async function main() {
   const projectDir = resolve(process.env.CLAUDE_PROJECT_DIR || process.cwd());
   const configPath = resolve(projectDir, 'veto', 'veto.config.yaml');
   if (!existsSync(configPath)) {
-    allowNotConfigured('Veto is not initialized in this project; run npx --package veto-cli@latest veto init to enable enforcement.');
+    leaveToClaudeCode('Veto is not initialized in this project; run npx --package veto-cli@latest veto init to enable enforcement.');
     return;
   }
 
@@ -162,7 +162,12 @@ async function main() {
     return;
   }
 
-  respond('allow', reason || 'Allowed by Veto policy');
+  if (decision === 'allow' && data.ruleId) {
+    respond('allow', reason);
+    return;
+  }
+
+  leaveToClaudeCode();
 }
 
 void main();
@@ -734,6 +739,7 @@ function runClaudeCodeInstall(options: InstallOptions): ClaudeCodeInstallResult 
     messages: [
       hookMessage,
       `Claude settings ${settings.updated ? 'updated' : 'already current'}: ${settingsPath}`,
+      'The hook runs `veto`, so install it with `npm install --global veto-cli` if you have not.',
       'Run `npx --package veto-cli@latest veto init` if this project does not have local policies yet.',
       `Uninstall: ${uninstallHint}`,
     ],

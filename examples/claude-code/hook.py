@@ -7,11 +7,14 @@ to veto-guardd, and emits the JSON response Claude Code expects on stdout.
 
 Mapping of Veto decisions → Claude Code permission decisions:
 
-    decision=allow              → permissionDecision="allow"   (no prompt, run)
     decision=deny               → permissionDecision="deny"    (block + reason)
     decision=require_approval   → permissionDecision="ask"     (Claude Code's
                                                                 permission prompt
                                                                 surfaces to user)
+    decision=allow, by a rule   → permissionDecision="allow"   (no prompt, run)
+    decision=allow, no rule     → no output                    (Claude Code asks
+                                                                as it would
+                                                                without Veto)
 
 Configured in .claude/settings.json (see settings.example.json beside this).
 """
@@ -109,8 +112,8 @@ def main() -> None:
         respond("deny", reason or "Blocked by Veto policy")
     elif decision == "require_approval":
         respond("ask", reason or "Veto policy requires approval")
-    else:
-        respond("allow")
+    elif decision == "allow" and result.get("rule_id"):
+        respond("allow", reason)
 
 
 if __name__ == "__main__":

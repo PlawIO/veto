@@ -41,13 +41,16 @@ npx --package veto-cli@latest veto policy generate --tool bash --prompt "block r
 npx --package veto-cli@latest veto guard check --tool bash --args '{"command":"rm -rf /tmp/demo"}' --json
 ```
 
-Install Veto directly into developer tools:
+Install Veto directly into developer tools. They run `veto` and `veto-mcp-proxy` themselves, so install both commands first:
 
 ```bash
-npx --package veto-cli@latest veto install claude-code
-npx --package veto-cli@latest veto install cursor
-npx --package veto-cli@latest veto install codex
+npm install --global veto-cli
+veto install claude-code
+veto install cursor
+veto install codex
 ```
+
+In Claude Code, Veto blocks what your rules block and asks you about what needs approval. A call no rule covers still goes through Claude Code's own permission prompts, and only a rule with `action: allow` skips them.
 
 `Veto.init()` and `.wrap()` are advanced/internal-facing SDK APIs; new app integrations should start with `protect(tools)`.
 

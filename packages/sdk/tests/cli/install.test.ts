@@ -30,7 +30,7 @@ function runClaudeHook(
     },
   });
   expect(result.status).toBe(0);
-  const parsed = JSON.parse(result.stdout) as {
+  const parsed = (result.stdout ? JSON.parse(result.stdout) : {}) as {
     hookSpecificOutput?: {
       permissionDecision?: string;
       permissionDecisionReason?: string;
@@ -112,15 +112,38 @@ describe('install cli commands', () => {
     expect(readFileSync(settingsPath, 'utf-8')).toBe(afterFirst);
   });
 
-  it('allows missing Veto config bootstrap from the Claude hook', () => {
+  it('leaves calls to Claude Code while Veto is not set up', () => {
     const projectDir = tmpDir('claude-hook-bootstrap');
     const installed = runInstallCommand({ target: 'claude-code', directory: projectDir });
     expect(installed.ok).toBe(true);
 
     const result = runClaudeHook(projectDir, '{not-json');
 
-    expect(result.decision).toBe('allow');
-    expect(result.reason).toContain('Veto is not initialized');
+    expect(result.decision).toBe('');
+    expect(result.stderr).toContain('Veto is not initialized');
+  });
+
+  it.each([
+    ['no rule covers', { decision: 'allow' }, ''],
+    ['a rule allows', { decision: 'allow', reason: 'Reading is fine', ruleId: 'allow-status' }, 'allow'],
+    ['a rule blocks', { decision: 'deny', reason: 'No recursive deletes', ruleId: 'no-rm-rf' }, 'deny'],
+    ['needs approval', { decision: 'require_approval', reason: 'Ask before a push', ruleId: 'ask-push' }, 'ask'],
+  ])('answers Claude Code for a call that %s', (caseName, data, expected) => {
+    const projectDir = tmpDir(`claude-hook-${caseName.replace(/\s+/g, '-')}`);
+    const installed = runInstallCommand({ target: 'claude-code', directory: projectDir });
+    expect(installed.ok).toBe(true);
+    mkdirSync(join(projectDir, 'veto'), { recursive: true });
+    writeFileSync(join(projectDir, 'veto', 'veto.config.yaml'), 'rules:\n  directory: ./rules\n', 'utf-8');
+    const guardCli = join(projectDir, 'bin', 'guard-cli');
+    const answer = JSON.stringify(JSON.stringify({ ok: true, data }) + '\n');
+    writeExecutable(guardCli, `#!/usr/bin/env node\nprocess.stdout.write(${answer});\n`);
+
+    const result = runClaudeHook(projectDir, JSON.stringify({ tool_name: 'Bash', tool_input: {} }), {
+      VETO_CLI: guardCli,
+    });
+
+    expect(result.decision).toBe(expected);
+    expect(result.reason).toContain(expected && data.ruleId);
   });
 
   it('fails closed from the Claude hook when Veto is configured but broken', () => {
@@ -167,8 +190,8 @@ describe('install cli commands', () => {
       VETO_CLI: errorCli,
       VETO_HOOK_FAIL_OPEN: '1',
     });
-    expect(unsafeOptIn.decision).toBe('allow');
-    expect(unsafeOptIn.reason).toContain('VETO_HOOK_FAIL_OPEN=1');
+    expect(unsafeOptIn.decision).toBe('');
+    expect(unsafeOptIn.stderr).toContain('VETO_HOOK_FAIL_OPEN=1');
   });
 
   it('does not overwrite custom Claude hook without --force', () => {

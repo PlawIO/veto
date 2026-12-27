@@ -16,7 +16,6 @@ Analogous commands should use the owned `veto-cli` package form:
 
 ```bash
 npx --package veto-cli@latest veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml
-npx --package veto-cli@latest veto install claude-code
 ```
 
 ## Local policy quick start

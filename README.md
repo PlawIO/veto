@@ -56,14 +56,17 @@ node packages/sdk/dist/cli/bin.js receipts verify examples/finance-grade-agent/d
 
 The demo runs local policy for an AP/procurement/refund workflow: one action is allowed, one is denied, one requires approval, and all three decisions are written as an offline-verifiable `veto.receipt/1` chain.
 
-Install Veto into developer tools and MCP clients:
+Install Veto into developer tools and MCP clients. They run `veto` and `veto-mcp-proxy` themselves, so install both commands first:
 
 ```bash
-npx --package veto-cli@latest veto install claude-code
-npx --package veto-cli@latest veto install cursor
-npx --package veto-cli@latest veto install codex
+npm install --global veto-cli
+veto install claude-code
+veto install cursor
+veto install codex
 veto-mcp-proxy --config ./veto/mcp.config.yaml
 ```
+
+In Claude Code, Veto blocks what your rules block and asks you about what needs approval. A call no rule covers still goes through Claude Code's own permission prompts, and only a rule with `action: allow` skips them.
 
 ## Runtime adapter matrix
 

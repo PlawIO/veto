@@ -24,11 +24,12 @@ in your terminal as the agent works.
 
 Decision mapping:
 
-| Veto decision      | Claude Code permission | Effect                                 |
-| ------------------ | ---------------------- | -------------------------------------- |
-| `allow`            | `allow`                | Runs without prompting                 |
-| `deny`             | `deny`                 | Blocked; reason shown to Claude        |
-| `require_approval` | `ask`                  | Claude Code surfaces its permission UI |
+| Veto decision            | Claude Code permission | Effect                                    |
+| ------------------------ | ---------------------- | ----------------------------------------- |
+| `deny`                   | `deny`                 | Blocked; reason shown to Claude           |
+| `require_approval`       | `ask`                  | Claude Code surfaces its permission UI    |
+| `allow`, by a rule       | `allow`                | Runs without prompting                    |
+| `allow`, no rule applies | none                   | Claude Code asks as it would without Veto |
 
 ## Quickstart — Docker (recommended for a clean demo)
 
