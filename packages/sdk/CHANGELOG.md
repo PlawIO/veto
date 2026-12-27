@@ -1,5 +1,11 @@
 # veto-sdk
 
+## 2.15.1
+
+### Patch Changes
+
+- [#268](https://github.com/PlawIO/veto/pull/268) [`e5503b5`](https://github.com/PlawIO/veto/commit/e5503b50fade312b4d0ad66991c9fff1b34fcc62) Thanks [@yazcaleb](https://github.com/yazcaleb)! - `veto install claude-code` no longer turns off Claude Code's permission prompts. The hook approved every call your rules didn't stop, even in a project where Veto wasn't set up, so Claude Code ran those calls without asking you. Now it approves a call only when one of your rules has `action: allow`, and Claude Code asks about the rest as it would without Veto. If you have the hook already, run `veto install claude-code --force` to replace it.
+
 ## 2.15.0
 
 ### Minor Changes

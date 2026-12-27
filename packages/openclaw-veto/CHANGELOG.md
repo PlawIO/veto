@@ -1,5 +1,12 @@
 # openclaw-veto
 
+## 0.2.23
+
+### Patch Changes
+
+- Updated dependencies [[`e5503b5`](https://github.com/PlawIO/veto/commit/e5503b50fade312b4d0ad66991c9fff1b34fcc62)]:
+  - veto-sdk@2.15.1
+
 ## 0.2.22
 
 ### Patch Changes
