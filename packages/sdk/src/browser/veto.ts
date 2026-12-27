@@ -1,4 +1,4 @@
-import type { InnerCall, SchemaReader, ValidationContext, ValidationResult } from '../types/config.js';
+import type { CallProgress, InnerCall, SchemaReader, ValidationContext, ValidationResult } from '../types/config.js';
 import type { FeedProvider, OutputRule, Rule, RuleSeverity } from '../rules/types.js';
 import { createLogger, type Logger } from '../utils/logger.js';
 import { generateId, generateToolCallId } from '../utils/id.js';
@@ -14,7 +14,7 @@ import {
 import { evaluateRateLimits } from '../rate-limiting/evaluator.js';
 import { compile, evaluate, EvaluationError } from '../compiler/index.js';
 import type { ASTNode } from '../compiler/index.js';
-import { HistoryTracker, type HistoryStats } from '../core/history.js';
+import { CallHistory, type HistoryStats } from '../core/call-history.js';
 import { BudgetTracker, describeBudgetProblem, type BudgetStatus } from '../core/budget.js';
 import { createBlockedOutput, OutputValidator, type OutputValidationResult } from '../core/output-validator.js';
 import { ToolCallDeniedError } from '../core/interceptor.js';
@@ -260,7 +260,7 @@ export class Veto {
   private readonly customContext?: Record<string, unknown>;
   private readonly feedProvider?: FeedProvider;
   private readonly validationEngine: ValidationEngine;
-  private readonly historyTracker: HistoryTracker;
+  private readonly historyTracker: CallHistory;
   private readonly budgetTracker: BudgetTracker | null;
   private readonly budgetProblem?: string;
   private readonly outputValidator: OutputValidator;
@@ -314,7 +314,7 @@ export class Veto {
     this.onApprovalRequired = options.onApprovalRequired;
     this.onDecisionMade = options.onDecisionMade;
 
-    this.historyTracker = new HistoryTracker({
+    this.historyTracker = new CallHistory({
       maxSize: 100,
       logger: this.logger,
     });
@@ -637,25 +637,16 @@ export class Veto {
         }
       }
 
-      const isCounted = context.previousArguments !== undefined
-        && this.matchedBefore(rule, this.buildEvaluationContext(toolName, context.previousArguments, context));
-      if (rule.rate_limits && rule.rate_limits.length > 0 && !isCounted) {
-        const rateLimitDenial = await evaluateRateLimits(
-          rule.rate_limits,
-          {
-            agentId: this.resolveAgentId(context),
-            userId: this.resolveUserId(context),
-            sessionId: this.resolveSessionId(context),
-          },
-          toolName,
-          this.logger,
-        );
-        if (rateLimitDenial !== null) {
-          return this.applyRule(toolName, rule, 'deny', rateLimitDenial, source);
+      let reason = unread ?? describeMatch(rule, evaluationContext);
+      if (unread === undefined && rule.rate_limits && rule.rate_limits.length > 0) {
+        const overLimit = await this.countCall(rule, rule.rate_limits, context);
+        // A rule that allows calls up to a limit stops the ones over it. Any other rule is only about the ones over it.
+        if (overLimit === null && rule.action !== 'allow') continue;
+        if (overLimit !== null && rule.action === 'allow') {
+          return this.applyRule(toolName, rule, 'deny', overLimit, source);
         }
+        reason = overLimit ?? reason;
       }
-
-      const reason = unread ?? describeMatch(rule, evaluationContext);
 
       if (rule.action === 'block') {
         return this.applyRule(toolName, rule, 'deny', reason, source);
@@ -688,6 +679,35 @@ export class Veto {
     }
 
     return { decision: 'allow' };
+  }
+
+  /** Counts the call for the rule's rate limits, once. Returns why it goes over one, or null. */
+  private async countCall(
+    rule: Rule,
+    rateLimits: NonNullable<Rule['rate_limits']>,
+    context: ValidationContext
+  ): Promise<string | null> {
+    const { toolName, previousArguments, progress } = context;
+    const counted = progress?.rateLimits;
+    if (counted?.has(rule)) return counted.get(rule) ?? null;
+
+    const wasCounted = previousArguments !== undefined
+      && this.matchedBefore(rule, this.buildEvaluationContext(toolName, previousArguments, context));
+    if (wasCounted) return null;
+
+    const overLimit = await evaluateRateLimits(
+      rateLimits,
+      {
+        agentId: this.resolveAgentId(context),
+        userId: this.resolveUserId(context),
+        sessionId: this.resolveSessionId(context),
+      },
+      toolName,
+      this.logger,
+      rule.id,
+    );
+    counted?.set(rule, overLimit);
+    return overLimit;
   }
 
   private matchesConditions(rule: Rule, evaluationContext: Record<string, unknown>): boolean {
@@ -804,8 +824,7 @@ export class Veto {
     args: Record<string, unknown>,
     context: GuardContext,
     source: 'guard' | 'interceptor',
-    inner?: InnerCall,
-    readCall?: SchemaReader
+    { inner, readCall, progress }: { inner?: InnerCall; readCall?: SchemaReader; progress?: CallProgress } = {}
   ): Promise<Pick<AggregatedValidationResult, 'finalArguments' | 'filledArguments' | 'isCurrent'> & { guardResult: GuardResult }> {
     const start = Date.now();
     const validationContext: ValidationContext = {
@@ -820,6 +839,7 @@ export class Veto {
       role: this.resolveRole(context),
       source,
       previousArguments: inner?.previousArguments,
+      progress,
       readCall,
     };
 
@@ -910,7 +930,7 @@ export class Veto {
       onlyRecords: this.onlyRecords,
       logger: this.logger,
       needsNames: (toolName) => readsArgumentNames(this.getRulesForTool(toolName)),
-      check: async ({ toolName, arguments: callArgs, inner, readCall }) => {
+      check: async ({ toolName, arguments: callArgs, progress, inner, readCall }) => {
         const callId = generateToolCallId();
         const validationContext: ValidationContext = {
           toolName,
@@ -931,7 +951,7 @@ export class Veto {
           agentId: this.agentId,
           userId: this.userId,
           role: this.role,
-        }, 'interceptor', inner, readCall);
+        }, 'interceptor', { inner, readCall, progress });
 
         if (guardResult.decision === 'deny' && guardResult.shadow !== true) {
           this.budgetTracker?.releaseReservation(reservation);
