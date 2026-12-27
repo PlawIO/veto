@@ -30,4 +30,3 @@ Highest impact is silent fail-open: destructive tool calls, money movement, file
 - `validation.failMode: 'open'`, `allowAllOnInitError`, and `VETO_HOOK_FAIL_OPEN=1` are explicit unsafe compatibility opt-ins; flag only if defaulted or hidden.
 - Tests, examples, fixtures, policy packs, and generated DeepSec data intentionally contain blocked commands, fake tokens, dangerous tool names, and invalid payloads.
 - Local template fallback for policy generation is intentional when cloud/custom LLM generation is unavailable, but it must produce warnings and validated YAML.
-- Self-host docs and Docker examples expose localhost/dev endpoints by design; production BYOC artifacts should remain outbound-only and avoid cross-account privileges.

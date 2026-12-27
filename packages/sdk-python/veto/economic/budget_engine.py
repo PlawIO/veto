@@ -45,8 +45,7 @@ class LocalBudgetEngine:
             if budget.scope != "session":
                 self._logger.warn(
                     "LocalBudgetEngine only supports session scope — "
-                    f"ignoring {budget.scope} budget. Use Veto Cloud for "
-                    "agent/user/global scopes.",
+                    f"ignoring {budget.scope} budget.",
                     {"scope": budget.scope, "window": budget.window},
                 )
                 continue

@@ -150,7 +150,6 @@ export const STUDIO_POLICY_ACTIONS = [
 ] as const;
 
 export const STUDIO_SETUP_ACTIONS = [
-  'Configure Cloud',
   'Configure Kernel',
   'Configure Self-Hosted',
   'Back',

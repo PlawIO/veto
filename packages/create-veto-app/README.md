@@ -1,34 +1,38 @@
 # create-veto-app
 
-Scaffold a minimal TypeScript app that starts with `protect(tools)`.
+Starts a new TypeScript app with [Veto](https://github.com/PlawIO/veto) in front of its tools. Veto checks every tool call your AI agent makes against rules you write.
 
 ```bash
-npm create veto-app -- my-agent --template node-ts --pack soc2-lite --yes
-# or
-npx create-veto-app my-agent --template node-ts --pack soc2-lite --yes
+npm create veto-app@latest my-agent -- --yes
+cd my-agent
+npm install
+npm run dev
 ```
 
-The scaffolder creates a tiny Node + TypeScript project, runs `veto init` for local Veto config/rules, and does not run package installation. No `node_modules` or lockfiles are generated.
+The app has one tool, `read_file`, and calls it once. Veto allows the call, and you see the result.
 
-## Options
+## See Veto stop a call
 
-```bash
-create-veto-app <project-dir> [--template node-ts] [--pack <name>] [--cloud] [--api-key <key>] [--yes] [--no-install]
-```
-
-- `--template node-ts`: supported starter template.
-- `--pack <name>`: `none`, `default`, or a built-in Veto pack such as `soc2-lite`.
-- `--cloud`: generate `veto/veto.config.yaml` for Veto Cloud API mode.
-- `--api-key <key>`: writes the key to `veto/veto.config.yaml` and ignores that file in `.gitignore`. Prefer environment variables for shared projects.
-- `--yes`: non-interactive mode. A project directory is required.
-- `--no-install`: accepted for compatibility; installs are not run by default.
-
-Starter compliance packs are policy templates operators must review and tune. They do not make an app compliant.
-
-Generated apps use the public SDK entrypoint first:
+The starter rules keep `read_file` out of `/etc`. In `src/index.ts`, ask for a file in there:
 
 ```ts
-import { protect } from "veto-sdk";
-
-const safeTools = await protect(tools);
+const result = await readFile.handler({ path: "/etc/passwd" });
 ```
+
+Run the app again. The last line shows the reason:
+
+```text
+Veto denied read_file: Tool call denied: read_file - Prevent access to sensitive system directories
+```
+
+## Make it yours
+
+- **`src/index.ts`** holds your tools. Put your own code in `handler`.
+- **`veto/rules/defaults.yaml`** holds the rules. The [rule format](https://docs.veto.so/docs/rules/yaml-format) shows how to write one.
+- **`--pack coding-agent`** starts from [rules for one kind of agent](https://docs.veto.so/docs/rules/policy-packs) instead of the starter rules.
+
+With pnpm, run `pnpm create veto-app@latest my-agent --yes`. With Bun, `bun create veto-app@latest my-agent --yes`. To add Veto to an app you already have, follow the [Quick start](https://docs.veto.so/docs/getting-started/quick-start).
+
+## License
+
+[Apache 2.0](https://github.com/PlawIO/veto/blob/master/LICENSE). Veto is made by [Plaw](https://plaw.io).

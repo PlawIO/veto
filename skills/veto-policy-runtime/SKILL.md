@@ -1,146 +1,141 @@
 ---
 name: veto-policy-runtime
 description: >
-  Create and apply new Veto policies safely for AI agents using deterministic
-  rules first, with optional LLM-assisted generation when needed. Use this when
-  you must add guardrails without editing or deleting existing policies.
+  Put Veto in front of a project's agent tools, and write, try and test its
+  rules. Use this when someone asks to limit, block or approve what an AI agent
+  may do in their project.
 license: Apache-2.0
-compatibility: Requires `veto-cli` and a project-local `veto/` config directory.
+compatibility: Needs Node.js 20 or later for the veto command. The project can be TypeScript or Python.
 ---
 
-# Veto Policy Runtime
+# Veto
 
-This skill makes Veto policy authoring agent-native and safe-by-default.
+Veto checks every tool call an AI agent makes against rules in the project's `veto/` folder. A call that breaks a rule never runs. Everything runs on this machine, without an account or an API key.
 
-## Use This Skill When
+## Rules for you
 
-- You need to add a new policy for one or more tools.
-- You need deterministic enforcement in local runtime.
-- You want optional LLM-assisted policy generation with CLI commands.
-- You must avoid destructive policy operations.
+1. Ask before you change or delete a rule that's already there. Put new rules in a new file under `veto/rules/`.
+2. Never loosen a rule to make a call go through. Show the person which rule stopped it.
+3. Never run a tool another way after Veto stopped it.
+4. Try every new rule with one call it should stop and one it should let through.
 
-## Hard Safety Rules
+## 1. Set it up
 
-1. Never delete policy files.
-2. Never modify existing policy files in place.
-3. Create new policy files under `veto/rules/` only.
-4. Do not call delete/update policy APIs in cloud workflows.
-5. If asked to "change" a policy, create a new superseding policy file and explain precedence.
-
-## Default Workflow (Create-Only)
-
-1. Ensure project is initialized:
+For TypeScript:
 
 ```bash
+npm install veto-sdk
 npx -y --package veto-cli@latest veto init
 ```
 
-2. Generate policy from natural language (deterministic bias):
+For Python:
 
 ```bash
-npx -y --package veto-cli@latest veto policy generate \
-  --tool approve_invoice \
-  --prompt 'do not approve invoices above $50' \
-  --mode-hint deterministic \
-  --save ./veto/rules/approve-invoice-over-50.generated.yaml \
-  --json
+pip install veto
+veto init
 ```
 
-Put the prompt in single quotes. In double quotes, the shell turns `$50` into `0`.
+If there's a `veto/` folder already, skip `init`.
 
-The command uses a configured cloud, self-hosted or kernel endpoint first. Without one, Veto reads the sentence itself and no data leaves the machine. It then writes a rule only when it understands every word. Otherwise it saves nothing, exits with code 1 and names the part it doesn't understand. Don't drop that part to get a rule: write the YAML yourself (see `references/policy-patterns.md`), or use an endpoint.
+## 2. Find out what the agent may do
 
-Read `notes` in the output. It says in plain words what each rule does and what it needs, such as an argument called `amount`.
+List the tools the project gives its agent. For each one that can spend money, change or delete data, run commands or contact people, ask what it may do and what a person should approve.
 
-3. If semantics are too broad for strict constraints, use LLM generation explicitly. This needs a configured endpoint:
+## 3. Write the rules
+
+```yaml
+# veto/rules/refunds.yaml
+version: "1.0"
+rules:
+  - id: refund-limit
+    name: Refunds over $200 are stopped
+    enabled: true
+    severity: high
+    action: block
+    tools: [issue_refund]
+    conditions:
+      - field: arguments.amount
+        operator: greater_than
+        value: 200
+  - id: refund-approval
+    name: Refunds over $100 need a yes
+    enabled: true
+    severity: medium
+    action: require_approval
+    tools: [issue_refund]
+    conditions:
+      - field: arguments.amount
+        operator: greater_than
+        value: 100
+```
+
+- Use the exact names of the tool and its arguments. A rule on `arguments.to` never matches a tool that calls it `recipient`.
+- When several rules match, `block` wins over `require_approval`, and that wins over `allow`.
+- All conditions in a rule have to match. For "or", use `condition_groups`.
+- `version`, `id`, `name` and `action` are required. A file with a mistake in it makes Veto refuse every call, and the error names the file.
+
+Every operator and field is at https://docs.veto.so/docs/rules/yaml-format
+
+For a simple limit, Veto can also write the rule from a sentence:
 
 ```bash
-npx -y --package veto-cli@latest veto policy generate \
-  --tool outbound_email \
-  --prompt 'deny sending customer data outside approved domains' \
-  --mode-hint llm \
-  --no-template-fallback \
-  --save ./veto/rules/outbound-email-sensitive.generated.yaml \
-  --json
+npx -y --package veto-cli@latest veto policy generate --tool issue_refund --prompt 'block refunds over $500' --json
 ```
 
-4. Apply generated file (local deterministic runtime):
+Keep the single quotes, or the shell turns `$500` into `00`. If Veto doesn't understand a word, it saves nothing and names it. Write that rule yourself. Don't leave the word out.
 
-```bash
-npx -y --package veto-cli@latest veto policy apply \
-  --file ./veto/rules/approve-invoice-over-50.generated.yaml \
-  --target local \
-  --json
-```
+## 4. Put the tools behind the rules
 
-5. Validate behavior with explicit test calls:
-
-```bash
-npx -y --package veto-cli@latest veto guard check \
-  --tool approve_invoice \
-  --args '{"amount":40}' \
-  --mode local \
-  --json
-
-npx -y --package veto-cli@latest veto guard check \
-  --tool approve_invoice \
-  --args '{"amount":75}' \
-  --mode local \
-  --json
-```
-
-## Deterministic-First Decision Rule
-
-- Use `deterministic` when policy can be expressed as thresholds, enums, allowlists, deny-lists, ranges, presence checks, or regex-like constraints.
-- Use `llm` only for semantic intent that cannot be captured reliably with deterministic constraints.
-
-## Cloud Workflow (Create Drafts Only)
-
-Use cloud target for draft creation and review flows without destructive changes:
-
-```bash
-npx -y --package veto-cli@latest veto policy generate \
-  --tool approve_invoice \
-  --prompt 'require approval for invoices over $1000' \
-  --target cloud \
-  --mode-hint deterministic \
-  --json
-
-npx -y --package veto-cli@latest veto policy apply \
-  --file ./veto/rules/approve-invoice-over-1000.generated.yaml \
-  --target cloud \
-  --json
-```
-
-## Runtime Integration (TypeScript)
+TypeScript:
 
 ```ts
-import { Veto } from "veto-sdk";
+import { protect } from "veto-sdk";
 
-const veto = await Veto.init();
-const guardedTools = veto.wrap(tools);
+const safeTools = await protect(tools);
 ```
 
-## Runtime Integration (Python)
+Python:
 
 ```python
-from veto import Veto
+from veto import protect
 
-veto = await Veto.init()
-guarded_tools = veto.wrap(tools)
+safe_tools = await protect(tools)
 ```
 
-## Output Contract For Agents
+Give the agent `safeTools` or `safe_tools`, never the originals. A stopped call fails with `ToolCallDeniedError`. Pass its message on to the agent, so it can explain it or try something else.
 
-When this skill runs successfully, return:
+In Python, a call that needs approval is refused, and a rule file with `rate_limits` can't be loaded. Check `guard()` first and ask the person yourself.
 
-1. Created policy file path(s)
-2. Tool names covered
-3. `guard check` results for allow and deny scenarios
-4. Whether deterministic or llm mode was used
-5. Any warnings from CLI generation
+If something else runs the tools, there's nothing to wrap. Call `veto.guard(name, arguments)` before each one.
 
-## References
+## 5. Try it
 
-- `references/headless-command-recipes.md`
-- `references/policy-patterns.md`
+```bash
+npx -y --package veto-cli@latest veto validate --tool issue_refund --args '{"amount": 280}' --json
+npx -y --package veto-cli@latest veto validate --tool issue_refund --args '{"amount": 42}' --json
+```
+
+Read `decision` in the answer. The command exits with 0 whatever it decides.
+
+Then write down what each rule should do in `veto/tests/`, so a later change can't break it unnoticed:
+
+```yaml
+# veto/tests/refunds.yaml
+suite: Refunds
+tests:
+  - id: large-refund-is-stopped
+    description: A $280 refund is stopped
+    tool: issue_refund
+    arguments: { amount: 280 }
+    expect: { decision: deny, rule_id: refund-limit }
+```
+
+```bash
+npx -y --package veto-cli@latest veto test
+```
+
+## When you're done, tell the person
+
+- which files you added,
+- which tools now have rules, and which don't,
+- one call that was stopped and one that went through, with what Veto answered.

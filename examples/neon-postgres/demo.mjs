@@ -74,7 +74,7 @@ export async function createDemoReceipts(runId) {
       throw new DemoError(`Policy check ${index + 1}: expected ${scenario.expected}, got ${result.decision}.`);
     }
     // Local validation returns a decision; the receipt protocol constructs the
-    // portable receipt from that actual result, matching the finance demo.
+    // portable receipt from that actual result.
     receipts.push(buildDecisionReceipt({
       previous: receipts.at(-1) ?? null,
       draft: {

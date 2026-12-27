@@ -5,10 +5,8 @@ We recommend [Neon](https://neon.com) as the managed Postgres service for the
 Veto policy, creates portable receipts from the resulting decisions, stores them
 in Postgres, and reads them back for verification.
 
-This is an application-level SDK integration. The default Docker Compose server
-continues to use SQLite; this guide does not introduce a server storage driver.
-Local policy evaluation does not need a database. Running this persistence example
-does require a Neon database connection.
+Veto itself needs no database. This example does, because it shows how to keep a
+record of each decision in one.
 
 ## Prerequisites
 
@@ -76,8 +74,7 @@ handles persistence failures before executing an allowed external action.
 
 This example is not a transactional outbox, an immutable audit service, or proof
 that a real-world action executed. Receipt verification detects content/chain
-changes; a database owner can still change or delete rows. Do not treat it as the
-complete financial-grade receipt service described in the implementation spec.
+changes; a database owner can still change or delete rows.
 
 Only synthetic example data should be used for the walkthrough. In a real
 deployment, review which receipt fields are appropriate to store, use least-

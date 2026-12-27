@@ -76,6 +76,7 @@ export function createDefaultConfigTemplate(
     },
     [['version'], ['mode'], ['validation', 'mode']]
   );
+  const usesCloud = validationMode === 'cloud' || options.apiKey !== undefined;
   const cloudConfigYaml = options.apiKey === undefined
     ? `# cloud:
 #   # apiKey: "veto_..."  # Or set VETO_API_KEY env var
@@ -114,20 +115,20 @@ export function createDefaultConfigTemplate(
   );
 
   return `# Veto Configuration
-# See README.md for documentation
+# Docs: https://docs.veto.so
 
 ${baseConfigYaml}
 
 # Validation mode notes:
 #   "local"  - Evaluate YAML rules locally (default, zero network calls)
-#   "cloud"  - Use Veto Cloud
 #   "api"    - Use an external HTTP validation API
 #   "kernel" - Use local Ollama model
 #   "custom" - Use specified LLM provider
+${usesCloud ? `#   "cloud"  - Use the hosted version of Veto, which closes on March 1, 2027
 
-# Veto Cloud settings (for mode: "cloud")
+# Settings for mode: "cloud"
 ${cloudConfigYaml}
-
+` : ''}
 # Kernel configuration (for mode: "kernel")
 # kernel:
 #   baseUrl: "http://localhost:11434/v1"
@@ -312,8 +313,9 @@ export function createGitignoreAdditions(apiKey?: string): string {
 /**
  * Example .env file content.
  */
-export const ENV_EXAMPLE = `# Veto Environment Variables
-# Copy this to .env and fill in values
+export const ENV_EXAMPLE = `# Environment variables that Veto reads
+# Veto doesn't load .env files. Set these where your app runs, or copy this file
+# to veto/.env and start your app with: node --env-file=veto/.env your-app.js
 
 # Override log level (debug, info, warn, error, silent)
 # VETO_LOG_LEVEL=debug
@@ -321,9 +323,6 @@ export const ENV_EXAMPLE = `# Veto Environment Variables
 # Session/Agent tracking (optional)
 # VETO_SESSION_ID=
 # VETO_AGENT_ID=
-
-# Cloud mode (auto-detected when set)
-# VETO_API_KEY=veto_...
 
 # Custom LLM Provider API Keys (for validation.mode: "custom")
 # OPENAI_API_KEY=sk-...

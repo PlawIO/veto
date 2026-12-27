@@ -1,8 +1,8 @@
 """
 Main Veto guardrail class.
 
-This is the primary entry point for using Veto. It wraps tools with validation
-that is handled by the Veto Cloud API.
+This is the primary entry point for using Veto. It wraps tools, so that each call
+is checked against your rules before the tool runs.
 """
 
 from typing import (
@@ -306,17 +306,16 @@ class Veto:
     """
     Veto - A guardrail system for AI agent tool calls.
 
-    Veto wraps your tools and validates every call against policies managed
-    in the Veto Cloud. Policies are auto-generated from your tool signatures
-    and can be configured with constraints through the cloud dashboard.
+    Veto wraps your tools and checks every call against your rules before the
+    tool runs.
 
     Example:
         >>> from veto import Veto
         >>>
-        >>> # Initialize Veto (uses VETO_API_KEY env var)
+        >>> # Reads the rules in your project's veto/ folder
         >>> veto = await Veto.init()
         >>>
-        >>> # Wrap your tools (auto-registers with cloud)
+        >>> # Wrap your tools
         >>> wrapped_tools = veto.wrap(my_tools)
         >>>
         >>> # Pass to AI provider, validation is automatic
@@ -642,11 +641,11 @@ class Veto:
             Initialized Veto instance
 
         Example:
-            >>> # Use defaults (uses VETO_API_KEY env var)
+            >>> # Reads the rules in your project's veto/ folder
             >>> veto = await Veto.init()
             >>>
-            >>> # With explicit API key
-            >>> veto = await Veto.init(VetoOptions(api_key='your-key'))
+            >>> # From another folder
+            >>> veto = await Veto.init(VetoOptions(config_dir='path/to/veto'))
         """
         options = options or VetoOptions()
 
@@ -807,7 +806,7 @@ class Veto:
         return "local", (
             "It wasn't told where to check calls. "
             f'Add "validation: {{mode: local}}" to {display_path(config_path)} to use the rules '
-            f"in {display_path(rules_dir)}, or set VETO_API_KEY to use Veto Cloud."
+            f"in {display_path(rules_dir)}."
         )
 
     @classmethod

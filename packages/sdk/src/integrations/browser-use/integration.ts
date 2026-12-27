@@ -100,9 +100,6 @@ function buildToolRegistrations(
  * Returns a drop-in replacement for `Controller` that checks each browser action
  * before it runs, including the ones you register yourself.
  *
- * Tool schemas are automatically registered with Veto Cloud (if in cloud mode)
- * so policies can be configured via the dashboard.
- *
  * @example
  * ```ts
  * import { Veto } from 'veto-sdk';

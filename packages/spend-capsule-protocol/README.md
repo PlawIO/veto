@@ -1,8 +1,8 @@
 # veto-spend-capsule-protocol
 
-Delegated-authority protocol for agentic money movement. Signed, short-lived, single-use authority objects plus a tamper-evident decision-receipt chain.
+Signs and checks short-lived permissions for a payment by an AI agent: who may pay, to whom, how much and until when. It calls such a permission a capsule. It also writes a record of each decision, in which a later change shows.
 
-> Any auditor can verify our log without trusting us.
+This is a library for people who build a payment gateway. You don't need it to use [Veto](https://github.com/PlawIO/veto).
 
 ## Install
 
@@ -28,8 +28,7 @@ All hashing uses **JCS (RFC 8785)** via the `canonicalize` npm package. All sign
 - **Replay prevention.** `nonce` and `max_uses` are signed fields, but the protocol does not itself track consumption. Any production gateway MUST:
   - Reject a capsule whose `nonce` has already been observed for this `entity_id`.
   - Track per-capsule consumption counts and refuse once `max_uses` is reached.
-  - Use a durable, low-latency store (Redis + mirror, Convex mutation, etc.).
-    The reference gateway at `veto-platform/apps/meow-gateway` implements this.
+  - Use a durable, low-latency store, such as Redis with a mirror.
 - **Key rotation.** You rotate JWKS out-of-band and publish overlap windows.
 
 ## Trust anchors

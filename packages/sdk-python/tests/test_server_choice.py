@@ -158,7 +158,7 @@ async def test_startup_says_how_to_choose(
 
     printed = "".join(capsys.readouterr())
     assert "validation: {mode: local}" in printed
-    assert "VETO_API_KEY" in printed
+    assert "VETO_API_KEY" not in printed
 
 
 @pytest.mark.parametrize(

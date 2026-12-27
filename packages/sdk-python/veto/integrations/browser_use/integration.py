@@ -8,15 +8,14 @@ actions to check.
 
 The integration works by subclassing ``Tools`` and overriding ``act()`` —
 the single dispatch point for all browser actions, built-in ones and the ones
-you add with ``@tools.action``. When calls are checked by Veto Cloud, the
-built-in actions are also synced to it for policy configuration.
+you add with ``@tools.action``.
 
 Usage::
 
-    from veto import Veto, VetoOptions
+    from veto import Veto
     from veto.integrations.browser_use import wrap_browser_use
 
-    veto = await Veto.init(VetoOptions(api_key="your-key"))
+    veto = await Veto.init()
     tools = await wrap_browser_use(veto)
 
     # Pass ``tools`` to a browser-use Agent — everything else works as normal.
@@ -84,10 +83,6 @@ async def wrap_browser_use(
     Returns a drop-in replacement for ``browser_use.tools.service.Tools``
     that checks every browser action before it runs, including the ones you
     add with ``@tools.action``.
-
-    When calls are checked by Veto Cloud, tool schemas are automatically
-    extracted from the browser-use action registry and synced to it, so
-    policies can be configured immediately via the Veto dashboard.
 
     Args:
         veto:

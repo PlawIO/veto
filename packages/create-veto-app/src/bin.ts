@@ -20,16 +20,18 @@ interface ParsedArgs {
 }
 
 const USAGE = `Usage:
-  create-veto-app <project-dir> --template node-ts --pack soc2-lite --cloud --yes
+  create-veto-app <project-dir> --pack coding-agent --yes
 
 Options:
   --template <name>   Template to scaffold. Supported: node-ts
   --pack <name>       Built-in policy pack, or none/default
-  --cloud             Generate Veto config in cloud API mode
-  --api-key <value>   Write a Veto Cloud API key into veto/veto.config.yaml
   --yes, -y           Non-interactive mode
   --no-install        Accepted for compatibility; installs are never run by default
   --help, -h          Show this help
+
+Only with an API key you already have (the hosted version of Veto closes on March 1, 2027):
+  --cloud             Generate Veto config in cloud API mode
+  --api-key <value>   Write the key into veto/veto.config.yaml
 `;
 
 function readFlagValue(argv: string[], index: number, flag: string): string {
@@ -207,13 +209,11 @@ async function promptForOptions(parsed: ParsedArgs): Promise<ScaffoldCreateVetoA
     const packDefault = parsed.pack ?? 'none';
     output.write(`Policy packs: ${packChoices.join(', ')}\n`);
     const packAnswer = await rl.question(`Policy pack (${packDefault}): `);
-    const cloudDefault = parsed.cloud === true ? 'y' : 'n';
-    const cloudAnswer = await rl.question(`Use Veto Cloud mode? (${cloudDefault}): `);
-    const cloud = withDefault(cloudAnswer, cloudDefault).toLowerCase().startsWith('y');
+    const cloud = parsed.cloud === true;
     let apiKey: string | undefined;
     if (cloud) {
       closeReadline();
-      apiKey = withDefault(await questionHidden('Veto Cloud API key (optional, leave blank to use VETO_API_KEY): '), '');
+      apiKey = withDefault(await questionHidden('API key (optional, leave blank to use VETO_API_KEY): '), '');
     }
 
     return {

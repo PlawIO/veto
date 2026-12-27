@@ -1,44 +1,33 @@
-# Security Policy
+# Security
 
-## Supported versions
+## Report a problem
 
-Security patches are applied to the latest release of each package. Older versions are not backported.
+Please don't open a public issue. Write to [security@plaw.io](mailto:security@plaw.io), or [report it privately on GitHub](https://github.com/PlawIO/veto/security/advisories/new).
 
-| Package | Supported |
-|---------|-----------|
-| `veto-sdk` (latest) | Yes |
-| `veto` Python SDK (latest) | Yes |
-| `veto-cli` (latest) | Yes |
+Tell us:
 
-## Reporting a vulnerability
+- what you found, and in which package and version,
+- the steps to see it, with the rule and the call if there are any,
+- what someone could do with it.
 
-**Do not open a public GitHub issue for security vulnerabilities.**
+We reply within two business days. Once we've confirmed the problem, we aim to publish a fix within 14 days, and we name you in the release notes unless you'd rather not.
 
-Email [security@plaw.io](mailto:security@plaw.io) with:
+Please give us time to fix it before you write about it. We'll agree on a date with you.
 
-- Description of the vulnerability
-- Steps to reproduce
-- Potential impact
-- Any suggested fix (optional)
+## What we want to hear about
 
-We will acknowledge your report within **2 business days** and aim to ship a fix within **14 days** of confirmation. We'll credit you in the release notes unless you prefer to remain anonymous.
+- A way for an agent to run a call that a rule should stop.
+- A way for private details to get past a rule that hides them.
+- A rule that Veto can't read and ignores, instead of refusing the call.
+- A weak spot in one of our packages, or in a package they depend on.
+- A weak spot in veto.so or its API.
 
-## Scope
+## What we don't fix here
 
-**In scope:**
+- What an AI model itself does or says. Its provider handles that.
+- A rule that does what it says but misses another way to do the same thing. Every rule only catches what it describes. If one of our own policy packs has such a gap, do tell us.
+- Slowing down a copy of Veto that you run yourself, unless someone else could do it to you.
 
-- Policy bypass — any way for an agent to execute an action that your rules should block
-- Authentication or authorization flaws in Veto Cloud
-- Dependency vulnerabilities with a demonstrable exploit path in Veto packages
-- Data leakage from the decision audit log
+## Versions
 
-**Out of scope:**
-
-- Vulnerabilities in the underlying AI model (report those to the model provider)
-- Social engineering attacks
-- Denial-of-service against your own local Veto instance
-- Issues only reproducible on unsupported/EOL versions
-
-## Disclosure policy
-
-We follow coordinated disclosure. Please give us reasonable time to fix the issue before publishing. We will work with you to agree on a public disclosure date.
+Only the latest version of each package gets fixes: `veto-sdk`, `veto-cli`, `create-veto-app`, `veto-bash` and `veto-receipt-protocol` on npm, and `veto` on PyPI.

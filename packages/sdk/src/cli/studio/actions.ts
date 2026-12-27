@@ -625,9 +625,7 @@ async function handleSetupEvent(state: StudioState, event: StudioEvent): Promise
     return;
   }
 
-  if (selectedAction === 'Configure Cloud') {
-    state.setup.message = 'Set VETO_API_KEY and rerun generation.';
-  } else if (selectedAction === 'Configure Kernel') {
+  if (selectedAction === 'Configure Kernel') {
     state.setup.message = 'Set validation.mode: kernel in veto.config.yaml with kernel.baseUrl and kernel.model.';
   } else if (selectedAction === 'Configure Self-Hosted') {
     state.setup.message = 'Set llm.baseUrl and llm.model in veto.config.yaml (optional llm.apiKey).';

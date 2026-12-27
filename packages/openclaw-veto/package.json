@@ -1,7 +1,7 @@
 {
   "name": "openclaw-veto",
   "version": "0.2.24",
-  "description": "Veto policy runtime plugin for OpenClaw — intercept, validate, and control every agent tool call",
+  "description": "Doesn't work with current versions of OpenClaw. Use the guide at docs.veto.so/docs/integrations/openclaw instead",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
@@ -15,6 +15,8 @@
     "url": "https://github.com/PlawIO/veto",
     "directory": "packages/openclaw-veto"
   },
+  "homepage": "https://docs.veto.so/docs/integrations/openclaw",
+  "bugs": "https://github.com/PlawIO/veto/issues",
   "publishConfig": {
     "access": "public",
     "provenance": true
@@ -28,11 +30,7 @@
   "keywords": [
     "openclaw",
     "openclaw-plugin",
-    "veto",
-    "policy-runtime",
-    "tool-calls",
-    "runtime-governance",
-    "agent-authorization"
+    "veto"
   ],
   "openclaw": {
     "extensions": [

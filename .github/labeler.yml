@@ -13,11 +13,6 @@ area:cli:
       - any-glob-to-any-file:
           - "packages/cli/**"
 
-area:web:
-  - changed-files:
-      - any-glob-to-any-file:
-          - "apps/web/**"
-
 area:infra:
   - changed-files:
       - any-glob-to-any-file:
