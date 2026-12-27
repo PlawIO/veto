@@ -18,6 +18,8 @@ export interface ConditionEvaluationOptions {
    * lists too. Rules for results set this for the fields of the result.
    */
   searchesInside?: (field: string) => boolean;
+  /** Whether `matches` takes every name in there for text. Rules that hide text set this. */
+  searchesNames?: boolean;
   now?: Date;
   nowMs?: number;
   feedProvider?: FeedProvider;
@@ -499,7 +501,10 @@ export function evaluateLegacyCondition(
   fieldValue: unknown,
   operator: ConditionOperator,
   expected: unknown,
-  options: Pick<ConditionEvaluationOptions, 'allowNestedObjectStringSearch' | 'unreadableNumberMatches'> = {},
+  options: Pick<
+    ConditionEvaluationOptions,
+    'allowNestedObjectStringSearch' | 'searchesNames' | 'unreadableNumberMatches'
+  > = {},
   searchInside = false
 ): boolean {
   const allowNestedObjectStringSearch = options.allowNestedObjectStringSearch === true;
@@ -590,7 +595,7 @@ export function evaluateLegacyCondition(
           reportUnsafePattern(expected);
           return false;
         }
-        for (const [item, name] of valuesIn(numberAsText(fieldValue))) {
+        for (const [item, name] of valuesIn(numberAsText(fieldValue), options.searchesNames)) {
           if (replaceMatches(item, name, pattern, '').count > 0) return true;
         }
         return false;

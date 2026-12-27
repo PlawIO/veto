@@ -1136,6 +1136,12 @@ describe('structured results', () => {
     expect(check({ id: '00123456' }, ['redact', 'matches', '(id: 00)?1234?']).output).toEqual({ id: '[hidden]56' });
   });
 
+  it('hides a long value found by its label that is full of other matches', () => {
+    const rule = ['redact', 'matches', '(ssn: [\\d ]+)|\\d'] as const;
+
+    expect(check({ ssn: '1 '.repeat(200_000) }, [...rule])).toMatchObject({ output: { ssn: '[hidden]' }, redactions: 1 });
+  });
+
   it('reads a list again under its name when the result leads back to it', () => {
     const result: { mrn: unknown[] } = { mrn: ['00123456'] };
     result.mrn.push(result);
@@ -1147,6 +1153,13 @@ describe('structured results', () => {
 
   it.each(['contains', 'matches'] as const)('does not take a name of one word for text with %s', (operator) => {
     expect(check({ password_changed: 'yesterday' }, ['block', operator, 'password']).decision).toBe('allow');
+  });
+
+  it('hides what a redact rule finds in a name of one word', () => {
+    const result = { 4155550123: 'delivered', bluebird_budget: 5, plan: { bluebird: null } };
+
+    expect(check(result, ['redact', 'matches', 'bluebird|\\d{10}']))
+      .toMatchObject({ output: { '[hidden]': 'delivered', '[hidden]_budget': 5, plan: { '[hidden]': null } }, redactions: 3 });
   });
 
   it('redacts an email address used as a name', () => {
@@ -1256,7 +1269,7 @@ describe('structured results', () => {
   });
 
   it('does not take a number without its name for text', () => {
-    const result = { created: 20261227, 20261227: 'x' };
+    const result = { created: 20261227 };
 
     expect(check(result, ['redact', 'matches', '\\d{8}']).output).toBe(result);
   });

@@ -29,6 +29,10 @@
   result: "Call 415-555-0132, (415) 555-0132, +1 415 555 0132 or +14155550132."
   expected: "Call [REDACTED_PHONE], [REDACTED_PHONE], [REDACTED_PHONE] or [REDACTED_PHONE]."
 - pack: communication
+  tool: get_messages
+  result: { "4155550132": { status: delivered }, total: 1 }
+  expected: { "[REDACTED_PHONE]": { status: delivered }, total: 1 }
+- pack: communication
   tool: read_email
   result:
     {

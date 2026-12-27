@@ -47,10 +47,13 @@ export function copyResult(
 
 /**
  * Gives what a result holds, each with the name of its field. A name of more
- * than one word, such as an email address, is text of its own.
+ * than one word, such as an email address, is text of its own. Other names only
+ * are with `everyName`, or a rule for "password" would stop each result that has
+ * a field `password_changed`.
  */
 export function* valuesIn(
   value: unknown,
+  everyName = false,
   name?: string,
   seen: Seen = new Map()
 ): Generator<[value: unknown, name?: string]> {
@@ -60,12 +63,12 @@ export function* valuesIn(
   }
   if (wasRead(value, name, seen)) return;
   if (Array.isArray(value)) {
-    for (const item of value) yield* valuesIn(item, name, seen);
+    for (const item of value) yield* valuesIn(item, everyName, name, seen);
     return;
   }
   for (const [key, item] of Object.entries(value)) {
-    if (!ONE_WORD.test(key)) yield [key];
-    yield* valuesIn(item, key, seen);
+    if (everyName || !ONE_WORD.test(key)) yield [key];
+    yield* valuesIn(item, everyName, key, seen);
   }
 }
 
@@ -100,8 +103,9 @@ export function replaceMatches(
       .find(([start, stop]) => start < name.length && stop > offset);
     if (labelled) {
       const reach = labelled[1] - offset;
-      const end = Math.max(reach, ...spans.filter(([start]) => start < reach).map(([, stop]) => stop));
-      spans = [[0, end], ...spans.filter(([start]) => start >= end)];
+      const covered = spans.filter(([start]) => start < reach);
+      const end = Math.max(reach, covered[covered.length - 1]?.[1] ?? 0);
+      spans = [[0, end], ...spans.slice(covered.length)];
     }
   }
   if (spans.length === 0) return { value, count: 0 };
@@ -151,7 +155,7 @@ export function hideInCopy(
   }
 
   const entries = Object.entries(value).map(([key, item]) => (
-    [key, ONE_WORD.test(key) ? key : hide(key) as string, hide(item, key)] as const
+    [key, hide(key) as string, hide(item, key)] as const
   ));
   if (total > 0) replaceFields(value, entries);
   return { value, count: total };

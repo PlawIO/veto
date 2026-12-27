@@ -6,13 +6,12 @@ from typing import Any, Literal, Optional
 import re
 
 from veto.utils.logger import Logger
-from veto.rules.condition_evaluator import (
-    create_safe_regex,
-    evaluate_condition_collections,
-)
-from veto.rules.nested_text import hide, read_result, shows_more, value_at
+from veto.rules.condition_evaluator import create_safe_regex, evaluate_condition
+from veto.rules.nested_text import hide, read_result, still_shows
 
 DEFAULT_REDACT_WITH = "[REDACTED]"
+
+_TEXT_OPERATORS = frozenset({"contains", "starts_with", "ends_with", "matches"})
 
 
 @dataclass
@@ -46,7 +45,7 @@ class OutputValidator:
             )
 
         try:
-            context = self._build_evaluation_context(tool_name, output)
+            contexts = self._build_evaluation_contexts(tool_name, output)
         except Exception as error:
             reason = f"The result can't be checked: {error}"
             self._logger.warn(
@@ -58,7 +57,7 @@ class OutputValidator:
         matched_rules = [
             rule
             for rule in rules
-            if self._matches_rule(rule=rule, context=context)
+            if self._matches_rule(rule=rule, contexts=contexts)
         ]
 
         if not matched_rules:
@@ -120,7 +119,7 @@ class OutputValidator:
 
             if action == "redact":
                 result = self._apply_redaction(
-                    tool_name=tool_name, rule=rule, output=transformed_output, context=context
+                    tool_name=tool_name, rule=rule, output=transformed_output, contexts=contexts
                 )
                 if result.decision == "block":
                     result.matched_rule_ids = matched_rule_ids
@@ -148,7 +147,7 @@ class OutputValidator:
     def _matches_rule(
         self,
         rule: Mapping[str, Any],
-        context: Mapping[str, Any],
+        contexts: list[dict[str, Any]],
     ) -> bool:
         conditions_raw = rule.get("output_conditions")
         condition_groups_raw = rule.get("output_condition_groups")
@@ -171,43 +170,46 @@ class OutputValidator:
                 parsed_groups.append(parsed_group)
             condition_groups = parsed_groups
 
-        return self._matches(conditions, condition_groups, context)
+        search_names = rule.get("action") == "redact"
+        if conditions:
+            return self._all_match(conditions, contexts, search_names)
+        if condition_groups:
+            return any(self._all_match(group, contexts, search_names) for group in condition_groups)
+        return True
 
-    def _matches(
-        self,
-        conditions: Optional[list[Mapping[str, Any]]],
-        condition_groups: Optional[list[list[Mapping[str, Any]]]],
-        context: Mapping[str, Any],
+    def _all_match(
+        self, conditions: list[Mapping[str, Any]], contexts: list[dict[str, Any]], search_names: bool
     ) -> bool:
-        return evaluate_condition_collections(
-            conditions=conditions,
-            condition_groups=condition_groups,
-            context=context,
-            unreadable_number_matches=True,
-            search_inside=True,
+        return all(
+            any(
+                evaluate_condition(
+                    condition, context, unreadable_number_matches=True, search_inside=True, search_names=search_names
+                )
+                for context in (contexts if condition.get("operator") in _TEXT_OPERATORS else contexts[:1])
+            )
+            for condition in conditions
         )
 
-    def _build_evaluation_context(
-        self,
-        tool_name: str,
-        output: Any,
-    ) -> dict[str, Any]:
-        plain = read_result(output)
-        base: dict[str, Any] = {
-            "output": plain,
-            "tool_name": tool_name,
-            "toolName": tool_name,
-        }
-        return {**plain, **base} if isinstance(plain, dict) else base
+    def _build_evaluation_contexts(self, tool_name: str, output: Any) -> list[dict[str, Any]]:
+        """Return the result as Pydantic dumps it and, if that's not the same, as Python prints it.
+
+        A rule that looks for text reads both. The others compare a value with the first.
+        """
+        dumped, printed = read_result(output)
+        base = {"tool_name": tool_name, "toolName": tool_name}
+        return [
+            {**(view if isinstance(view, dict) else {}), "output": view, **base}
+            for view in ([dumped] if printed is dumped else [dumped, printed])
+        ]
 
     def _apply_redaction(
         self,
         tool_name: str,
         rule: Mapping[str, Any],
         output: Any,
-        context: Mapping[str, Any],
+        contexts: list[dict[str, Any]],
     ) -> OutputValidationResult:
-        """Hide what a rule finds. ``context`` holds the result as it was before any rule hid something."""
+        """Hide what a rule finds. ``contexts`` hold the result as it was before any rule hid something."""
         redact_with_raw = rule.get("redact_with")
         redact_with = (
             redact_with_raw
@@ -240,12 +242,8 @@ class OutputValidator:
                 continue
 
             hidden, count = hide(current, path, regex, redact_with)
-            if count > 0:
-                expected, _ = hide(read_result(current), path, regex, redact_with)
-                is_left = shows_more(value_at(read_result(hidden), path), value_at(expected, path), regex)
-            else:
-                is_left = self._matches([condition], None, self._build_evaluation_context(tool_name, current))
-            if is_left and self._matches(group, None, context):
+            left = still_shows(hidden, current, path, regex, redact_with)
+            if left and self._all_match(group, contexts, search_names=True):
                 # A Pydantic model can compute text that isn't in any of its fields.
                 reason = f"Veto couldn't hide what this rule found in the result: {rule.get('name', 'Unnamed rule')}"
                 self._logger.warn(
@@ -284,6 +282,6 @@ class OutputValidator:
     def _to_output_path(self, field: str) -> Optional[list[str]]:
         if field == "output":
             return []
-        if field in {"tool_name", "toolName"}:
+        if field.split(".")[0] in {"tool_name", "toolName", "context"}:
             return None
         return field.removeprefix("output.").split(".")

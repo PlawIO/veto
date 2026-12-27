@@ -312,6 +312,7 @@ export class OutputValidator {
       {
         allowNestedObjectStringSearch: true,
         searchesInside: (field) => this.toOutputPath(field) !== null,
+        searchesNames: rule.action === 'redact',
         feedProvider: this.feedProvider,
         now: validationContext.now,
         nowMs: validationContext.nowMs,
