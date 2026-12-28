@@ -1,5 +1,14 @@
 # openclaw-veto
 
+## 0.2.25
+
+### Patch Changes
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The page says that this package doesn't work with current versions of OpenClaw, and links to a guide that does.
+
+- Updated dependencies [[`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530), [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a), [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a), [`7fdd4b0`](https://github.com/PlawIO/veto/commit/7fdd4b04d64d3f434c65b631aebc5b56cd0901be), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a)]:
+  - veto-sdk@2.17.0
+
 ## 0.2.24
 
 ### Patch Changes

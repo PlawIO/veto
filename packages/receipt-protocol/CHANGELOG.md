@@ -1,5 +1,11 @@
 # veto-receipt-protocol
 
+## 0.2.3
+
+### Patch Changes
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The package's page says in plain words what it does and what it doesn't.
+
 ## 0.2.2
 
 ### Patch Changes

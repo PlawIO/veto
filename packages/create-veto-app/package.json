@@ -1,6 +1,6 @@
 {
   "name": "create-veto-app",
-  "version": "0.2.20",
+  "version": "0.3.0",
   "description": "Starts a new TypeScript app with Veto in front of its AI agent's tools",
   "type": "module",
   "bin": {

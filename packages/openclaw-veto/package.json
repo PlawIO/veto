@@ -1,6 +1,6 @@
 {
   "name": "openclaw-veto",
-  "version": "0.2.24",
+  "version": "0.2.25",
   "description": "Doesn't work with current versions of OpenClaw. Use the guide at docs.veto.so/docs/integrations/openclaw instead",
   "type": "module",
   "main": "./dist/index.js",
