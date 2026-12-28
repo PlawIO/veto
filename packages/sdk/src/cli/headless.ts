@@ -732,8 +732,6 @@ export async function runDoctorCommand(
   };
   renderers: {
     inkAvailable: boolean;
-    opentuiAvailable: boolean;
-    opentuiRuntimeReady: boolean;
   };
   cloud: {
     apiKeyPresent: boolean;
@@ -745,11 +743,7 @@ export async function runDoctorCommand(
   const runtime = process.versions?.bun ? 'bun' : 'node';
   const configPath = resolve(projectDir, 'veto', 'veto.config.yaml');
 
-  let inkAvailable = false;
-  let opentuiAvailable = false;
-
-  inkAvailable = await hasOptionalModule('ink');
-  opentuiAvailable = await hasOptionalModule('@opentui/core');
+  const inkAvailable = await hasOptionalModule('ink');
 
   const generation = await checkGenerationConnectivity({ projectDir });
   const session = loadCloudSession();
@@ -765,8 +759,6 @@ export async function runDoctorCommand(
     },
     renderers: {
       inkAvailable,
-      opentuiAvailable,
-      opentuiRuntimeReady: runtime === 'bun' && opentuiAvailable,
     },
     cloud: {
       apiKeyPresent: Boolean(process.env.VETO_API_KEY?.trim()),

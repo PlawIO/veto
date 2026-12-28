@@ -24,7 +24,7 @@ export type StudioView =
 
 export type StudioTheme = 'veto' | 'claude' | 'high-contrast';
 export type StudioRendererPreference = 'auto' | 'ink' | 'opentui' | 'ansi';
-export type StudioRendererMode = 'ink' | 'opentui' | 'ansi';
+export type StudioRendererMode = 'ink' | 'ansi';
 
 export interface StudioWorkspaceCandidate {
   name: string;

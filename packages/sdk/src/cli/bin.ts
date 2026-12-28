@@ -37,7 +37,7 @@ function isMissingOptionalCliDependency(error: unknown): boolean {
   const maybeError = error as Error & { code?: string };
   return (
     maybeError.code === 'ERR_MODULE_NOT_FOUND'
-    || /Cannot find package ['"](?:yaml|picocolors|veto-receipt-protocol|ink|react|@opentui\/core)['"]/.test(error.message)
+    || /Cannot find package ['"](?:yaml|picocolors|veto-receipt-protocol|ink|react)['"]/.test(error.message)
   );
 }
 

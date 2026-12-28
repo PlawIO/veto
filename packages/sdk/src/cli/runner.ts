@@ -271,7 +271,7 @@ function parseRendererPreference(rawValue: string | undefined): 'auto' | 'ink' |
     return value as 'auto' | 'ink' | 'opentui' | 'ansi';
   }
 
-  throw new Error(`Invalid --renderer value "${value}". Expected auto|ink|opentui|ansi.`);
+  throw new Error(`Invalid --renderer value "${value}". Expected auto|ink|ansi.`);
 }
 
 function parseTheme(rawValue: string | undefined): 'veto' | 'claude' | 'high-contrast' {

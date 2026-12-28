@@ -37,11 +37,6 @@ async function createRendererByMode(mode: StudioRendererPreference): Promise<Stu
     return createInkRenderer();
   }
 
-  if (mode === 'opentui') {
-    const { createOpenTuiRenderer } = await import('./renderers/opentui.js');
-    return createOpenTuiRenderer();
-  }
-
   const { createInkRenderer } = await import('./renderers/ink.js');
   return createInkRenderer();
 }
@@ -67,32 +62,6 @@ export async function selectStudioRenderer(
         renderer: fallback,
         warning: `Ink unavailable, using ANSI fallback: ${error instanceof Error ? error.message : String(error)}`,
       };
-    }
-  }
-
-  if (preference === 'opentui') {
-    try {
-      const renderer = await createRendererByMode('opentui');
-      await renderer.init();
-      return { renderer };
-    } catch (error) {
-      try {
-        const inkFallback = await createRendererByMode('ink');
-        await inkFallback.init();
-        return {
-          renderer: inkFallback,
-          warning: `OpenTUI unavailable, using Ink fallback: ${error instanceof Error ? error.message : String(error)}`,
-        };
-      } catch (inkError) {
-        const fallback = await createRendererByMode('ansi');
-        await fallback.init();
-        return {
-          renderer: fallback,
-          warning: `OpenTUI and Ink unavailable, using ANSI fallback: ${
-            error instanceof Error ? error.message : String(error)
-          }; ${inkError instanceof Error ? inkError.message : String(inkError)}`,
-        };
-      }
     }
   }
 
