@@ -20,7 +20,7 @@ const zones = [
     file: "packages/cli/package.json",
     type: "package-json",
     field: "dependencies",
-    allowed: ["@opentui/core", "ajv", "ink", "picocolors", "react", "veto-receipt-protocol", "veto-sdk", "yaml", "zod"],
+    allowed: ["ajv", "ink", "picocolors", "react", "veto-receipt-protocol", "veto-sdk", "yaml", "zod"],
   },
   {
     id: "receipt-protocol-runtime",
