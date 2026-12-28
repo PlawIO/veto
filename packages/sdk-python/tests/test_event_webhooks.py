@@ -4,7 +4,11 @@ Tests for event webhooks and payload formatting.
 
 import asyncio
 import json
+from decimal import Decimal
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from veto import Veto, VetoOptions
 from veto.core.events import (
@@ -13,6 +17,7 @@ from veto.core.events import (
     format_generic_payload,
     format_pagerduty_payload,
     format_slack_payload,
+    redact_event_arguments,
 )
 from veto.types.config import ValidationContext, ValidationResult
 
@@ -86,6 +91,69 @@ class TestEventWebhookAdapters:
         assert payload.startswith("CEF:0|Veto|SDK|1.0|email-deny-001|")
         assert "eventType=deny" in payload
         assert "toolName=send_email" in payload
+
+
+class TestArgumentRedaction:
+    @pytest.mark.parametrize(
+        ("names", "expected"),
+        [
+            (["number"], {"card": {"number": "[REDACTED]", "holder": "Ann"}, "rows": [{"number": "[REDACTED]"}], "sum": 9}),
+            (["card.number"], {"card": {"number": "[REDACTED]", "holder": "Ann"}, "rows": [{"number": 7}], "sum": 9}),
+            (["arguments.card", "sum"], {"card": "[REDACTED]", "rows": [{"number": 7}], "sum": "[REDACTED]"}),
+            (["nothing"], {"card": {"number": "4111", "holder": "Ann"}, "rows": [{"number": 7}], "sum": 9}),
+        ],
+    )
+    def test_redacts_names_at_any_depth(self, names: list[str], expected: dict[str, Any]) -> None:
+        arguments = {"card": {"number": "4111", "holder": "Ann"}, "rows": [{"number": 7}], "sum": Decimal(9)}
+
+        assert redact_event_arguments(arguments, names) == expected
+        assert arguments["card"] == {"number": "4111", "holder": "Ann"}
+
+    @pytest.mark.parametrize(
+        ("setting", "expected"),
+        [
+            ("redact_arguments: true", {"path": "[REDACTED]", "user": "[REDACTED]"}),
+            ("redact_arguments: [name]", {"path": "/etc/passwd", "user": {"name": "[REDACTED]"}}),
+            ("redact_arguments: name", {"path": "[REDACTED]", "user": "[REDACTED]"}),
+            ("redact_arguments: false", {"path": "/etc/passwd", "user": {"name": "Ann"}}),
+        ],
+    )
+    async def test_sends_what_the_setting_leaves(self, tmp_path: Path, setting: str, expected: dict[str, Any]) -> None:
+        veto_dir = tmp_path / "veto"
+        veto_dir.mkdir()
+        _write_config(
+            veto_dir,
+            f"""
+events:
+  webhook:
+    url: "https://hooks.example.com/veto"
+    {setting}
+""",
+        )
+        _write_rules(
+            veto_dir,
+            """
+version: "1.0"
+rules:
+  - id: deny-all
+    name: Deny all
+    action: block
+    tools: [read_file]
+""",
+        )
+        veto = await Veto.init(VetoOptions(config_dir=str(veto_dir), log_level="silent"))
+        sent: list[bytes] = []
+
+        async def fake_send_async(url: str, body: bytes, content_type: str) -> int:
+            sent.append(body)
+            return 202
+
+        setattr(veto._event_webhook_emitter, "_send_async", fake_send_async)
+
+        await veto.guard("read_file", {"path": "/etc/passwd", "user": {"name": "Ann"}})
+        await asyncio.sleep(0)
+
+        assert json.loads(sent[0])["arguments"] == expected
 
 
 class TestEventWebhooks:

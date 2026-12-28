@@ -162,6 +162,46 @@ describe('event webhooks', () => {
       const args = { to: 'team@example.com' };
       expect(redactEventArguments(args, false as unknown as boolean)).toBe(args);
     });
+
+    it.each([
+      [['number'], { card: { number: '[REDACTED]', holder: 'Ann' }, rows: [{ number: '[REDACTED]' }], at: '1970-01-01T00:00:00.000Z' }],
+      [['card.number'], { card: { number: '[REDACTED]', holder: 'Ann' }, rows: [{ number: 7 }], at: '1970-01-01T00:00:00.000Z' }],
+      [['arguments.card', 'at'], { card: '[REDACTED]', rows: [{ number: 7 }], at: '[REDACTED]' }],
+    ])('redacts %j at any depth', (names, expected) => {
+      const args = { card: { number: '4111', holder: 'Ann' }, rows: [{ number: 7 }], at: new Date(0) };
+
+      expect(redactEventArguments(args, names)).toEqual(expected);
+    });
+
+    it.each([
+      ['redact_arguments: true', { path: '[REDACTED]', user: '[REDACTED]' }],
+      ['redact_arguments: [name]', { path: '/etc/passwd', user: { name: '[REDACTED]' } }],
+      ['redact_arguments: name', { path: '[REDACTED]', user: '[REDACTED]' }],
+      ['redact_arguments: false', { path: '/etc/passwd', user: { name: 'Ann' } }],
+    ])('sends what the setting "%s" leaves', async (setting, expected) => {
+      writeConfig(`
+events:
+  webhook:
+    url: "${WEBHOOK_URL}"
+    ${setting}
+`);
+      writeRules(`
+version: "1.0"
+rules:
+  - id: deny-all
+    name: Deny all
+    action: block
+    tools: [read_file]
+`);
+      mockFetch.mockResolvedValue({ ok: true, status: 202, text: async () => '' });
+
+      const veto = await Veto.init({ configDir: VETO_DIR });
+      await veto.guard('read_file', { path: '/etc/passwd', user: { name: 'Ann' } });
+      await flushEventQueue();
+
+      const [, init] = mockFetch.mock.calls[0] as [string, RequestInit];
+      expect(JSON.parse(String(init.body)).arguments).toEqual(expected);
+    });
   });
 
   it('fires webhook on deny event', async () => {

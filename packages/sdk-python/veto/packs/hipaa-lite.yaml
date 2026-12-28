@@ -126,7 +126,7 @@ output_rules:
     output_conditions:
       - field: output
         operator: matches
-        value: '(?i)\b(MRN|medical record number|patient id)\b\s*[:#]?\s*[A-Za-z0-9-]{4,}'
+        value: '(?i)(?:MRN(?:[ _-]?(?:number|no|id))?|medical[ _-]?record[ _-]?(?:number|no|id)|patient[ _-]?(?:id|number|no))\b[\s"''\\]{0,9}(?:[:#=][\s"''\\]{0,9}[^\s"''\\,;]{2,}|(?=[\w-]{0,40}\d)[\w-]{4,})'
     redact_with: "[REDACTED_PATIENT_ID]"
 
   - id: hipaa-redact-ssn
@@ -135,10 +135,13 @@ output_rules:
     enabled: true
     severity: critical
     action: redact
-    output_conditions:
-      - field: output
-        operator: matches
-        value: '\b\d{3}-\d{2}-\d{4}\b'
+    output_condition_groups:
+      - - field: output
+          operator: matches
+          value: '\b\d{3}-\d{2}-\d{4}\b'
+      - - field: output
+          operator: matches
+          value: '(?i)(?:SSN|social[ _-]?security[ _-]?(?:number|no))[\s"''\\]{0,9}[:#=]?[\s"''\\]{0,9}\d{3}[ -]?\d{2}[ -]?\d{4}\b'
     redact_with: "[REDACTED_SSN]"
 
   - id: hipaa-redact-dob
@@ -150,5 +153,5 @@ output_rules:
     output_conditions:
       - field: output
         operator: matches
-        value: '(?i)\b(DOB|date of birth)\b\s*[:#]?\s*\d{1,2}[/-]\d{1,2}[/-]\d{2,4}'
+        value: '(?i)(?:DOB|date[ _-]?of[ _-]?birth|birth[ _-]?da(?:te|y))[\s"''\\]{0,9}[:#=]?[\s"''\\]{0,9}(?:\d{1,4}[/.-]\d{1,2}[/.-]\d{1,4}(?:T[\d:.Z+-]+)?|\d{6,13}|\d{1,2}(?:st|nd|rd|th)? [a-z]{3,9}\.?,? \d{4}|[a-z]{3,9}\.? \d{1,2}(?:st|nd|rd|th)?,? \d{4})'
     redact_with: "[REDACTED_DOB]"

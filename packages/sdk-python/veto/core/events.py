@@ -4,16 +4,17 @@ Event webhook emission for Veto validation decisions.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import asyncio
 import json
 import threading
-from typing import Any, Literal, Optional, TypeGuard
+from typing import Any, Literal, Optional, TypeGuard, Union, cast
 import urllib.error
 import urllib.request
 
 from veto.types.config import ValidationDecision
 from veto.utils.logger import Logger
+from veto.utils.plain import to_plain
 
 
 WebhookEventType = Literal["deny", "require_approval", "budget_exceeded"]
@@ -27,6 +28,7 @@ class EventWebhookConfig:
     on: list[WebhookEventType]
     min_severity: WebhookSeverity
     format: WebhookFormat
+    redact_arguments: Union[bool, list[str]] = False
 
 
 @dataclass(frozen=True)
@@ -137,7 +139,42 @@ def parse_event_webhook_config(
         on=on,
         min_severity=min_severity,
         format=webhook_format,
+        redact_arguments=_parse_redact_arguments(_read_yaml_key(config, "redact_arguments"), logger),
     )
+
+
+def _parse_redact_arguments(raw: Any, logger: Logger) -> Union[bool, list[str]]:
+    if raw is None or isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, list) and all(isinstance(name, str) for name in raw):
+        return raw
+    logger.warn(
+        "events.webhook.redact_arguments must be true or a list of argument names, so every argument is redacted"
+    )
+    return True
+
+
+def redact_event_arguments(
+    arguments: dict[str, Any], redact: Union[bool, list[str]]
+) -> dict[str, Any]:
+    """Hide arguments by name, at any depth. "card.number" is the number inside card."""
+    if redact is True:
+        return {name: "[REDACTED]" for name in arguments}
+    if not redact:
+        return arguments
+    endings = tuple(f".{name}" for name in redact)
+
+    def hide(value: Any, path: str) -> Any:
+        if isinstance(value, list):
+            return [hide(item, path) for item in value]
+        if not isinstance(value, dict):
+            return value
+        return {
+            name: "[REDACTED]" if f"{path}.{name}".endswith(endings) else hide(item, f"{path}.{name}")
+            for name, item in value.items()
+        }
+
+    return cast(dict[str, Any], hide(to_plain(arguments), ".arguments"))
 
 
 def format_generic_payload(event: WebhookEvent) -> dict[str, Any]:
@@ -289,7 +326,9 @@ class EventWebhookEmitter:
         if not self._should_emit(event):
             return
 
-        payload = self._format_payload(event)
+        payload = self._format_payload(
+            replace(event, arguments=redact_event_arguments(event.arguments, self._config.redact_arguments))
+        )
         if isinstance(payload, str):
             body = payload.encode("utf-8")
             content_type = "text/plain; charset=utf-8"

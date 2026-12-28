@@ -1,3 +1,4 @@
+import { asWritten } from '../rules/nested-text.js';
 import type { RuleSeverity } from '../rules/types.js';
 import type { ValidationDecision } from '../types/config.js';
 import type { Logger } from '../utils/logger.js';
@@ -102,6 +103,9 @@ function mapCefSeverity(severity: RuleSeverity | undefined): number {
   return 1;
 }
 
+/**
+ * Hides arguments by name, at any depth. "card.number" is the number inside card.
+ */
 export function redactEventArguments(
   args: Record<string, unknown>,
   redact: boolean | string[]
@@ -109,16 +113,20 @@ export function redactEventArguments(
   if (redact === true) {
     return Object.fromEntries(Object.keys(args).map(k => [k, '[REDACTED]']));
   }
-  if (Array.isArray(redact)) {
-    const result = { ...args };
-    for (const key of redact) {
-      if (Object.prototype.hasOwnProperty.call(result, key)) {
-        result[key] = '[REDACTED]';
-      }
-    }
-    return result;
+  if (!Array.isArray(redact)) {
+    return args;
   }
-  return args;
+
+  const hide = (value: unknown, path: string): unknown => {
+    const written = asWritten(value);
+    if (Array.isArray(written)) return written.map((item) => hide(item, path));
+    if (!isRecord(written)) return written;
+    return Object.fromEntries(Object.entries(written).map(([name, item]) => {
+      const itemPath = `${path}.${name}`;
+      return [name, redact.some((hidden) => itemPath.endsWith(`.${hidden}`)) ? '[REDACTED]' : hide(item, itemPath)];
+    }));
+  };
+  return hide(args, '.arguments') as Record<string, unknown>;
 }
 
 function escapeCef(value: string): string {
@@ -173,12 +181,13 @@ export function resolveEventWebhookConfig(
   }
 
   let redactArguments: boolean | string[] | undefined;
-  if (webhook.redact_arguments === true) {
+  const redact = webhook.redact_arguments;
+  if (Array.isArray(redact) && redact.every((name): name is string => typeof name === 'string')) {
+    redactArguments = redact;
+  } else if (redact !== undefined && redact !== null && redact !== false) {
     redactArguments = true;
-  } else if (Array.isArray(webhook.redact_arguments)) {
-    const validKeys = webhook.redact_arguments.filter((k): k is string => typeof k === 'string');
-    if (validKeys.length > 0) {
-      redactArguments = validKeys;
+    if (redact !== true) {
+      logger.warn('events.webhook.redact_arguments must be true or a list of argument names, so every argument is redacted');
     }
   }
 

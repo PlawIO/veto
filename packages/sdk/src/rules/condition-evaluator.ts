@@ -8,10 +8,18 @@ import type {
 } from './types.js';
 import { isConditionValueRef } from './types.js';
 import { resolveFeedRef } from './feed-provider.js';
+import { numberAsText, replaceMatches, valuesIn } from './nested-text.js';
 
 export interface ConditionEvaluationOptions {
   evaluateExpression?: (expression: string, context: Record<string, unknown>) => boolean;
   allowNestedObjectStringSearch?: boolean;
+  /**
+   * The fields in which `contains` and `matches` look for text at any depth, in
+   * lists too. Rules for results set this for the fields of the result.
+   */
+  searchesInside?: (field: string) => boolean;
+  /** Whether `matches` takes every name in there for text. Rules that hide text set this. */
+  searchesNames?: boolean;
   now?: Date;
   nowMs?: number;
   feedProvider?: FeedProvider;
@@ -486,6 +494,14 @@ function collectNestedStrings(
     .flatMap((entry) => collectNestedStrings(entry, seen));
 }
 
+function hasText(value: unknown, expected: string): boolean {
+  const lower = expected.toLowerCase();
+  for (const [text] of valuesIn(value)) {
+    if (typeof text === 'string' && text.toLowerCase().includes(lower)) return true;
+  }
+  return false;
+}
+
 /**
  * Evaluate a single legacy field/operator/value condition.
  */
@@ -493,7 +509,11 @@ export function evaluateLegacyCondition(
   fieldValue: unknown,
   operator: ConditionOperator,
   expected: unknown,
-  options: Pick<ConditionEvaluationOptions, 'allowNestedObjectStringSearch' | 'unreadableNumberMatches'> = {}
+  options: Pick<
+    ConditionEvaluationOptions,
+    'allowNestedObjectStringSearch' | 'searchesNames' | 'unreadableNumberMatches'
+  > = {},
+  searchInside = false
 ): boolean {
   const allowNestedObjectStringSearch = options.allowNestedObjectStringSearch === true;
   const compareWithLimit = (matches: (value: number, limit: number) => boolean): boolean => {
@@ -518,6 +538,7 @@ export function evaluateLegacyCondition(
       if (typeof fieldValue === 'string' && typeof expected === 'string') {
         return fieldValue.toLowerCase().includes(expected.toLowerCase());
       }
+      if (searchInside && typeof expected === 'string') return hasText(fieldValue, expected);
       if (Array.isArray(fieldValue)) {
         if (typeof expected === 'string') {
           const lower = expected.toLowerCase();
@@ -542,6 +563,7 @@ export function evaluateLegacyCondition(
         }
         return !fieldValue.includes(expected);
       }
+      if (searchInside && typeof expected === 'string') return !hasText(fieldValue, expected);
       if (allowNestedObjectStringSearch && typeof expected === 'string') {
         const lower = expected.toLowerCase();
         return collectNestedStrings(fieldValue)
@@ -568,6 +590,18 @@ export function evaluateLegacyCondition(
           return false;
         }
         return compiled.test(fieldValue);
+      }
+
+      if (searchInside) {
+        const pattern = createSafeRegex(expected, 'gi');
+        if (!pattern) {
+          reportUnsafePattern(expected);
+          return false;
+        }
+        for (const [item, name] of valuesIn(numberAsText(fieldValue), options.searchesNames)) {
+          if (replaceMatches(item, name, pattern, '').count > 0) return true;
+        }
+        return false;
       }
 
       if (!allowNestedObjectStringSearch) {
@@ -681,7 +715,13 @@ export function evaluateCondition(
       );
     }
 
-    return evaluateLegacyCondition(fieldValue, condition.operator, expected, options);
+    return evaluateLegacyCondition(
+      fieldValue,
+      condition.operator,
+      expected,
+      options,
+      options.searchesInside?.(condition.field)
+    );
   }
 
   return false;
