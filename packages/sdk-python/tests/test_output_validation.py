@@ -549,6 +549,10 @@ class TestStructuredResults:
         assert veto.validate_output("any_tool", ["approved"]).decision == "allow"
         assert veto.validate_output("any_tool", ["not approved"]).decision == "block"
 
+    @pytest.mark.parametrize("result", [{"id": 7}, {"state": None}, {"state": 7}, "draft", None])
+    def test_not_contains_holds_for_a_field_without_text(self, result: Any) -> None:
+        assert _decide(result, "output.state", "not_contains", "approved") == "block"
+
     async def test_redacts_in_any_case(self, tmp_path: Path) -> None:
         veto = await _with_rule(tmp_path, "redact", "matches", EMAIL)
 
@@ -722,6 +726,8 @@ class TestStructuredResults:
             ("output.risk", "equals", 95),
             ("output.risk", "in", [95, 96]),
             ("output.risk", "greater_than", 80),
+            ("output.level", "not_equals", "public"),
+            ("output.level", "not_in", ["public"]),
             ("output.level", "not_contains", "public"),
             ("output.tags", "not_contains", "public"),
             ("output.tags", "length_greater_than", 1),

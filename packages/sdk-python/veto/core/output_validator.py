@@ -185,8 +185,8 @@ class OutputValidator:
         """Tell whether a condition is met by the result as it's dumped or as it's printed.
 
         A dump can show a value in another form, such as "admin" for 1. So a condition that says
-        what a value isn't would always be met by the printed one. It only reads that for a field
-        that the dump leaves out.
+        what a value isn't would always be met by one of them. It reads the dump, or what's
+        printed for a field that the dump leaves out.
         """
 
         def is_met_by(context: dict[str, Any], unreadable_number_matches: bool) -> bool:
@@ -199,15 +199,15 @@ class OutputValidator:
             )
 
         dumped, printed = contexts[0], contexts[-1]
-        if is_met_by(dumped, unreadable_number_matches=True):
-            return True
         if printed is dumped:
-            return False
+            return is_met_by(dumped, unreadable_number_matches=True)
         names = (condition.get("field"), condition.get("reference"))
         is_left_out = any(isinstance(name, str) and resolve_field_path(name, dumped) is None for name in names)
-        if str(condition.get("operator")).startswith("not_") and not is_left_out:
-            return False
-        return is_met_by(printed, unreadable_number_matches=is_left_out)
+        if str(condition.get("operator")).startswith("not_"):
+            return is_met_by(printed if is_left_out else dumped, unreadable_number_matches=True)
+        return is_met_by(dumped, unreadable_number_matches=True) or is_met_by(
+            printed, unreadable_number_matches=is_left_out
+        )
 
     def _build_evaluation_contexts(self, tool_name: str, output: Any) -> list[dict[str, Any]]:
         """Return the result as Pydantic dumps it and, if that's not the same, as Python prints it."""

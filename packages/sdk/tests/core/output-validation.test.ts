@@ -1092,6 +1092,19 @@ describe('structured results', () => {
     expect(check(['not approved'], ['block', 'not_contains', 'approved']).decision).toBe('block');
   });
 
+  it.each([
+    [{ state: 'Approved by Bo' }, 'approved'],
+    [{ votes: { 'bo@example.com': 'yes' } }, 'bo@example.com'],
+    [{ votes: { reviewer7: 'yes' } }, 'reviewer7'],
+  ])('finds the same text in %j with contains and not_contains', (result, value) => {
+    expect(check(result, ['block', 'contains', value]).decision).toBe('block');
+    expect(check(result, ['block', 'not_contains', value]).decision).toBe('allow');
+  });
+
+  it.each([{ id: 7 }, { state: null }, { state: 7 }, 'draft', null])('takes %j for a result without the text', (result) => {
+    expect(check(result, ['block', 'not_contains', 'approved'], { field: 'output.state' }).decision).toBe('block');
+  });
+
   it('compares whole items in what is not part of the result', () => {
     const custom = { roles: ['not-admin'] };
     const unless = [{ field: 'custom.roles', operator: 'contains' as const, value: 'admin' }];

@@ -494,6 +494,14 @@ function collectNestedStrings(
     .flatMap((entry) => collectNestedStrings(entry, seen));
 }
 
+function hasText(value: unknown, expected: string): boolean {
+  const lower = expected.toLowerCase();
+  for (const [text] of valuesIn(value)) {
+    if (typeof text === 'string' && text.toLowerCase().includes(lower)) return true;
+  }
+  return false;
+}
+
 /**
  * Evaluate a single legacy field/operator/value condition.
  */
@@ -530,13 +538,7 @@ export function evaluateLegacyCondition(
       if (typeof fieldValue === 'string' && typeof expected === 'string') {
         return fieldValue.toLowerCase().includes(expected.toLowerCase());
       }
-      if (searchInside && typeof expected === 'string') {
-        const lower = expected.toLowerCase();
-        for (const [text] of valuesIn(fieldValue)) {
-          if (typeof text === 'string' && text.toLowerCase().includes(lower)) return true;
-        }
-        return false;
-      }
+      if (searchInside && typeof expected === 'string') return hasText(fieldValue, expected);
       if (Array.isArray(fieldValue)) {
         if (typeof expected === 'string') {
           const lower = expected.toLowerCase();
@@ -561,6 +563,7 @@ export function evaluateLegacyCondition(
         }
         return !fieldValue.includes(expected);
       }
+      if (searchInside && typeof expected === 'string') return !hasText(fieldValue, expected);
       if (allowNestedObjectStringSearch && typeof expected === 'string') {
         const lower = expected.toLowerCase();
         return collectNestedStrings(fieldValue)

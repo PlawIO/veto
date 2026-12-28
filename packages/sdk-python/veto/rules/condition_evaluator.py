@@ -323,8 +323,9 @@ def evaluate_legacy_condition(
     so that an amount Veto can't read doesn't get through.
 
     With ``search_inside``, an operator that looks for text also looks inside lists
-    and dicts. Rules for results set it. With ``search_names``, ``matches`` takes every
-    name in there for text. Rules that hide text set that.
+    and dicts, and ``not_contains`` holds for a missing field. Rules for results set
+    it. With ``search_names``, ``matches`` takes every name in there for text. Rules
+    that hide text set that.
     """
     results = [
         _compare(spelling, operator, expected, unreadable_number_matches, search_inside, search_names)
@@ -344,7 +345,11 @@ def _compare(
     if operator == "not_exists":
         return field_value is _MISSING
     if field_value is _MISSING:
-        return operator == "not_equals" or (operator == "not_in" and isinstance(expected, list))
+        return (
+            operator == "not_equals"
+            or (operator == "not_in" and isinstance(expected, list))
+            or (operator == "not_contains" and search_inside and isinstance(expected, str))
+        )
     if operator == "equals":
         if isinstance(field_value, str) and isinstance(expected, str):
             return field_value.lower() == expected.lower()
@@ -364,12 +369,7 @@ def _compare(
             return expected.lower() not in field_value.lower()
         if isinstance(field_value, list):
             return not _list_contains(field_value, expected)
-        return (
-            search_inside
-            and isinstance(expected, str)
-            and isinstance(field_value, Mapping)
-            and not _has_text(field_value, expected)
-        )
+        return search_inside and isinstance(expected, str) and not _has_text(field_value, expected)
     if operator == "starts_with":
         return (
             isinstance(field_value, str)
