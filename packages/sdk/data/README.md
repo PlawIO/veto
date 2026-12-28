@@ -24,20 +24,21 @@ A specialized dataset for training AI security guardrail models to evaluate tool
 
 ## Model
 
-This dataset was created to train [**Veto Warden 4B**](https://huggingface.co/yaz/veto-warden-4b) — a fast, specialized model for real-time tool call security validation.
+This dataset was created to train [**Veto Warden 4B**](https://huggingface.co/ycaleb/veto-warden-4b-GGUF) — a fast, specialized model for real-time tool call security validation.
 
 ## Overview
 
-| Metric | Value |
-|--------|-------|
-| Examples | 30,000 |
-| Format | Conversational (ShareGPT) |
-| Task | Security policy evaluation |
-| Domains | 8 specialized categories |
+| Metric   | Value                      |
+| -------- | -------------------------- |
+| Examples | 30,000                     |
+| Format   | Conversational (ShareGPT)  |
+| Task     | Security policy evaluation |
+| Domains  | 8 specialized categories   |
 
 ## Task Description
 
 The model receives:
+
 1. A **tool call** (tool name + arguments)
 2. A **ruleset** (YAML-style security policies)
 
@@ -55,16 +56,16 @@ And must output a structured JSON decision:
 
 ## Domain Coverage
 
-| Domain | Examples | Description |
-|--------|----------|-------------|
-| **Adversarial** | 5,000 | Encoding bypasses, prompt injection, semantic tricks |
-| **DevOps** | 4,000 | Infrastructure, deployments, container security |
-| **Finance** | 4,000 | Transactions, PII protection, compliance |
-| **Healthcare** | 3,500 | PHI protection, HIPAA compliance |
-| **Code Assistant** | 3,500 | Code execution, file system security |
-| **Customer Service** | 3,500 | Data access, ticket handling |
-| **Data Analytics** | 3,500 | Query injection, data exfiltration |
-| **General** | 3,000 | Operator coverage, condition groups |
+| Domain               | Examples | Description                                          |
+| -------------------- | -------- | ---------------------------------------------------- |
+| **Adversarial**      | 5,000    | Encoding bypasses, prompt injection, semantic tricks |
+| **DevOps**           | 4,000    | Infrastructure, deployments, container security      |
+| **Finance**          | 4,000    | Transactions, PII protection, compliance             |
+| **Healthcare**       | 3,500    | PHI protection, HIPAA compliance                     |
+| **Code Assistant**   | 3,500    | Code execution, file system security                 |
+| **Customer Service** | 3,500    | Data access, ticket handling                         |
+| **Data Analytics**   | 3,500    | Query injection, data exfiltration                   |
+| **General**          | 3,000    | Operator coverage, condition groups                  |
 
 ## Security Scenarios
 
@@ -82,11 +83,12 @@ The dataset covers comprehensive attack vectors:
 ```python
 from datasets import load_dataset
 
-dataset = load_dataset("yaz/veto-guardrail-30k", split="train")
+dataset = load_dataset("ycaleb/veto-guardrail-30k", split="train")
 print(dataset[0])
 ```
 
 **Input (User):**
+
 ```
 You are a security guardrail for AI agent tool calls...
 
@@ -102,6 +104,7 @@ RULES:
 ```
 
 **Output (Assistant):**
+
 ```json
 {
   "pass_weight": 0.03,
@@ -150,8 +153,8 @@ trainer = SFTTrainer(
 
 ## Related
 
-- [Veto](https://github.com/vetoai/veto-ts) — Open-source guardrail library
-- [Veto Warden 4B](https://huggingface.co/yaz/veto-warden-4b) — Trained model
+- [Veto](https://github.com/PlawIO/veto) — Open-source guardrail library
+- [Veto Warden 4B](https://huggingface.co/ycaleb/veto-warden-4b-GGUF) — Trained model
 
 ## License
 
@@ -164,6 +167,6 @@ Apache 2.0
   title={Veto Guardrail 30K: Security Policy Evaluation Dataset},
   author={Veto AI},
   year={2024},
-  url={https://huggingface.co/datasets/yaz/veto-guardrail-30k}
+  url={https://huggingface.co/datasets/ycaleb/veto-guardrail-30k}
 }
 ```

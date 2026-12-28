@@ -1,17 +1,11 @@
 {
   "id": "veto",
-  "name": "Veto Policy Runtime",
-  "description": "Intercept, validate, and control every agent tool call with Veto policies. Supports local YAML rules and Veto Cloud with human-in-the-loop approvals.",
+  "name": "Veto",
+  "description": "Doesn't work with current versions of OpenClaw. Follow docs.veto.so/docs/integrations/openclaw instead.",
   "version": "0.1.0",
   "author": "Plaw",
   "homepage": "https://veto.so",
   "repository": "https://github.com/PlawIO/veto",
-  "keywords": [
-    "policy-runtime",
-    "tool-calls",
-    "runtime-governance",
-    "authorization",
-    "approval"
-  ],
+  "keywords": ["tool-calls", "guardrails"],
   "capabilities": ["hooks"]
 }

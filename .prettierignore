@@ -5,8 +5,3 @@ node_modules/
 dist/
 .turbo/
 .changeset/
-
-# Helm templates contain Go template directives that Prettier cannot parse.
-helm/**/templates/*.yaml
-helm/**/templates/*.yml
-helm/**/templates/*.tpl

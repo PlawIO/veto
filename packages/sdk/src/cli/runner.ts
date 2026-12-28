@@ -61,11 +61,6 @@ Canonical Commands:
   policy generate --tool <name> --prompt <text> [--mode-hint auto|deterministic|llm] [--target local|cloud] [--save <path>] [--no-template-fallback] [--json]
   policy apply --file <path> [--target local|cloud] [--project <id>] [--json]
   validate --tool <name> --args <json> [--context <json>] [--mode local|cloud|kernel|custom] [--json]
-  login
-  whoami
-  org use <id>
-  project use <id>
-  logout
   mcp connect [--output <path>] [--config <path>] [--server-name <name>] [--cloud] [--json]
   mcp start [--config <path>] [--listen <host:port>] [--upstream <url>] [--transport <mcp-sse|mcp-stdio>] [--api-key <key>] [--policy-server <url>] [--timeout-ms <n>] [--json]
   mcp doctor [--config <path>] [--json]
@@ -98,6 +93,14 @@ Compatibility Commands:
   agent scan
   agent config
 
+Only with an account you already have (the hosted version of Veto closes on March 1, 2027):
+  login
+  whoami
+  org use <id>
+  project use <id>
+  logout
+  --cloud, --mode cloud, --target cloud
+
 Options:
   --repl                        Force Studio mode
   --legacy                      Use legacy line-based REPL
@@ -115,16 +118,14 @@ Options:
 
 Examples:
   veto
-  veto init --cloud --api-key veto_sk_xxx
+  veto init
   veto studio --renderer ink
   veto repl --legacy
   veto policy generate --tool approve_invoice --prompt 'do not approve invoices above $50' --save ./veto/rules/invoices.yaml
-  veto policy apply --file ./veto/rules/invoices.yaml --target cloud --json
+  veto policy apply --file ./invoices.yaml --json
   veto validate --tool approve_invoice --args '{"amount":120}' --mode local --json
-  veto login
-  veto whoami --json
   veto mcp init
-  veto mcp connect --cloud
+  veto mcp connect
   veto mcp doctor --json
   veto mcp start --config ./veto/mcp.config.yaml
   veto import mcp --dry-run

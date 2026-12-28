@@ -1,13 +1,9 @@
-# Veto Skills
+# Skills
 
-Repository-native skills for coding agents.
+Instructions for a coding agent such as Claude Code or Cursor.
 
-## Install (skills.sh)
+[`veto-policy-runtime`](veto-policy-runtime/SKILL.md) puts Veto in front of a project's agent tools, and writes, tries and tests its rules. Add it with:
 
 ```bash
 npx skills add PlawIO/veto
 ```
-
-## Available Skills
-
-- [`veto-policy-runtime`](./veto-policy-runtime/SKILL.md): create/apply/check Veto policies with deterministic-first flow and create-only safety constraints.

@@ -1,7 +1,7 @@
 {
   "name": "veto-cli",
   "version": "1.18.0",
-  "description": "Compatibility Veto CLI package for Studio and headless workflows",
+  "description": "The veto command: write, try and test rules for what your AI agent may do",
   "type": "module",
   "bin": {
     "veto": "dist/bin.js",
@@ -18,6 +18,17 @@
     "url": "https://github.com/PlawIO/veto",
     "directory": "packages/cli"
   },
+  "homepage": "https://docs.veto.so/docs/sdk/cli",
+  "bugs": "https://github.com/PlawIO/veto/issues",
+  "keywords": [
+    "ai-agents",
+    "tool-calls",
+    "guardrails",
+    "rules",
+    "claude-code",
+    "mcp",
+    "cli"
+  ],
   "publishConfig": {
     "access": "public",
     "provenance": true

@@ -1,7 +1,7 @@
 {
   "name": "veto-monorepo",
   "private": true,
-  "description": "The permission layer for AI agents",
+  "description": "Checks every tool call an AI agent makes against rules you write",
   "repository": {
     "type": "git",
     "url": "https://github.com/PlawIO/veto"
@@ -13,14 +13,11 @@
     "lint": "turbo lint --filter='./packages/*'",
     "dev:cli": "pnpm --filter veto-cli dev",
     "dev:sdk": "pnpm --filter veto-sdk dev",
-    "dev:web": "pnpm --filter @veto/web dev",
     "build:cli": "pnpm --filter veto-cli build",
     "build:sdk": "pnpm --filter veto-sdk build",
-    "build:web": "pnpm --filter @veto/web build",
     "check:dependency-zones": "node scripts/check-dependency-zones.mjs",
     "smoke:ts-base": "node scripts/smoke-ts-base.mjs",
     "smoke:python-base": "python3 scripts/smoke-python-base.py",
-    "smoke:finance-demo": "node scripts/smoke-finance-demo.mjs",
     "test:core": "cargo test --manifest-path crates/veto-core/Cargo.toml",
     "changeset": "changeset",
     "version": "node scripts/version.mjs",
@@ -70,5 +67,5 @@
   "packageManager": "pnpm@9.15.0",
   "license": "Apache-2.0",
   "author": "Plaw, Inc.",
-  "homepage": "https://veto.run"
+  "homepage": "https://veto.so"
 }

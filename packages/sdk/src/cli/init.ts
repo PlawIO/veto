@@ -239,8 +239,7 @@ export async function init(options: InitOptions = {}): Promise<InitResult> {
       log('  1. Describe a policy in prose: npx --package veto-cli@latest veto policy generate --tool bash --prompt "block rm -rf" --save ./veto/rules/block-rm-rf.yaml', quiet);
       log('  2. Or hand-edit YAML rules in veto/rules/', quiet);
     }
-    log('  3. Use Veto in your application (local mode is default):', quiet);
-    log('  4. Optional: set VETO_API_KEY to switch to cloud mode', quiet);
+    log('  3. Use Veto in your application:', quiet);
     log('', quiet);
     log('     import { protect } from "veto-sdk";', quiet);
     log('', quiet);

@@ -1,4 +1,4 @@
-import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { init } from 'veto-sdk/cli';
 import {
@@ -111,33 +111,23 @@ function createPackageJson(projectName: string): string {
 
 function createReadme(projectName: string, pack: string | undefined): string {
   const packLine = pack
-    ? `- Veto rules extend \`${pack}\`. Review and tune \`veto/rules/defaults.yaml\` for your system. Starter packs are policy templates, not compliance claims.`
-    : '- Veto starts in local mode with default rules in `veto/rules/defaults.yaml`.';
+    ? ` It starts from \`${pack}\`. That's a starting point, not proof that you meet a standard.`
+    : '';
 
   return `# ${projectName}
 
-Minimal TypeScript app guarded by Veto.
-
-## Next steps
+A small TypeScript app with [Veto](https://docs.veto.so) in front of its tools.
 
 \`\`\`bash
 npm install
-npm run dev
+npm run dev      # run it while you work on it
+npm run build    # compile it to dist/
+npm start        # run what you compiled
 \`\`\`
 
-Useful commands:
-
-\`\`\`bash
-npm run build
-npm start
-\`\`\`
-
-Notes:
-
-${packLine}
-- Local mode needs no API key.
-- To use Veto Cloud later, set \`VETO_API_KEY\` in \`.env\` or configure \`veto/veto.config.yaml\`.
-- Do not commit secrets or local Veto config files that contain secrets.
+- **\`src/index.ts\`** holds the tools. Put your own code in \`handler\`.
+- **\`veto/rules/defaults.yaml\`** holds the rules that Veto checks each call against.${packLine} The [rule format](https://docs.veto.so/docs/rules/yaml-format) shows how to write one.
+- **Keep keys and passwords out of git.** \`.env\` is already ignored.
 `;
 }
 
@@ -158,10 +148,7 @@ function createGitignore(hasInlineApiKey: boolean): string {
 }
 
 function createEnvExample(): string {
-  return `# Copy this file to .env for local development.
-# Local Veto mode does not need an API key.
-
-# Veto Cloud only:
+  return `# For the hosted version of Veto, which closes on March 1, 2027.
 # VETO_API_KEY=veto_...
 `;
 }
@@ -235,12 +222,17 @@ main().catch((error: unknown) => {
 `;
 }
 
-function createNodeTsTemplates(projectName: string, pack: string | undefined, hasInlineApiKey: boolean): FileTemplate[] {
+function createNodeTsTemplates(
+  projectName: string,
+  pack: string | undefined,
+  hasInlineApiKey: boolean,
+  usesApiKey: boolean
+): FileTemplate[] {
   return [
     { path: 'package.json', content: createPackageJson(projectName) },
     { path: 'README.md', content: createReadme(projectName, pack) },
     { path: '.gitignore', content: createGitignore(hasInlineApiKey) },
-    { path: '.env.example', content: createEnvExample() },
+    ...(usesApiKey ? [{ path: '.env.example', content: createEnvExample() }] : []),
     { path: 'tsconfig.json', content: createTsconfig() },
     { path: 'src/index.ts', content: createSource() },
   ];
@@ -309,7 +301,8 @@ export async function scaffoldCreateVetoApp(
 
   await ensureTargetDirectory(targetDir);
 
-  const templates = createNodeTsTemplates(projectName, pack, hasInlineApiKey);
+  const usesApiKey = options.cloud === true || hasInlineApiKey;
+  const templates = createNodeTsTemplates(projectName, pack, hasInlineApiKey, usesApiKey);
   for (const fileTemplate of templates) {
     await writeTemplateFile(targetDir, fileTemplate);
     createdFiles.push(fileTemplate.path);
@@ -337,11 +330,6 @@ export async function scaffoldCreateVetoApp(
 
   if (await pathExists(resolve(targetDir, 'node_modules'))) {
     throw new Error('Scaffold unexpectedly created node_modules.');
-  }
-
-  const envExample = await readFile(resolve(targetDir, '.env.example'), 'utf-8');
-  if (options.apiKey && envExample.includes(options.apiKey)) {
-    throw new Error('Root .env.example must not contain API key values.');
   }
 
   return {

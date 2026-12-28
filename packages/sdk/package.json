@@ -1,7 +1,7 @@
 {
   "name": "veto-sdk",
   "version": "2.16.0",
-  "description": "Policy runtime for AI agent tool calls",
+  "description": "Checks every tool call your AI agent makes against rules you write",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
@@ -22,12 +22,13 @@
     "prepublishOnly": "npm run build"
   },
   "keywords": [
-    "ai",
-    "agent",
-    "policy-runtime",
+    "ai-agents",
     "tool-calls",
-    "runtime-governance",
+    "guardrails",
+    "rules",
     "authorization",
+    "human-in-the-loop",
+    "mcp",
     "llm",
     "openai",
     "anthropic",
@@ -43,6 +44,8 @@
     "url": "https://github.com/PlawIO/veto",
     "directory": "packages/sdk"
   },
+  "homepage": "https://docs.veto.so",
+  "bugs": "https://github.com/PlawIO/veto/issues",
   "publishConfig": {
     "access": "public",
     "provenance": true

@@ -5,7 +5,7 @@
  * single-threaded event loop (no race conditions on Map reads/writes).
  *
  * Limitations: process-local only. Resets on restart. For multi-process
- * deployments, use cloud mode with stateful counters.
+ * deployments, use `RedisRateLimitStore`.
  */
 const store = new Map<string, number[]>();
 

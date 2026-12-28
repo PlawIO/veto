@@ -14,10 +14,11 @@ body:
       description: Which package should this feature be in?
       options:
         - veto-sdk (TypeScript)
-        - veto-sdk (Python)
+        - veto (Python)
         - veto-cli
-        - All packages
-        - New package
+        - create-veto-app
+        - veto-bash
+        - Another one, or several
     validations:
       required: true
 
@@ -62,7 +63,7 @@ body:
       options:
         - Nice to have
         - Important for my use case
-        - Blocking my adoption of Veto
+        - I can't use Veto without it
     validations:
       required: true
 

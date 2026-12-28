@@ -6,69 +6,32 @@
     "primary": "#000000"
   },
   "navigation": {
-    "groups": [
-      {
-        "group": "Overview",
-        "pages": ["README", "CONTRIBUTING", "BENCHMARKS"]
-      },
-      {
-        "group": "Guides",
-        "pages": [
-          "docs/hitl-guide",
-          "docs/self-hosting",
-          "docs/polymarket-mcp-guide"
-        ]
-      },
-      {
-        "group": "Install",
-        "pages": [
-          "docs/install/k8s",
-          "docs/install/aws",
-          "docs/install/gcp",
-          "docs/install/azure",
-          "docs/install/air-gapped"
-        ]
-      },
-      {
-        "group": "Supply chain",
-        "pages": ["docs/verifying-images"]
-      }
-    ]
+    "pages": ["docs/neon"]
   },
-  "navbar": {
-    "links": [
-      {
-        "type": "github",
-        "href": "https://github.com/PlawIO/veto"
-      },
-      {
-        "label": "veto-sdk",
-        "href": "https://github.com/PlawIO/veto/tree/master/packages/sdk"
-      },
-      {
-        "label": "veto-cli",
-        "href": "https://github.com/PlawIO/veto/tree/master/packages/cli"
-      }
-    ]
-  },
-  "footer": {
-    "socials": {
-      "github": "https://github.com/PlawIO/veto"
+  "redirects": [
+    {
+      "source": "/",
+      "destination": "https://docs.veto.so"
     },
-    "links": [
-      {
-        "header": "Packages",
-        "items": [
-          {
-            "label": "veto-sdk",
-            "href": "https://github.com/PlawIO/veto/tree/master/packages/sdk"
-          },
-          {
-            "label": "veto-cli",
-            "href": "https://github.com/PlawIO/veto/tree/master/packages/cli"
-          }
-        ]
-      }
-    ]
-  }
+    {
+      "source": "/README",
+      "destination": "https://docs.veto.so"
+    },
+    {
+      "source": "/CONTRIBUTING",
+      "destination": "https://github.com/PlawIO/veto/blob/master/CONTRIBUTING.md"
+    },
+    {
+      "source": "/BENCHMARKS",
+      "destination": "https://github.com/PlawIO/veto/blob/master/BENCHMARKS.md"
+    },
+    {
+      "source": "/docs/hitl-guide",
+      "destination": "https://docs.veto.so/docs/rules/yaml-format#human-approval-require_approval"
+    },
+    {
+      "source": "/docs/:slug*",
+      "destination": "https://docs.veto.so/docs"
+    }
+  ]
 }

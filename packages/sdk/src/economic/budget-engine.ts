@@ -41,8 +41,7 @@ export class LocalBudgetEngine implements BudgetEngine {
       if (budget.scope !== 'session') {
         this.logger.warn(
           'LocalBudgetEngine only supports session scope — ' +
-          `ignoring ${budget.scope} budget. ` +
-          'Use Veto Cloud for agent/user/global scopes.',
+          `ignoring ${budget.scope} budget.`,
           { scope: budget.scope, window: budget.window }
         );
         continue;

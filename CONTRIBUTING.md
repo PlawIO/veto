@@ -1,10 +1,12 @@
 # Contributing to Veto
 
-There's no standard authorization layer for AI agents yet. We're building it. If that's interesting to you, we'd love your help.
+Thanks for helping. This page takes you from an idea to a merged pull request.
 
-This guide covers everything you need to go from idea → merged PR.
+For a bigger change, [open an issue](https://github.com/PlawIO/veto/issues/new/choose) first, so nobody does the work twice.
 
-## Quick start
+## Set up
+
+You need Node.js 20 or later and pnpm 9.
 
 ```bash
 git clone https://github.com/PlawIO/veto.git
@@ -14,130 +16,56 @@ pnpm build
 pnpm test
 ```
 
-## Project structure
+| Folder                                 | What's in it                                                      |
+| -------------------------------------- | ----------------------------------------------------------------- |
+| `packages/sdk`                         | `veto-sdk` for TypeScript, and the code behind the `veto` command |
+| `packages/sdk-python`                  | `veto` for Python                                                 |
+| `packages/cli`                         | `veto-cli`, which publishes the command                           |
+| `packages/create-veto-app`             | The starter app                                                   |
+| `packages/bash` and `crates/veto-bash` | `veto-bash`                                                       |
+| `conformance`                          | Cases that TypeScript and Python have to answer the same way      |
 
-```
-veto/
-├── packages/
-│   ├── sdk/           # TypeScript SDK (npm: veto-sdk)
-│   ├── sdk-python/    # Python SDK (pip: veto)
-│   └── cli/           # CLI + TUI (npm: veto-cli)
-└── .changeset/        # Version management
-```
+## Make a change
 
-## Development workflow
-
-### 1. Create a branch
-
-```bash
-git checkout -b feat/sdk/your-feature   # SDK feature
-git checkout -b feat/cli/your-feature   # CLI feature
-git checkout -b fix/sdk/your-fix        # SDK bugfix
-```
-
-### 2. Make changes
+1. Make a branch, such as `feat/sdk/your-feature` or `fix/cli/your-fix`.
+2. Change the code. `pnpm dev:sdk` and `pnpm dev:cli` rebuild while you work.
+3. Add a test that fails without your change.
+4. If your change affects a published package, run `pnpm changeset`. Pick `patch` for a fix, `minor` for something new and `major` for something that breaks existing code. Write one sentence for the people who use it.
+5. Run the checks:
 
 ```bash
-pnpm dev:sdk    # Watch SDK
-pnpm dev:cli    # Watch CLI
-pnpm dev:web    # Landing page dev server
+pnpm lint
+pnpm build
+pnpm typecheck
+pnpm test
 ```
 
-Code style:
-
-- **TypeScript**: Use `.js` extensions in imports
-- **Types**: Explicit param/return types, use `type` imports
-- **Errors**: Throw typed errors, never `process.exit()` in libraries
-- **Tests**: Add tests for new functionality
-
-### 3. Add a changeset
-
-Every PR that affects a published package needs a changeset:
-
-```bash
-pnpm changeset
-```
-
-Select changed packages, pick a bump type, write a one-liner summary.
-
-Bump guidelines:
-
-- `patch`: Bug fixes, dependency updates
-- `minor`: New features, non-breaking additions
-- `major`: Breaking changes
-
-### 4. Run checks
-
-```bash
-pnpm build      # Build all packages
-pnpm test       # Run all tests
-pnpm typecheck  # Type check
-```
-
-### 5. Open a PR
-
-- Conventional title: `feat: ...`, `fix: ...`, `chore: ...`, `docs: ...`
-- Reference issues: `Fixes #123`
-- A bot will walk you through any remaining steps (changeset, CLA)
-
-If your PR touches `packages/sdk`, `packages/sdk-python`, or `packages/cli`, include a changeset unless a maintainer labels it `release-exempt`.
-
-## Testing
-
-```bash
-pnpm test                           # All tests
-pnpm --filter veto-sdk test         # SDK only
-pnpm --filter veto-cli test         # CLI only
-pnpm --filter veto-sdk test:watch   # Watch mode
-```
-
-**Python SDK:**
+For Python:
 
 ```bash
 cd packages/sdk-python
 pip install -e ".[dev]"
-pytest -v
+pytest
 ruff check veto
 mypy veto --ignore-missing-imports
 ```
 
-## Release process
+If Veto behaves differently in one language after your change, change the other one too, or say in the pull request why not.
 
-Fully automated. Merge a PR with a changeset → a "Version Packages" PR appears → merge that to publish to npm and PyPI and cut a GitHub release. Nothing manual.
+## Open a pull request
 
-```bash
-gh workflow run release.yml -f force=true   # maintainers only — force a release
-```
+- Start the title with `feat:`, `fix:`, `docs:` or `chore:`.
+- Name the issue it closes, as in `Fixes #123`.
+- The first time, a bot asks you to sign the [Contributor License Agreement](CLA.md). You reply with one line, and only once.
 
-## CI
+After the merge, your changeset goes into a release pull request. When that's merged, npm and PyPI get the new version.
 
-Every PR runs:
+## Code style
 
-- `CI` — build, typecheck, test
-- `Dependency Review` — blocks high-severity dependency risk
-- `PR Title` — conventional format check
-- `Changeset Required` — ensures package changes are versioned
+- In TypeScript imports, write the `.js` ending.
+- Give parameters and return values a type. Use `import type` for types.
+- Throw an error with a type. Never call `process.exit()` in a library.
 
-## Commands
+## Questions
 
-| Command          | What it does             |
-| ---------------- | ------------------------ |
-| `pnpm install`   | Install all dependencies |
-| `pnpm build`     | Build all packages       |
-| `pnpm test`      | Run all tests            |
-| `pnpm typecheck` | Type check all packages  |
-| `pnpm changeset` | Add a changeset          |
-| `pnpm dev:sdk`   | Watch SDK                |
-| `pnpm dev:cli`   | Watch CLI                |
-| `pnpm dev:web`   | Start web dev server     |
-
-## Getting help
-
-- [GitHub Issues](https://github.com/PlawIO/veto/issues) — bugs and feature requests
-- [GitHub Discussions](https://github.com/PlawIO/veto/discussions) — questions and ideas
-
-## One housekeeping thing
-
-First-time contributors need to sign a [Contributor License Agreement](CLA.md). A bot handles it — when you open your first PR it'll post a comment, you reply with one line, and you're done. You only ever sign once.
-
-It's standard practice for open-source projects with a company behind them. It lets us keep the project healthy and properly licensed for everyone using it.
+[Open an issue](https://github.com/PlawIO/veto/issues/new/choose). If you found a way past a rule, [report it privately](SECURITY.md) instead.

@@ -3,7 +3,7 @@ name = "veto-bash-native"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Rust-first policy runtime for bash tool calls with MCP support"
+description = "Checks shell commands against Veto rules before bash runs them"
 
 [[bin]]
 name = "veto-bash-native"

@@ -1,7 +1,7 @@
 {
   "name": "veto-bash",
   "version": "0.2.3",
-  "description": "Rust-first policy runtime for bash tool calls with MCP support",
+  "description": "Checks shell commands against your Veto rules before bash runs them, on Linux",
   "type": "module",
   "bin": {
     "veto-bash": "dist/bin.js"
@@ -17,6 +17,15 @@
     "url": "https://github.com/PlawIO/veto",
     "directory": "packages/bash"
   },
+  "homepage": "https://github.com/PlawIO/veto/tree/master/packages/bash#readme",
+  "bugs": "https://github.com/PlawIO/veto/issues",
+  "keywords": [
+    "bash",
+    "shell",
+    "ai-agents",
+    "guardrails",
+    "linux"
+  ],
   "publishConfig": {
     "access": "public",
     "provenance": true,

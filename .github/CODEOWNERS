@@ -7,8 +7,5 @@
 # CLI owned by CLI team
 /packages/cli/ @plawlost
 
-# Web owned by web team
-/apps/web/ @plawlost
-
 # CI/Infra requires admin review
 /.github/ @plawlost

@@ -995,8 +995,8 @@ function generateFromSentence(
     yaml,
     notes: notes.join('\n'),
     warnings: [
-      'No cloud, self-hosted, or kernel generation endpoint configured. Using local deterministic template fallback; review the generated YAML before enforcing it.',
-      'No prompt or policy data leaves this machine in template fallback. Configure VETO_API_KEY, llm.baseUrl, or kernel mode for LLM-assisted generation.',
+      'No self-hosted or kernel generation endpoint configured. Using local deterministic template fallback; review the generated YAML before enforcing it.',
+      'No prompt or policy data leaves this machine in template fallback. Configure llm.baseUrl or kernel mode for LLM-assisted generation.',
     ],
   };
 }
@@ -1122,7 +1122,7 @@ export async function generatePolicyFromPrompt(options: {
   if (!endpoint) {
     if (!allowTemplateFallback) {
       throw new Error(
-        'No generation endpoint configured. Configure VETO_API_KEY, kernel mode, or self-hosted llm.baseUrl, or allow local deterministic template fallback.'
+        'No generation endpoint configured. Configure kernel mode or self-hosted llm.baseUrl, or allow local deterministic template fallback.'
       );
     }
     return options.modeHint === 'llm'

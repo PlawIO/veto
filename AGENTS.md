@@ -1,62 +1,44 @@
 # AGENTS.md
 
-> **For strategy, positioning, and business context, see [VISION.md](./VISION.md).**
+Veto checks every tool call an AI agent makes against rules the user writes. It runs in the user's own code, in TypeScript and Python, without an account. It's free and open source. Say it in those words, and don't promise what the code doesn't do.
 
-## Monorepo Navigation
+## Where things are
 
-| Package                                        | Purpose                            | Guide                                                   |
-| ---------------------------------------------- | ---------------------------------- | ------------------------------------------------------- |
-| [`packages/sdk`](./packages/sdk)               | TypeScript SDK for agentic apps    | [TS SDK AGENTS.md](./packages/sdk/AGENTS.md)            |
-| [`packages/sdk-python`](./packages/sdk-python) | Python SDK for agentic apps        | [Python SDK AGENTS.md](./packages/sdk-python/AGENTS.md) |
-| [`packages/cli`](./packages/cli)               | CLI + TUI for AI coding assistants | [CLI AGENTS.md](./packages/cli/AGENTS.md)               |
+| Folder                                         | What's in it                                                                                  |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| [`packages/sdk`](./packages/sdk)               | `veto-sdk` for TypeScript, and the code behind the `veto` command                             |
+| [`packages/sdk-python`](./packages/sdk-python) | `veto` for Python                                                                             |
+| [`packages/cli`](./packages/cli)               | `veto-cli`, a thin package around that command. See its [AGENTS.md](./packages/cli/AGENTS.md) |
+| [`conformance`](./conformance)                 | Cases that both languages have to answer the same way                                         |
 
-## Quick Commands
+The docs at https://docs.veto.so are in another repository.
+
+## Commands
 
 ```bash
-pnpm install          # Install all dependencies
-pnpm build            # Build all packages (turbo-cached)
-pnpm test             # Test all packages (turbo-cached)
-pnpm typecheck        # Typecheck all packages
-pnpm dev:sdk          # Watch SDK
-pnpm dev:cli          # Watch CLI
-pnpm changeset        # Add a changeset for releases
+pnpm install
+pnpm build
+pnpm test
+pnpm typecheck
+pnpm lint
+pnpm dev:sdk          # rebuild the SDK while you work
+pnpm dev:cli          # the same for the CLI
+pnpm changeset        # needed for every change to a published package
 ```
 
-## Code Style (All Packages)
+## Code style
 
-- **TypeScript ESM**: Use `.js` extensions in imports (`import { x } from './foo.js'`)
-- **Types**: Explicit param/return types; use `type` imports for type-only
-- **Naming**: camelCase (functions/vars), PascalCase (types/classes), UPPER_SNAKE (constants)
-- **Errors**: Throw typed errors, never `process.exit()` in libraries
-  - SDK: `ToolCallDeniedError`, `RuleSchemaError`
-  - CLI: `CLIError`, `ConfigError`, `ValidationError`, `AgentError`, `NetworkError`
-- **Tests**: Vitest with `describe`/`it`/`expect`, pattern `test/*.test.ts` or `tests/*.test.ts`
+- **TypeScript ESM**: use `.js` extensions in imports (`import { x } from './foo.js'`)
+- **Types**: explicit parameter and return types, `import type` for types
+- **Names**: camelCase for functions and variables, PascalCase for types and classes, UPPER_SNAKE for constants
+- **Errors**: throw typed errors, such as `ToolCallDeniedError` or `RuleSchemaError`. Never call `process.exit()` in a library
+- **Tests**: Vitest with `describe`, `it` and `expect` for TypeScript, pytest for Python
+- **When Veto can't check a call, it refuses it.** Don't add a path that lets a call through because something failed
 
-## CI/CD
+## Releases
 
-### Build System
+1. Add a changeset with `pnpm changeset`.
+2. After the merge to `master`, a bot opens or updates the pull request "chore: release packages".
+3. Merging that one publishes to npm and PyPI.
 
-- **Turborepo**: All builds/tests are turbo-cached for speed
-- **Parallel**: SDK + CLI build/test run in parallel
-- **Cache**: Local `.turbo/` cache, CI uses remote caching
-
-### Release Process (Changesets)
-
-1. Make changes, add a changeset: `pnpm changeset`
-2. PR merges to `master`
-3. "Version Packages" PR auto-created
-4. Merge that PR → auto-publishes to npm (SDK, CLI) and PyPI (Python SDK)
-
-### Branching
-
-- `feat/sdk/*`, `feat/cli/*` - New features
-- `fix/sdk/*`, `fix/cli/*` - Bug fixes
-- `chore/infra/*` - CI/tooling
-
-## Links
-
-- **Repo**: https://github.com/PlawIO/veto
-- **npm SDK**: https://npmjs.com/package/veto-sdk
-- **npm CLI**: https://npmjs.com/package/veto-cli
-- **PyPI SDK**: https://pypi.org/project/veto
-- **Landing**: https://veto.so
+[Release supply chain](./docs/release-supply-chain.md) has the details.

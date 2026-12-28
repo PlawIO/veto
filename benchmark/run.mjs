@@ -5,7 +5,6 @@ import { dirname, resolve } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRequire } from 'node:module';
-import { getAgtComparison } from './agt-adapter.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const DIST_EVALUATOR = resolve(ROOT, 'packages/sdk/dist/rules/local-evaluator.js');
@@ -15,18 +14,15 @@ const requireFromSdk = createRequire(resolve(ROOT, 'packages/sdk/package.json'))
 const DEFAULTS = {
   pr: {
     localIterations: 50_000,
-    serverIterations: 250,
   },
   full: {
     localIterations: 1_000_000,
-    serverIterations: 10_000,
   },
 };
 
 const THRESHOLDS = {
   'single-rule-local': 0.05,
   'hundred-rule-local': 0.5,
-  'server-loopback': 30,
 };
 
 function parseArgs(argv) {
@@ -35,19 +31,14 @@ function parseArgs(argv) {
     gate: false,
     baselineDir: resolve(ROOT, 'benchmark/baselines'),
     output: resolve(ROOT, 'benchmark/results/latest.json'),
-    serverUrl: process.env.VETO_BENCHMARK_SERVER_URL ?? 'http://localhost:3001',
-    includeServer: process.env.VETO_BENCHMARK_SERVER === '1',
   };
 
   for (const arg of argv) {
     if (arg === '--gate') args.gate = true;
-    else if (arg === '--include-server') args.includeServer = true;
     else if (arg.startsWith('--mode=')) args.mode = arg.slice('--mode='.length);
     else if (arg.startsWith('--baseline-dir=')) args.baselineDir = resolve(ROOT, arg.slice('--baseline-dir='.length));
     else if (arg.startsWith('--output=')) args.output = resolve(ROOT, arg.slice('--output='.length));
-    else if (arg.startsWith('--server-url=')) args.serverUrl = arg.slice('--server-url='.length);
     else if (arg.startsWith('--local-iterations=')) args.localIterations = Number(arg.slice('--local-iterations='.length));
-    else if (arg.startsWith('--server-iterations=')) args.serverIterations = Number(arg.slice('--server-iterations='.length));
   }
 
   if (!DEFAULTS[args.mode]) {
@@ -55,7 +46,6 @@ function parseArgs(argv) {
   }
 
   args.localIterations ??= DEFAULTS[args.mode].localIterations;
-  args.serverIterations ??= DEFAULTS[args.mode].serverIterations;
   return args;
 }
 
@@ -158,66 +148,8 @@ async function runLocalWorkload({ id, name, iterations, rules, toolName, args, e
   };
 }
 
-async function canReachServer(serverUrl) {
-  try {
-    const response = await fetch(`${serverUrl}/health`, { method: 'GET', signal: AbortSignal.timeout(500) });
-    return response.ok || response.status < 500;
-  } catch {
-    try {
-      const response = await fetch(`${serverUrl}/v1/validate`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ toolName: 'bash', arguments: { command: 'echo warmup' } }),
-        signal: AbortSignal.timeout(500),
-      });
-      return response.status < 500;
-    } catch {
-      return false;
-    }
-  }
-}
-
-async function runServerWorkload({ iterations, serverUrl }) {
-  if (!(await canReachServer(serverUrl))) {
-    return {
-      id: 'server-loopback',
-      name: 'localhost PDP server eval',
-      kind: 'server',
-      iterations: 0,
-      skipped: true,
-      skip_reason: `No PDP reachable at ${serverUrl}. Start one and rerun with --include-server --server-url=${serverUrl}.`,
-      threshold_p99_ms: THRESHOLDS['server-loopback'],
-      p50_ms: null,
-      p95_ms: null,
-      p99_ms: null,
-    };
-  }
-
-  const payload = JSON.stringify({ toolName: 'bash', arguments: { command: 'echo hello' } });
-  const samples = new Array(iterations);
-  for (let i = 0; i < iterations; i += 1) {
-    const start = nowMs();
-    const response = await fetch(`${serverUrl}/v1/validate`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: payload,
-    });
-    await response.arrayBuffer();
-    samples[i] = nowMs() - start;
-  }
-
-  return {
-    id: 'server-loopback',
-    name: 'localhost PDP server eval',
-    kind: 'server',
-    iterations,
-    threshold_p99_ms: THRESHOLDS['server-loopback'],
-    ...summarize(samples),
-  };
-}
-
 async function loadBaselines(dir) {
-  const ids = ['single-rule-local', 'hundred-rule-local', 'server-loopback'];
+  const ids = ['single-rule-local', 'hundred-rule-local'];
   const baselines = new Map();
   for (const id of ids) {
     const path = resolve(dir, `${id}.json`);
@@ -230,7 +162,6 @@ async function loadBaselines(dir) {
 function checkGate(results, baselines) {
   const failures = [];
   for (const result of results) {
-    if (result.skipped || result.p99_ms === null) continue;
     const baseline = baselines.get(result.id);
     if (!baseline) {
       failures.push(`${result.id}: missing baseline`);
@@ -252,8 +183,7 @@ function printTable(results) {
   console.log('| Workload | Iterations | p50 ms | p95 ms | p99 ms | Threshold p99 |');
   console.log('| --- | ---: | ---: | ---: | ---: | ---: |');
   for (const r of results) {
-    const fmt = (v) => v === null || v === undefined ? 'skipped' : v.toFixed(6);
-    console.log(`| ${r.name}${r.skipped ? ' (skipped)' : ''} | ${r.iterations} | ${fmt(r.p50_ms)} | ${fmt(r.p95_ms)} | ${fmt(r.p99_ms)} | ${r.threshold_p99_ms} |`);
+    console.log(`| ${r.name} | ${r.iterations} | ${r.p50_ms.toFixed(6)} | ${r.p95_ms.toFixed(6)} | ${r.p99_ms.toFixed(6)} | ${r.threshold_p99_ms} |`);
   }
 }
 
@@ -287,23 +217,6 @@ async function main() {
     evaluateRulesLocally,
   }));
 
-  if (args.includeServer || args.mode === 'full') {
-    results.push(await runServerWorkload({ iterations: args.serverIterations, serverUrl: args.serverUrl }));
-  } else {
-    results.push({
-      id: 'server-loopback',
-      name: 'localhost PDP server eval',
-      kind: 'server',
-      iterations: 0,
-      skipped: true,
-      skip_reason: 'Skipped in PR mode unless --include-server or VETO_BENCHMARK_SERVER=1 is set.',
-      threshold_p99_ms: THRESHOLDS['server-loopback'],
-      p50_ms: null,
-      p95_ms: null,
-      p99_ms: null,
-    });
-  }
-
   const report = {
     generated_at: new Date().toISOString(),
     mode: args.mode,
@@ -315,13 +228,11 @@ async function main() {
     },
     methodology: {
       local_iterations: args.localIterations,
-      server_iterations: args.serverIterations,
       local_evaluator: 'packages/sdk/dist/rules/local-evaluator.js evaluateRulesLocally',
       hundred_rule_packs: ['coding-agent.yaml', 'financial.yaml', 'crypto-trading.yaml'],
       hundred_rule_note: 'Merged pack rules are expanded deterministically to 100 rules for a fixed corpus; final rule matches after scanning prior rules.',
     },
     results,
-    competitors: [getAgtComparison()],
   };
 
   await mkdir(dirname(args.output), { recursive: true });

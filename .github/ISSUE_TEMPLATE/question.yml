@@ -1,0 +1,11 @@
+name: Question
+description: Ask how to do something with Veto
+labels: ["question"]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: What do you want to do?
+      description: If you have a rule or some code already, add it here.
+    validations:
+      required: true

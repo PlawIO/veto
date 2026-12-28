@@ -9,7 +9,7 @@ hashes with the originals, and verifies the receipt chain.
 The example only evaluates policy. It does not export reports or execute an
 external tool. Neon is optional for Veto itself; this example requires Neon
 because it demonstrates database-backed receipt storage. See the
-[Neon guide](../../docs/neon.md) and [self-hosting guide](../../docs/self-hosting.md).
+[Neon guide](../../docs/neon.md).
 
 ## Run
 
@@ -72,9 +72,8 @@ the unique run ID. Repeating the demo preserves previous runs.
 - `npm test` exercises real local policy evaluation and a simulated SQL boundary,
   including corruption and connection failure. It does **not** contact Neon.
   Running the demo with your connection string is the live integration check.
-- This is an application-level persistence example, not a PostgreSQL storage
-  backend for Veto's hosted/control-plane service. The transaction covers audit
-  inserts only. It does not make external tool execution atomic with logging.
+- The transaction covers the inserts only. It does not make external tool
+  execution atomic with logging.
 - Hash comparison and chain verification detect changes relative to the original
   receipts in this run. They do not make a database immutable or authenticate a
   writer. Production deployments need their own access controls, retention,

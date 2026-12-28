@@ -1,7 +1,7 @@
 {
   "name": "create-veto-app",
   "version": "0.2.20",
-  "description": "Scaffold a minimal Veto TypeScript agent project",
+  "description": "Starts a new TypeScript app with Veto in front of its AI agent's tools",
   "type": "module",
   "bin": {
     "create-veto-app": "dist/bin.js"
@@ -17,6 +17,15 @@
     "url": "https://github.com/PlawIO/veto",
     "directory": "packages/create-veto-app"
   },
+  "homepage": "https://docs.veto.so/docs/getting-started/create-veto-app",
+  "bugs": "https://github.com/PlawIO/veto/issues",
+  "keywords": [
+    "create-app",
+    "ai-agents",
+    "tool-calls",
+    "guardrails",
+    "typescript"
+  ],
   "publishConfig": {
     "access": "public",
     "provenance": true

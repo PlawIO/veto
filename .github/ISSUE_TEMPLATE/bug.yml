@@ -14,9 +14,11 @@ body:
       description: Which package is affected?
       options:
         - veto-sdk (TypeScript)
-        - veto-sdk (Python)
+        - veto (Python)
         - veto-cli
-        - Multiple packages
+        - create-veto-app
+        - veto-bash
+        - Another one, or several
     validations:
       required: true
 
@@ -48,9 +50,9 @@ body:
       description: How can we reproduce this bug?
       placeholder: |
         1. Install veto-sdk
-        2. Create a rule with...
-        3. Call wrapTools()
-        4. See error
+        2. Save this rule: ...
+        3. Call the tool with: ...
+        4. See this error: ...
     validations:
       required: true
 
