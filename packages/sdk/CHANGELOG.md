@@ -1,5 +1,30 @@
 # veto-sdk
 
+## 2.17.0
+
+### Minor Changes
+
+- [#273](https://github.com/PlawIO/veto/pull/273) [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The built-in rule sets now hide what they say they hide, and you may notice it without changing anything. When you have no rules of your own, `protect()` picks rule sets by the names of your tools. An agent with a tool called `query_database` gets `@veto/data-access`, so it no longer sees email addresses and social security numbers in results. With `@veto/communication` it no longer sees US phone numbers. Both sets were meant to do this, but a mistake in their patterns meant they hid nothing. To keep emails readable, extend the set in a rule file of your own and repeat the rule `data-access-redact-email` there with its name, its action and `enabled: false`. `@veto/soc2-lite` now also hides keys it knows by their first letters, such as `ghp_`, and a whole private key instead of only its first line. `@veto/hipaa-lite` also hides patient IDs, dates of birth and social security numbers that have a field of their own.
+
+- [#273](https://github.com/PlawIO/veto/pull/273) [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Rules for results now find and hide text wherever it is. In Python, a rule for the whole result only worked when a tool returned plain text. In a dict, a list, a dataclass or a Pydantic model it hid and blocked nothing, and a rule for one field only worked in a dict. In TypeScript, `contains` found nothing when a tool returned a list, and `matches` hid text only when it had the same capital letters as the pattern. In both languages a field's name now counts as the label of its value, so a pattern for `MRN: 00123456` also finds a field `mrn`, and an email address, a phone number or a key used as a field's name is found too. Python checks each field of a Pydantic model, also the ones that `model_dump()` leaves out or masks, because LangChain and the OpenAI Agents SDK show your agent the whole object. A number stays readable unless the rule names its field or the pattern names its label. What your tool returned doesn't change, only the copy your agent gets. Veto holds back a result when it can't read it, or can't hide everything a rule found in it. Before, TypeScript could return one with nothing hidden, such as a raw response from `axios`. In Python, `not_contains` now also matches a result that doesn't have the field, as in TypeScript, and `log` and `shadow` mode only warn about a result that a `block` rule would stop.
+
+- [#273](https://github.com/PlawIO/veto/pull/273) [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a) Thanks [@yazcaleb](https://github.com/yazcaleb)! - `redact_arguments` for webhooks now works in Python. Before, Python ignored it and sent every value as it was. In both languages you can now name an argument at any depth: `number` hides every field with that name, and `card.number` only the one inside `card`. A setting that isn't true, false or a list of names, such as `redact_arguments: card`, now hides every argument and logs a warning. Before, it hid nothing.
+
+### Patch Changes
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The `.env.example` that `veto init` writes says how to load it. Veto doesn't read `.env` files by itself.
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Veto no longer offers its hosted version, which closes on March 1, 2027. `veto init` and `create-veto-app` only mention it when you pass `--cloud` or `--api-key`, the starter app has a `.env.example` only then, and error messages no longer suggest a key. A key you already have works until that day, with the same commands and options.
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The package's page says in plain words what it does and what it doesn't.
+
+- [#273](https://github.com/PlawIO/veto/pull/273) [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The email pattern in `OUTPUT_PATTERNS` stays quick on long text. On 100 KB full of dashes it used to take seconds, which a web page could use to freeze your agent. If you copied it into a rule, copy the new one. In Python, the card number pattern now works in a rule. Before, Veto refused it as too slow, and with it every tool call.
+
+- [#276](https://github.com/PlawIO/veto/pull/276) [`7fdd4b0`](https://github.com/PlawIO/veto/commit/7fdd4b04d64d3f434c65b631aebc5b56cd0901be) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Installing `veto-cli` now brings 54 packages instead of 137, and 37 MB instead of 176. `npm audit` finds no known problem in them. It used to list 33, because the command came with a screen library it never drew with, and with an old version of `zod`. `--renderer opentui` is still accepted and opens the usual screen.
+
+- Updated dependencies [[`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530)]:
+  - veto-receipt-protocol@0.2.3
+
 ## 2.16.0
 
 ### Minor Changes

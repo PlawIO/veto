@@ -1,5 +1,21 @@
 # veto-cli
 
+## 1.18.1
+
+### Patch Changes
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The `.env.example` that `veto init` writes says how to load it. Veto doesn't read `.env` files by itself.
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Veto no longer offers its hosted version, which closes on March 1, 2027. `veto init` and `create-veto-app` only mention it when you pass `--cloud` or `--api-key`, the starter app has a `.env.example` only then, and error messages no longer suggest a key. A key you already have works until that day, with the same commands and options.
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The package's page says in plain words what it does and what it doesn't.
+
+- [#276](https://github.com/PlawIO/veto/pull/276) [`7fdd4b0`](https://github.com/PlawIO/veto/commit/7fdd4b04d64d3f434c65b631aebc5b56cd0901be) Thanks [@yazcaleb](https://github.com/yazcaleb)! - Installing `veto-cli` now brings 54 packages instead of 137, and 37 MB instead of 176. `npm audit` finds no known problem in them. It used to list 33, because the command came with a screen library it never drew with, and with an old version of `zod`. `--renderer opentui` is still accepted and opens the usual screen.
+
+- Updated dependencies [[`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530), [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a), [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a), [`7fdd4b0`](https://github.com/PlawIO/veto/commit/7fdd4b04d64d3f434c65b631aebc5b56cd0901be), [`4298603`](https://github.com/PlawIO/veto/commit/4298603c07f80f0c6769eb9e4818447b31f6f93a)]:
+  - veto-sdk@2.17.0
+  - veto-receipt-protocol@0.2.3
+
 ## 1.18.0
 
 ### Minor Changes

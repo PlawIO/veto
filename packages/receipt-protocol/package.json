@@ -1,6 +1,6 @@
 {
   "name": "veto-receipt-protocol",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Writes and checks records of the tool calls that Veto decided about",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

@@ -1,6 +1,6 @@
 {
   "name": "veto-spend-capsule-protocol",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Signs and checks short-lived permissions for a payment by an AI agent",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

@@ -1,5 +1,13 @@
 # veto-bash
 
+## 0.2.4
+
+### Patch Changes
+
+- [#274](https://github.com/PlawIO/veto/pull/274) [`fbd1cb8`](https://github.com/PlawIO/veto/commit/fbd1cb8aa999d6f13bfaf78973626ab2918c6839) Thanks [@yazcaleb](https://github.com/yazcaleb)! - `veto-bash mcp serve` now works with MCP clients. They send one message per line, but the server waited for a `Content-Length` header and never answered. `veto-bash mcp init` now prints a config that uses the rules in your project and needs no API key.
+
+- [#275](https://github.com/PlawIO/veto/pull/275) [`66de379`](https://github.com/PlawIO/veto/commit/66de379c5a160ec98126a421d6a8f574e5b01530) Thanks [@yazcaleb](https://github.com/yazcaleb)! - The package's page says in plain words what it does and what it doesn't.
+
 ## 0.2.3
 
 ### Patch Changes
