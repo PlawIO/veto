@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -585,7 +585,7 @@ fn run_mcp_init(args: &[String]) -> Result<()> {
         "mcpServers": {
             "veto-bash": {
                 "command": "veto-bash",
-                "args": ["mcp", "serve", "--veto-api-key", "${VETO_API_KEY}"],
+                "args": ["mcp", "serve"],
                 "env": {
                     "VETO_BASH_REAL_BASH": "/bin/bash"
                 }
@@ -597,7 +597,7 @@ fn run_mcp_init(args: &[String]) -> Result<()> {
         "mcpServers": {
             "veto-bash": {
                 "command": "veto-bash",
-                "args": ["mcp", "serve", "--veto-api-key", "${VETO_API_KEY}"],
+                "args": ["mcp", "serve"],
                 "env": {
                     "VETO_BASH_REAL_BASH": "/bin/bash"
                 }
@@ -631,7 +631,7 @@ fn run_mcp_serve(args: &[String]) -> Result<()> {
     let mut writer = stdout.lock();
 
     loop {
-        let Some(message) = read_mcp_message(&mut reader)? else {
+        let Some((message, framing)) = read_mcp_message(&mut reader)? else {
             break;
         };
 
@@ -655,6 +655,7 @@ fn run_mcp_serve(args: &[String]) -> Result<()> {
                                 "serverInfo": { "name": "veto-bash", "version": "0.1.0" }
                             }
                         }),
+                        framing,
                     )?;
                 }
             }
@@ -664,6 +665,7 @@ fn run_mcp_serve(args: &[String]) -> Result<()> {
                     write_mcp_message(
                         &mut writer,
                         &json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                        framing,
                     )?;
                 }
             }
@@ -690,6 +692,7 @@ fn run_mcp_serve(args: &[String]) -> Result<()> {
                                 }]
                             }
                         }),
+                        framing,
                     )?;
                 }
             }
@@ -705,7 +708,7 @@ fn run_mcp_serve(args: &[String]) -> Result<()> {
                             mcp_error_response(id.clone(), -32000, &message)
                         }
                     };
-                    write_mcp_message(&mut writer, &payload)?;
+                    write_mcp_message(&mut writer, &payload, framing)?;
                 }
             }
             _ => {
@@ -717,6 +720,7 @@ fn run_mcp_serve(args: &[String]) -> Result<()> {
                             "id": id,
                             "error": { "code": -32601, "message": format!("Unsupported method: {method}") }
                         }),
+                        framing,
                     )?;
                 }
             }
@@ -1421,7 +1425,7 @@ fn decide(
     }
 
     Err(anyhow!(
-        "No Veto policy source configured. Set VETO_API_KEY or add veto/veto.config.yaml."
+        "No Veto policy source configured. Make one with: npx --package veto-cli@latest veto init"
     ))
 }
 
@@ -3017,38 +3021,51 @@ fn exit_with_result(result: GuardedExecutionResult) -> Result<()> {
     }
 }
 
-fn read_mcp_message(reader: &mut impl Read) -> Result<Option<Value>> {
-    let mut header_bytes = Vec::new();
-    let mut buffer = [0u8; 1];
-    loop {
-        let bytes = reader.read(&mut buffer)?;
-        if bytes == 0 {
-            if header_bytes.is_empty() {
-                return Ok(None);
-            }
-            return Err(anyhow!("Unexpected EOF while reading MCP headers"));
-        }
-        header_bytes.push(buffer[0]);
-        if header_bytes.ends_with(b"\r\n\r\n") {
-            break;
+/// How a client marks the end of a message. MCP clients send one message per line. Earlier versions of
+/// this server only read messages behind a `Content-Length` header, so that still works.
+#[derive(Clone, Copy)]
+enum McpFraming {
+    Line,
+    ContentLength,
+}
+
+fn read_mcp_message(reader: &mut impl BufRead) -> Result<Option<(Value, McpFraming)>> {
+    let mut line = String::new();
+    while line.trim().is_empty() {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
         }
     }
-    let header_text = String::from_utf8(header_bytes)?;
+    if line.trim_start().starts_with('{') {
+        return Ok(Some((serde_json::from_str(&line)?, McpFraming::Line)));
+    }
+
     let mut content_length: Option<usize> = None;
-    for line in header_text.split("\r\n") {
+    while !line.trim().is_empty() {
         if let Some(rest) = line.strip_prefix("Content-Length:") {
             content_length = Some(rest.trim().parse::<usize>()?);
+        }
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(anyhow!("Unexpected EOF while reading MCP headers"));
         }
     }
     let length = content_length.ok_or_else(|| anyhow!("Missing Content-Length header"))?;
     let mut body = vec![0u8; length];
     reader.read_exact(&mut body)?;
-    Ok(Some(serde_json::from_slice(&body)?))
+    Ok(Some((
+        serde_json::from_slice(&body)?,
+        McpFraming::ContentLength,
+    )))
 }
 
-fn write_mcp_message(writer: &mut impl Write, value: &Value) -> Result<()> {
-    let body = serde_json::to_vec(value)?;
-    write!(writer, "Content-Length: {}\r\n\r\n", body.len())?;
+fn write_mcp_message(writer: &mut impl Write, value: &Value, framing: McpFraming) -> Result<()> {
+    let mut body = serde_json::to_vec(value)?;
+    match framing {
+        McpFraming::Line => body.push(b'\n'),
+        McpFraming::ContentLength => write!(writer, "Content-Length: {}\r\n\r\n", body.len())?,
+    }
     writer.write_all(&body)?;
     writer.flush()?;
     Ok(())
