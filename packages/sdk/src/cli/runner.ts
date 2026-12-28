@@ -105,7 +105,7 @@ Options:
   --repl                        Force Studio mode
   --legacy                      Use legacy line-based REPL
   --directory <path>            Workspace directory
-  --renderer <mode>             Renderer: auto, ink, opentui, ansi
+  --renderer <mode>             Renderer: auto, ink, ansi
   --theme <name>                Theme: veto, claude, high-contrast
   --include-examples            Include examples/** in scan scope
   --include-tests               Include test/**, tests/**, __tests__/** in scan scope
@@ -272,7 +272,7 @@ function parseRendererPreference(rawValue: string | undefined): 'auto' | 'ink' |
     return value as 'auto' | 'ink' | 'opentui' | 'ansi';
   }
 
-  throw new Error(`Invalid --renderer value "${value}". Expected auto|ink|opentui|ansi.`);
+  throw new Error(`Invalid --renderer value "${value}". Expected auto|ink|ansi.`);
 }
 
 function parseTheme(rawValue: string | undefined): 'veto' | 'claude' | 'high-contrast' {

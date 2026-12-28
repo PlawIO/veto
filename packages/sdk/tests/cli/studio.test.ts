@@ -126,19 +126,6 @@ describe('veto studio', () => {
     });
   });
 
-  it('falls back to ANSI renderer with a runtime-specific message outside Bun', async () => {
-    if (process.versions.bun) {
-      return;
-    }
-
-    const { selectStudioRenderer } = await import('../../src/cli/studio/start.js');
-    const selection = await selectStudioRenderer('opentui');
-
-    expect(selection.renderer.mode).toBe('ansi');
-    expect(selection.warning).toContain('requires Bun runtime APIs');
-    await selection.renderer.dispose();
-  });
-
   it('falls back to ANSI renderer when OpenTUI init fails in auto mode', async () => {
     vi.doMock('../../src/cli/studio/renderers/ink.js', () => ({
       createInkRenderer: () => ({
@@ -173,18 +160,7 @@ describe('veto studio', () => {
     await selection.renderer.dispose();
   });
 
-  it('falls back to Ink when OpenTUI init fails in explicit opentui mode', async () => {
-    vi.doMock('../../src/cli/studio/renderers/opentui.js', () => ({
-      createOpenTuiRenderer: () => ({
-        mode: 'opentui' as const,
-        init: async () => {
-          throw new Error('OpenTUI failed');
-        },
-        render: async () => undefined,
-        readEvent: async () => ({ type: 'quit', raw: 'q' }),
-        dispose: async () => undefined,
-      }),
-    }));
+  it('opens the usual screen for the old opentui setting', async () => {
     vi.doMock('../../src/cli/studio/renderers/ink.js', () => ({
       createInkRenderer: () => ({
         mode: 'ink' as const,
@@ -199,7 +175,7 @@ describe('veto studio', () => {
     const selection = await selectStudioRenderer('opentui');
 
     expect(selection.renderer.mode).toBe('ink');
-    expect(selection.warning).toContain('OpenTUI unavailable, using Ink fallback');
+    expect(selection.warning).toBeUndefined();
     await selection.renderer.dispose();
   });
 });

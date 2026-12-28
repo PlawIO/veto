@@ -184,7 +184,7 @@ describe("dependency-zone guards", () => {
       writeFileSync(join(tempRoot, "packages/sdk-python/veto/core/bad.py"), "from .cli import main\nfrom ..proxy.server import app\n");
       writeFileSync(join(tempRoot, "packages/sdk-python/pyproject.toml"), "[project]\ndependencies = [\"aiohttp\", \"jcs\", \"jsonschema\", \"pydantic\", \"pyyaml\", \"sse-starlette\"]\n");
       writeFileSync(join(tempRoot, "packages/sdk/package.json"), JSON.stringify({ dependencies: { ajv: "*", picocolors: "*", "veto-receipt-protocol": "*", yaml: "*" } }));
-      writeFileSync(join(tempRoot, "packages/cli/package.json"), JSON.stringify({ dependencies: { "@opentui/core": "*", ajv: "*", ink: "*", picocolors: "*", react: "*", "veto-receipt-protocol": "*", "veto-sdk": "*", yaml: "*", zod: "*" } }));
+      writeFileSync(join(tempRoot, "packages/cli/package.json"), JSON.stringify({ dependencies: { ajv: "*", ink: "*", picocolors: "*", react: "*", "veto-receipt-protocol": "*", "veto-sdk": "*", yaml: "*", zod: "*" } }));
       writeFileSync(join(tempRoot, "packages/receipt-protocol/package.json"), JSON.stringify({ dependencies: { "@noble/hashes": "*", canonicalize: "*" } }));
       writeFileSync(join(tempRoot, "packages/map-core/package.json"), JSON.stringify({ dependencies: {} }));
       writeFileSync(join(tempRoot, "packages/spend-capsule-protocol/package.json"), JSON.stringify({ dependencies: { "@noble/ed25519": "*", "@noble/hashes": "*", "@scure/base": "*", canonicalize: "*", jose: "*", "veto-receipt-protocol": "*" } }));
